@@ -1,11 +1,14 @@
 package net.cambium;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 import net.minecraft.world.phys.Vec3;
 
 public final class ReplayAnalysisChecks {
@@ -17,8 +20,8 @@ public final class ReplayAnalysisChecks {
 				policy.requireLiveSupport();
 				JsonObject descriptor = info.getAsJsonObject("bridge_observation");
 				int version = SimulationContract.integer(descriptor.get("version"));
-				require(policy.matchEncoderVersion() == (version == 1 ? 1 : 2)
-						&& policy.matchFeatureCount() == (version == 1 ? 10 : 17), "Bridge version must select its approved encoder layout");
+				require(policy.matchEncoderVersion() == (version == 1 ? 1 : version == 4 ? 3 : 2)
+						&& policy.matchFeatureCount() == (version == 1 ? 10 : version == 4 ? 18 : 17), "Bridge version must select its approved encoder layout");
 				try (BridgePolicyClient invalid = new BridgePolicyClient(Integer.parseInt(args[1]))) {
 					JsonObject modified = info.deepCopy();
 					JsonObject modifiedDescriptor = modified.getAsJsonObject("bridge_observation");
@@ -82,8 +85,14 @@ public final class ReplayAnalysisChecks {
 							"Bridge client must generate the negotiated starting terrain deterministically");
 				}
 				for (int[] seats : new int[][]{{0, 1}, {0}, {1}}) {
+					float[][] matchInputs = new float[seats.length][policy.matchFeatureCount()];
+					if (version == 4) {
+						for (int index = 0; index < seats.length; index++) {
+							matchInputs[index][17] = seats[index] == 0 ? 0.37F : 1.0F;
+						}
+					}
 					var response = policy.act("java-bridge-check", 42, seats, new float[seats.length][policy.observationCount()],
-							new float[seats.length][policy.matchFeatureCount()], new byte[seats.length][5][9][9])
+							matchInputs, new byte[seats.length][5][9][9])
 							.get(5, java.util.concurrent.TimeUnit.SECONDS);
 					require(policy.actions(response, "java-bridge-check", 42, seats).length == seats.length,
 							"Structured Python inference must return valid controls for each seat");
@@ -1263,7 +1272,7 @@ public final class ReplayAnalysisChecks {
 
 	private static void checkBridgeFeatures() {
 		var rules = new BridgeObservationEncoder.MatchRules(5, 1000, 20, 80);
-		var match = new BridgeObservationEncoder.MatchState(new int[]{1, 3}, 250, 5);
+		var match = new BridgeObservationEncoder.MatchState(new int[]{1, 3}, 250, 5, new int[]{37, 125});
 		var actor = new BridgeObservationEncoder.ActorState(32, 2, 1, 40, 3, 16, 0.25, 2, 1,
 				new double[]{0, 1, 0}, 0, 0);
 		float[] encoded = BridgeObservationEncoder.features(2, 0, rules, match, actor, new double[]{0, 1, 10});
@@ -1279,6 +1288,10 @@ public final class ReplayAnalysisChecks {
 				"Bridge score and objective features must use the actor's perspective");
 		require(BridgeObservationEncoder.features(1, 1, rules, match, other, null).length == 10,
 				"Version-one Bridge models must retain their ten-feature layout");
+		float[] firstAge = BridgeObservationEncoder.features(3, 0, rules, match, actor, new double[]{0, 1, 10});
+		float[] otherAge = BridgeObservationEncoder.features(3, 1, rules, match, other, new double[]{0, 1, 0});
+		require(firstAge.length == 18 && firstAge[17] == 0.37F && otherAge[17] == 1.0F,
+				"Respawn age must be actor-local and capped");
 		boolean rejected = false;
 		try { BridgeObservationEncoder.features(2, 0, rules, match, actor, new double[]{Double.NaN, 0, 0}); }
 		catch (IllegalArgumentException error) { rejected = true; }
@@ -1313,6 +1326,22 @@ public final class ReplayAnalysisChecks {
 		BridgeMatch timeout = new BridgeMatch(goals, -3, 5, 1, 0);
 		require(timeout.advance(new BridgeMatch.Player[]{outside, outside}).outcome() == BridgeMatch.Outcome.DRAW,
 				"Tied clock expiry must draw");
+		BridgeMatch age = new BridgeMatch(goals, -3, 5, 200, 2);
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		require(age.respawnAge(0) == 0 && age.respawnAge(1) == 0, "Opening tick remains caged");
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{fallen, outside});
+		require(age.respawnAge(0) == 0 && age.respawnAge(1) == 3, "Only the respawned actor resets");
+		age.advance(new BridgeMatch.Player[]{outside, fallen});
+		require(age.respawnAge(0) == 1 && age.respawnAge(1) == 0, "Both seats have independent ages");
+		age.advance(new BridgeMatch.Player[]{inSecondGoal, outside});
+		require(age.respawnAge(0) == 0 && age.respawnAge(1) == 0, "Goal resets both ages");
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{fallen, outside}, true);
+		require(age.respawnAge(0) == 1 && age.respawnAge(1) == 1, "Cutoff preserves pre-reset final ages");
 		require(BridgeMatch.refill(1, 0, 0, 2).equals(new BridgeMatch.Refill(0, 0))
 				&& BridgeMatch.refill(0, 0, 0, 2).equals(new BridgeMatch.Refill(0, 1))
 				&& BridgeMatch.refill(0, 0, 1, 2).equals(new BridgeMatch.Refill(1, 0)),
@@ -1437,6 +1466,7 @@ public final class ReplayAnalysisChecks {
 					"Removal and round clearing must both restore air");
 			require(new ReplayTrace.BridgeTerrain(bridgeTrace.environment).apply(bridgeTrace.frames.getFirst()).equals(java.util.Map.of(initialCell, 1)),
 					"Restart must rebuild initial terrain");
+			checkBridgeReplayKits(folder, bridgeHeader, bridgeFirst, bridgeSecond);
 			net.minecraft.SharedConstants.tryDetectVersion();
 			net.minecraft.server.Bootstrap.bootStrap();
 			for (String color : java.util.List.of("blue", "red")) {
@@ -1539,6 +1569,161 @@ public final class ReplayAnalysisChecks {
 				for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
 			}
 		}
+	}
+
+	private static void checkBridgeReplayKits(Path folder, JsonObject header, JsonObject first, JsonObject second) throws Exception {
+		JsonObject kitHeader = header.deepCopy();
+		kitHeader.getAsJsonObject("bridge").add("kits", JsonParser.parseString("""
+			[{"slots":["bow","pickaxe","blocks","golden_apple","empty"],"blocks":2,"golden_apples":2,"pickaxe_material":"copper"},
+			 {"slots":["bow","pickaxe","blocks","golden_apple","empty"],"blocks":1,"golden_apples":2}]
+			"""));
+		for (JsonElement player : kitHeader.getAsJsonObject("environment").getAsJsonArray("players")) {
+			player.getAsJsonObject().getAsJsonObject("loadout").add("weapons",
+					JsonParser.parseString("[\"minecraft:bow\",\"minecraft:air\",\"minecraft:air\",\"minecraft:air\",\"minecraft:air\"]"));
+		}
+		JsonObject place = second.deepCopy();
+		replayKitSlot(place, 0, 2);
+		replayKitSlot(place, 1, 1);
+		JsonObject exhaust = place.deepCopy();
+		exhaust.addProperty("tick", 2);
+		exhaust.getAsJsonObject("bridge").addProperty("ticks", 2);
+		exhaust.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[true,true]"));
+		exhaust.getAsJsonObject("bridge").add("terrain_edits", JsonParser.parseString("""
+			[{"player":0,"action":"place","position":[1,1,3]},{"player":1,"action":"place","position":[1,1,4]}]
+			"""));
+		replayKitSlot(exhaust, 1, 2);
+		JsonObject respawn = exhaust.deepCopy();
+		respawn.addProperty("tick", 3);
+		respawn.getAsJsonObject("bridge").addProperty("ticks", 3);
+		respawn.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[false,false]"));
+		respawn.getAsJsonObject("bridge").add("terrain_edits", new JsonArray());
+		respawn.getAsJsonObject("bridge").add("died", JsonParser.parseString("[true,false]"));
+		respawn.getAsJsonObject("bridge").add("respawn", JsonParser.parseString("[true,false]"));
+		replayKitSlot(respawn, 0, 0);
+		JsonObject reset = respawn.deepCopy();
+		reset.addProperty("tick", 4);
+		reset.getAsJsonObject("bridge").addProperty("ticks", 4);
+		reset.getAsJsonObject("bridge").add("died", JsonParser.parseString("[false,false]"));
+		reset.getAsJsonObject("bridge").add("respawn", JsonParser.parseString("[true,true]"));
+		reset.getAsJsonObject("bridge").addProperty("round_reset", true);
+		reset.getAsJsonObject("bridge").addProperty("clear_overlay", true);
+		reset.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[true,false]"));
+		reset.getAsJsonObject("bridge").add("terrain_edits", JsonParser.parseString("""
+			[{"player":0,"action":"place","position":[1,1,5]}]
+			"""));
+		replayKitSlot(reset, 1, 0);
+		JsonObject after = reset.deepCopy();
+		after.addProperty("tick", 5);
+		after.getAsJsonObject("bridge").addProperty("ticks", 5);
+		after.getAsJsonObject("bridge").add("respawn", JsonParser.parseString("[false,false]"));
+		after.getAsJsonObject("bridge").addProperty("round_reset", false);
+		after.getAsJsonObject("bridge").addProperty("clear_overlay", false);
+		after.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[false,false]"));
+		after.getAsJsonObject("bridge").add("terrain_edits", new JsonArray());
+		replayKitSlot(after, 0, 2);
+		replayKitSlot(after, 1, 2);
+		JsonObject unknown = after.deepCopy();
+		unknown.addProperty("tick", 6);
+		unknown.getAsJsonObject("bridge").addProperty("ticks", 6);
+		replayKitSlot(unknown, 0, 1);
+		unknown.getAsJsonArray("actors").get(0).getAsJsonObject().remove("weapon_slot");
+		replayKitSlot(unknown, 1, 3);
+		Path path = folder.resolve("bridge-kits.jsonl");
+		var lines = new ArrayList<String>();
+		for (JsonObject value : List.of(kitHeader, first, place, exhaust, respawn, reset, after, unknown)) {
+			lines.add(ReplayAnalysis.JSON.toJson(value));
+		}
+		Files.writeString(path, String.join("\n", lines) + "\n");
+		ReplayTrace trace = ReplayTrace.read(path);
+		BridgeReplayKits kits = new BridgeReplayKits(trace.header.getAsJsonObject("bridge"), trace.environment.loadouts);
+		kits.apply(trace.frames.get(0));
+		kits.apply(trace.frames.get(1));
+		require(kits.display(trace.frames.get(1).actors().get(0)).equals(new BridgeReplayKits.Display("minecraft:blue_wool", 1))
+				&& kits.display(trace.frames.get(1).actors().get(1)).equals(new BridgeReplayKits.Display("minecraft:diamond_pickaxe", 1)),
+				"Bridge replay must visualize the selected air-backed item using its kit and recorded slot");
+		kits.apply(trace.frames.get(2));
+		require(kits.display(trace.frames.get(2).actors().get(0)) == null && kits.display(trace.frames.get(2).actors().get(1)) == null,
+				"Successful placements must deplete each player's own block stack");
+		kits.apply(trace.frames.get(3));
+		require(kits.display(trace.frames.get(5).actors().get(0)).count() == 2
+				&& kits.display(trace.frames.get(3).actors().get(1)) == null,
+				"A death respawn must refill only the affected player's kit");
+		kits.apply(trace.frames.get(4));
+		kits.apply(trace.frames.get(5));
+		require(kits.display(trace.frames.get(5).actors().get(0)).equals(new BridgeReplayKits.Display("minecraft:blue_wool", 2))
+				&& kits.display(trace.frames.get(5).actors().get(1)).equals(new BridgeReplayKits.Display("minecraft:red_wool", 1)),
+				"Round reset must restore both stacks after that tick's placements");
+		kits.apply(trace.frames.get(6));
+		require(kits.display(trace.frames.get(6).actors().get(0)) == null && kits.display(trace.frames.get(6).actors().get(1)) == null,
+				"Unknown slot identity and unrecorded apple counts must not be guessed");
+		JsonObject empty = after.getAsJsonArray("actors").get(1).getAsJsonObject().deepCopy();
+		empty.addProperty("weapon_slot", 4);
+		require(kits.display(ReplayAnalysis.JSON.fromJson(empty, ReplayTrace.Actor.class)) == null,
+				"An actual empty kit slot must not display a special item");
+		JsonObject ambiguous = trace.frames.get(5).bridge().deepCopy();
+		ambiguous.add("placed", JsonParser.parseString("[true,false]"));
+		kits.apply(new ReplayTrace.Frame(7, trace.frames.get(5).actors(), List.of(), ambiguous));
+		require(kits.display(trace.frames.get(5).actors().get(0)) == null, "Uncorroborated placements must make the block count unknown");
+		ambiguous.addProperty("round_reset", true);
+		kits.apply(new ReplayTrace.Frame(8, trace.frames.get(5).actors(), List.of(), ambiguous));
+		require(kits.display(trace.frames.get(5).actors().get(0)).count() == 2, "A reset must recover an unknown block count");
+		BridgeReplayKits restarted = new BridgeReplayKits(trace.header.getAsJsonObject("bridge"), trace.environment.loadouts);
+		restarted.apply(trace.frames.get(0));
+		restarted.apply(trace.frames.get(1));
+		require(restarted.display(trace.frames.get(1).actors().get(0)).count() == 1, "Restart must reconstruct the same inventory");
+		JsonObject spawnHeader = kitHeader.deepCopy();
+		spawnHeader.getAsJsonObject("environment").getAsJsonArray("players").get(0).getAsJsonObject()
+				.getAsJsonObject("loadout").addProperty("selected", 1);
+		JsonObject spawnFirst = first.deepCopy();
+		replayKitSlot(spawnFirst, 0, 1);
+		Files.writeString(path, ReplayAnalysis.JSON.toJson(spawnHeader) + "\n" + ReplayAnalysis.JSON.toJson(spawnFirst)
+				+ "\n" + ReplayAnalysis.JSON.toJson(place) + "\n");
+		ReplayTrace spawnTrace = ReplayTrace.read(path);
+		BridgeReplayKits spawnKits = new BridgeReplayKits(spawnTrace.header.getAsJsonObject("bridge"), spawnTrace.environment.loadouts);
+		require(spawnKits.display(spawnTrace.frames.getFirst().actors().get(0)).item().equals("minecraft:copper_pickaxe"),
+				"The configured Bridge pickaxe must be visible at frame zero");
+		JsonObject legacyHeader = kitHeader.deepCopy();
+		legacyHeader.getAsJsonObject("bridge").remove("kits");
+		Files.writeString(path, ReplayAnalysis.JSON.toJson(legacyHeader) + "\n" + ReplayAnalysis.JSON.toJson(first)
+				+ "\n" + ReplayAnalysis.JSON.toJson(place) + "\n");
+		ReplayTrace legacy = ReplayTrace.read(path);
+		require(new BridgeReplayKits(legacy.header.getAsJsonObject("bridge"), legacy.environment.loadouts)
+				.display(legacy.frames.get(1).actors().get(1)) == null,
+				"Historical Bridge headers without kits must remain playable without inferred equipment");
+		JsonArray invalidEntry = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidEntry.set(0, com.google.gson.JsonNull.INSTANCE);
+		JsonArray invalidSlots = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidSlots.get(1).getAsJsonObject().add("slots", com.google.gson.JsonNull.INSTANCE);
+		JsonArray invalidCount = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidCount.get(1).getAsJsonObject().addProperty("blocks", 65);
+		JsonArray invalidLoadout = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidLoadout.get(1).getAsJsonObject().getAsJsonArray("slots").set(1, ReplayAnalysis.JSON.toJsonTree("bow"));
+		for (JsonElement invalid : List.of(com.google.gson.JsonNull.INSTANCE, JsonParser.parseString("{}"),
+				JsonParser.parseString("[]"), JsonParser.parseString("[{}]"), invalidEntry, invalidSlots, invalidCount, invalidLoadout)) {
+			JsonObject invalidHeader = kitHeader.deepCopy();
+			invalidHeader.getAsJsonObject("bridge").add("kits", invalid);
+			Files.writeString(path, ReplayAnalysis.JSON.toJson(invalidHeader) + "\n" + ReplayAnalysis.JSON.toJson(first)
+					+ "\n" + ReplayAnalysis.JSON.toJson(place) + "\n");
+			boolean rejected = false;
+			try {
+				ReplayTrace.read(path);
+			} catch (java.io.IOException error) {
+				rejected = error.getMessage().contains("Bridge replay kit")
+						&& (invalid != invalidSlots && invalid != invalidCount && invalid != invalidLoadout
+								|| error.getMessage().contains("actor 1"));
+			}
+			require(rejected, "Supplied malformed Bridge kits must be rejected with a clear error");
+		}
+		System.out.println("PASS: Bridge replay kit visualization, counts, resets, legacy and invalid descriptors");
+	}
+
+	private static void replayKitSlot(JsonObject frame, int actor, int slot) {
+		JsonObject state = frame.getAsJsonArray("actors").get(actor).getAsJsonObject();
+		state.addProperty("weapon", slot == 0 ? "minecraft:bow" : "minecraft:air");
+		state.addProperty("weapon_slot", slot);
+		state.addProperty("bow_using", false);
+		state.addProperty("bow_draw_ticks", 0);
+		state.addProperty("bow_power", 0);
 	}
 
 	private static JsonObject bowReplayFrame(int tick, boolean bowUsing, boolean useItem, JsonArray projectiles) {

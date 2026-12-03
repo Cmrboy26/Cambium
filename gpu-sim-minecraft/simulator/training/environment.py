@@ -238,6 +238,7 @@ class Environment:
         self._cuda_resident_pointers = None
         self._cuda_resident_ready = False
         self._cuda_bridge_observations = None
+        self._cuda_bridge_match_width = None
         self._cuda_behavior_events = False
         self.bridge = None
         if bridge is not None:
@@ -281,6 +282,12 @@ class Environment:
             raise RuntimeError("Rebuild minecraft_sim_training for Bridge kits and arrow refill")
         if bridge_version < 3 and "building" in configuration:
             raise RuntimeError("Rebuild minecraft_sim_training for Bridge building")
+        kits = configuration.get("kits")
+        if (isinstance(kits, list) and any(isinstance(kit, dict) and (
+                "pickaxe_material" in kit or (isinstance(kit.get("slots"), list)
+                                              and "pickaxe" in kit["slots"])) for kit in kits)
+                and self.build_info.get("bridge_pickaxe_mechanics_version") != 1):
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge pickaxe mechanics")
         if ("terrain_generation" in configuration
                 and self.build_info.get("bridge_terrain_generation_version") != 1):
             raise RuntimeError("Rebuild minecraft_sim_training for Bridge terrain generation")
@@ -361,6 +368,18 @@ class Environment:
         if result is None:
             raise RuntimeError(self.native.mcsim_last_error().decode("utf-8", errors="replace"))
         return json.loads(result)
+
+    def bridge_match_features_v3(self):
+        """Return native Bridge features including own respawn age."""
+        self._require_open()
+        function = getattr(self.native, "mcsim_bridge_match_features", None)
+        if function is None or self.build_info.get("bridge_respawn_age_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge respawn age")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        result = np.empty((self.count, 2, 18), dtype=np.float32)
+        self._check(function(self._handle, 3, result.ctypes.data, result.size))
+        return result
 
     def bridge_local_voxels(self):
         """Return the current host-staged Bridge terrain as uint8 [world, player, up, right, forward]."""
@@ -651,8 +670,10 @@ class Environment:
                                 or getattr(self.native, "mcsim_register_cuda_behavior_events", None) is None):
             raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident behavior events")
         if self.bridge is not None:
-            if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] != 3:
+            if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] not in (3, 4):
                 raise ValueError("CUDA resident Bridge requires a portable observation descriptor")
+            if bridge_descriptor["version"] == 4 and self.build_info.get("bridge_respawn_age_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge respawn age")
             if self._cuda_resident_buffers is not None:
                 raise RuntimeError("CUDA resident Bridge buffers already registered; recreate the environment")
             if (self.build_info.get("cuda_resident_bridge_version") != 1
@@ -679,7 +700,7 @@ class Environment:
         }
         if bridge_descriptor is not None:
             buffers.update({
-                "bridge_match": torch.empty((self.count, 2, 17), dtype=torch.float32, device=device),
+                "bridge_match": torch.empty((self.count, 2, len(bridge_descriptor["match_features"])), dtype=torch.float32, device=device),
                 "bridge_voxels": torch.empty((self.count, 2, 5, 9, 9), dtype=torch.uint8, device=device),
                 "bridge_scored": torch.empty((self.count, 2), dtype=torch.uint8, device=device),
                 "bridge_reward_terms": torch.empty((self.count, 2, 4), dtype=torch.float64, device=device),
@@ -709,7 +730,8 @@ class Environment:
                 self._check(register_bridge(self._handle, buffers["bridge_match"].data_ptr(), buffers["bridge_match"].numel(),
                     buffers["bridge_voxels"].data_ptr(), buffers["bridge_voxels"].numel(),
                     buffers["bridge_scored"].data_ptr(), buffers["bridge_scored"].numel(),
-                    buffers["bridge_reward_terms"].data_ptr(), buffers["bridge_reward_terms"].numel(), 2))
+                    buffers["bridge_reward_terms"].data_ptr(), buffers["bridge_reward_terms"].numel(),
+                    3 if bridge_descriptor["version"] == 4 else 2))
             if behavior_events:
                 register_behavior = self.native.mcsim_register_cuda_behavior_events
                 register_behavior.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
@@ -720,6 +742,7 @@ class Environment:
             self._check(reset(self._handle, buffers["reset_mask"].data_ptr(), self.count))
         self._cuda_resident_ready = True
         if bridge_descriptor is not None:
+            self._cuda_bridge_match_width = len(bridge_descriptor["match_features"])
             self._cuda_bridge_observations = {"scalar": self._cuda_observations, "match": buffers["bridge_match"],
                                               "voxels": buffers["bridge_voxels"]}
         return buffers
@@ -740,7 +763,7 @@ class Environment:
             shapes["behavior_events"] = (self.count, 2, 3)
             dtypes["behavior_events"] = torch.float32
         if self._cuda_bridge_observations is not None:
-            shapes.update({"bridge_match": (self.count, 2, 17), "bridge_voxels": (self.count, 2, 5, 9, 9),
+            shapes.update({"bridge_match": (self.count, 2, self._cuda_bridge_match_width), "bridge_voxels": (self.count, 2, 5, 9, 9),
                            "bridge_scored": (self.count, 2), "bridge_reward_terms": (self.count, 2, 4)})
             dtypes.update({"bridge_match": torch.float32, "bridge_voxels": torch.uint8,
                            "bridge_scored": torch.uint8, "bridge_reward_terms": torch.float64})

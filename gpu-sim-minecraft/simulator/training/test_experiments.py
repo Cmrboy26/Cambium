@@ -15,11 +15,13 @@ from uuid import uuid4
 import numpy as np
 
 from simulator.training._test_plans import TEST_SETUPS, example_plan
-from simulator.training.compiler import LEARNER_DEFAULTS, _concrete, _geometry, _learner, _opponents, _policy, _snapshots
+from simulator.training.compiler import (LEARNER_DEFAULTS, _Authoring, _concrete, _geometry, _learner,
+                                         _opponents, _policy, _snapshots, _validate_bridge_opponents)
 from simulator.training.contract import (FEATURES, bridge_observation_descriptor, categorical_values, fingerprint,
                                          from_legacy, project_observations, validate_contract)
 from simulator.training.environment import Environment, REWARD_NAMES, ROOT, SCHEMA, SCHEMA_V2
-from simulator.training.plans import EpisodeSampler, load_plan, plan_hash, resolve_plan, scene_key
+from simulator.training.plans import (BridgeEpisodeSampler, EpisodeSampler, bridge_sampling_resident_unsupported,
+                                      load_plan, plan_hash, resolve_plan, scene_key)
 from simulator.training.validate_plans import main as validate_plans
 
 
@@ -301,8 +303,153 @@ class ExperimentChecks(unittest.TestCase):
             sampler.configure(changed)
         self.environment["spawns"] = {"sample": "episode"}
         self.write()
+        self.assertEqual(self.resolve()["scenario"]["spawns"], {"sample": "episode"})
+
+    def test_bridge_sampling_preparation_is_world_isolated_and_checkpointed(self):
+        from simulator.training.bridge import validate_bridge
+
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        scenario["spawns"] = {
+            "sample": "episode", "region": {"min": [-5.5, 1, -3], "max": [5.5, 1, 3]},
+            "minimum_separation": 1, "yaw": {"uniform": [-180, 180]},
+        }
+        scenario["equipment"] = {
+            "sample": "world", "players": "independent", "loadout": {
+                "offhand": {"choices": [{"value": "minecraft:shield"}, {"value": "minecraft:air"}]},
+            },
+        }
+        first = BridgeEpisodeSampler(scenario, 2, 42)
+        other = BridgeEpisodeSampler(scenario, 2, 42)
+        self.assertEqual(first.players(1), other.players(1))
+        first.players(0)
+        first.players(0)
+        self.assertEqual(first.players(1), other.players(1))
+        saved = first.state_dict()
+        clone = BridgeEpisodeSampler(scenario, 2, 999)
+        clone.load_state_dict(saved)
+        for world in (1, 0, 0, 1):
+            players = first.players(world)
+            self.assertEqual(players, clone.players(world))
+            scene = {**scenario["arenas"][0]["environment"], "players": players}
+            validate_bridge(scenario["bridge"], scene)
+        self.assertEqual(first.state_dict(), clone.state_dict())
+        saved["bridge_sampling"]["version"] = True
+        with self.assertRaisesRegex(ValueError, "checkpoint identity"):
+            clone.load_state_dict(saved)
+        changed = deepcopy(scenario)
+        changed["bridge"]["match"]["cage_ticks"] = 1
+        with self.assertRaisesRegex(ValueError, "checkpoint identity"):
+            BridgeEpisodeSampler(changed, 2, 42).load_state_dict(first.state_dict())
+        with self.assertRaisesRegex(ValueError, "world index"):
+            first.players(-1)
+        self.assertIsNone(bridge_sampling_resident_unsupported(self.resolve()["scenario"]))
+        self.assertIn("fixed spawns and equipment", bridge_sampling_resident_unsupported(scenario))
         with self.assertRaisesRegex(ValueError, "without spawn or equipment sampling"):
-            self.resolve()
+            EpisodeSampler(scenario, 2, 42)
+        resolved = self.resolve()
+        resolved.pop("scenario")
+        resolved["stages"][0]["scenario"] = scenario
+        self.assertEqual(resolve_plan(resolved)["stages"][0]["scenario"], scenario)
+
+    def test_bridge_sampling_rejects_goal_and_unsupported_or_blocked_spawns(self):
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        for region in (
+            {"min": [-5.8, 1, -0.5], "max": [-5.2, 1, 0.5]},
+            {"min": [-2, 2, -2], "max": [2, 2, 2]},
+            {"min": [7, 1, -2], "max": [7, 1, 2]},
+        ):
+            scenario["spawns"] = {"sample": "episode", "region": region}
+            sampler = BridgeEpisodeSampler(scenario, 1, 42)
+            counters = {}
+            with self.subTest(region=region), self.assertRaisesRegex(ValueError, "corner fallback.*world 0"):
+                sampler.players(0, counters)
+            self.assertEqual(counters["spawn_attempts"], 256)
+            self.assertEqual(counters["spawn_fallbacks"], 1)
+
+    def test_bridge_sampling_corner_fallback_and_world_cache(self):
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        scenario["spawns"] = {
+            "sample": "world", "region": {"min": [-0.1, 1, -1.3], "max": [0.1, 1, 1.3]},
+            "minimum_separation": math.sqrt(0.2**2 + 2.6**2),
+        }
+        first = BridgeEpisodeSampler(scenario, 1, 42)
+        clone = BridgeEpisodeSampler(scenario, 1, 42)
+        counters = {}
+        players = first.players(0, counters)
+        self.assertEqual(counters["spawn_fallbacks"], 1)
+        self.assertEqual(players, clone.players(0))
+        self.assertEqual(players, first.players(0))
+        self.assertEqual(first.state_dict(), clone.state_dict())
+
+    def test_bridge_sampling_validates_all_equipment_choices_against_both_kits(self):
+        bridge = self.bridge_setup()
+        self.environment["players"]["shared"]["loadout"].update(
+            weapons=["minecraft:iron_sword", "minecraft:bow"], arrows=1)
+        bridge["match"]["arrow_refill_ticks"] = 80
+        kit = {"slots": ["sword", "bow", *(["empty"] * 7)], "blocks": 0, "golden_apples": 0}
+        bridge["kits"] = [deepcopy(kit), deepcopy(kit)]
+        self.write()
+        scenario = self.resolve()["scenario"]
+        scenario["equipment"] = {"sample": "episode", "players": "independent", "loadout": {
+            "weapons": [{"choices": [{"value": "minecraft:iron_sword"},
+                                      {"value": "minecraft:diamond_sword"}]}, "minecraft:bow"],
+            "arrows": {"choices": [{"value": 0}, {"value": 3}]},
+        }}
+        sampler = BridgeEpisodeSampler(scenario, 4, 123)
+        for world in range(4):
+            for player in sampler.players(world):
+                self.assertIn(player["loadout"]["weapons"][0], ("minecraft:iron_sword", "minecraft:diamond_sword"))
+                self.assertEqual(player["loadout"]["weapons"][1], "minecraft:bow")
+        invalid = deepcopy(scenario)
+        invalid["equipment"]["loadout"]["weapons"][0]["choices"].append({"value": "minecraft:iron_axe"})
+        with self.assertRaisesRegex(ValueError, "kit slot disagrees"):
+            BridgeEpisodeSampler(invalid, 1, 123)
+        invalid = deepcopy(scenario)
+        invalid["bridge"]["kits"][1]["slots"][:2] = ["bow", "sword"]
+        invalid["arenas"][0]["environment"]["players"][1]["loadout"]["weapons"][:2] = [
+            "minecraft:bow", "minecraft:iron_sword"]
+        with self.assertRaisesRegex(ValueError, "kit slot disagrees"):
+            BridgeEpisodeSampler(invalid, 1, 123)
+
+    def test_bridge_sampling_avoids_potential_generated_terrain(self):
+        environment = ROOT / "simulator/setups/environments/bridge/progression-narrow-generated.json"
+        scenario = _Authoring(ROOT).environment(str(environment))["scenario"]
+        scenario["spawns"] = {"sample": "episode", "region": {
+            "min": [0.2, 1, -6], "max": [0.8, 1, 6]}, "minimum_separation": 1}
+        sampler = BridgeEpisodeSampler(scenario, 1, 11)
+        for _ in range(6):
+            for player in sampler.players(0):
+                self.assertGreaterEqual(player["position"][0], 0.3)
+                self.assertLessEqual(player["position"][0], 0.7)
+
+    def test_bridge_preparation_checks_opponent_sampling_compatibility(self):
+        self.bridge_setup()
+        resolved = self.resolve()
+        scenario = deepcopy(resolved["scenario"])
+        policy = resolved["policy"]
+        opponents = resolved["opponents"]
+        scenario["equipment"] = {"loadout": {"selected": {"choices": [{"value": 0}, {"value": 1}]}}}
+        with self.assertRaisesRegex(ValueError, "sampled initial weapon slot 0"):
+            _validate_bridge_opponents(policy, scenario, opponents)
+        scenario.pop("equipment")
+        scenario["spawns"] = {"sample": "episode", "yaw": 0}
+        with self.assertRaisesRegex(ValueError, "sampled spawn positions or yaw"):
+            _validate_bridge_opponents(policy, scenario, {
+                "lane": {"type": "scripted", "controller": "bridge_fixed_lane"}})
+
+    def test_bridge_spawn_aabb_must_be_inside_all_bounds(self):
+        from simulator.training.bridge import validate_bridge
+
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        scene = deepcopy(scenario["arenas"][0]["environment"])
+        scene["blocks"] = [{"from": [-7, 0, -7], "to": [12, 0, 7], "block": "minecraft:stone"}]
+        scene["players"][0]["position"] = [8.5, 1, 0]
+        with self.assertRaisesRegex(ValueError, "inside bounds"):
+            validate_bridge(scenario["bridge"], scene)
 
     def test_structured_bridge_plan_roundtrip_and_rejections(self):
         self.bridge_setup()
@@ -443,11 +590,17 @@ class ExperimentChecks(unittest.TestCase):
                 self.resolve()
         self.environment["bridge"] = bridge
         self.write()
-        for feature in ("self.attack_charge", "opponent.weapon_speed_fraction", "self.weapon_slot_2.present"):
+        for feature in ("self.attack_charge", "self.weapon_damage_fraction",
+                        "opponent.weapon_damage_fraction", "self.weapon_speed_fraction",
+                        "opponent.weapon_speed_fraction"):
             changed = deepcopy(resolved)
             changed["policy"]["observations"][0]["feature"] = feature
-            with self.subTest(feature=feature), self.assertRaisesRegex(ValueError, "reserved kit"):
-                resolve_plan(changed)
+            with self.subTest(feature=feature):
+                self.assertEqual(resolve_plan(changed)["policy"]["observations"][0]["feature"], feature)
+        changed = deepcopy(resolved)
+        changed["policy"]["observations"][0]["feature"] = "self.weapon_slot_2.present"
+        with self.assertRaisesRegex(ValueError, "reserved kit"):
+            resolve_plan(changed)
 
     def test_bridge_building_parameters_and_zones(self):
         bridge = self.bridge_setup()
@@ -776,11 +929,16 @@ class ExperimentChecks(unittest.TestCase):
     def test_bridge_rejects_unsupported_conditions_and_opponents(self):
         self.bridge_setup()
         resolved = self.resolve()
-        for key, value in (("spawns", None), ("equipment", None)):
-            self.raw["stages"][0][key] = value
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "sampling"):
-                self.resolve()
+        for key, value in (("spawns", {"sample": "world"}),
+                           ("equipment", {"sample": "world", "players": "independent", "loadout": {"arrows": 0}})):
+            self.environment[key] = value
+            self.write()
+            self.raw["stages"][0][key] = None
+            with self.subTest(key=key):
+                self.assertNotIn(key, self.resolve()["stages"][0]["scenario"])
             self.raw["stages"][0].pop(key)
+            self.environment.pop(key)
+        self.write()
         self.raw["stages"][0]["task_override"] = {"max_ticks": 10}
         with self.assertRaisesRegex(ValueError, "max_ticks"):
             self.resolve()

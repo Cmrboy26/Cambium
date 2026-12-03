@@ -97,6 +97,8 @@ these experimental paths are not a validated playable Bridge mode.
 
 `include/minecraft_sim/bridge_match.hpp` provides internal CPU/CUDA-compatible
 score, clock, cage countdown, death/goal ordering and match outcome state. Its
+per-player respawn ages advance on completed uncaged ticks and follow the
+reset and final-observation semantics in the Bridge mode specification. Its
 per-player, round and full-match reset helpers restore supplied initial players,
 projectiles, controls, RNG and terrain according to the
 [Bridge mode v1 proposal](../docs/bridge_mode_v1.md).
@@ -108,14 +110,16 @@ and an optional custom single-arrow refill timer follow the same reset lifecycle
 The opt-in [building subset](include/minecraft_sim/bridge_building.hpp) supplies
 full-cube targeting, placement and configurable mining for per-world overlays.
 Golden apples have experimental held-use, absorption and regeneration behavior;
-pickaxe entity combat, general effects, fluids, special block shapes and item
-durability are unsupported. Fixed authored setups and website replay support the
+pickaxes support material-specific entity melee and configured block mining.
+General effects, fluids, special block shapes and item durability are unsupported.
+Fixed authored setups and website replay support the
 experimental subset; resident collection supports portable structured Bridge plans.
 Fabric replay and live integration remain experimental.
 See the [training guide](training/AGENTS.md#experimental-bridge-batches).
 
-`mcsim_bridge_match_features` is a host diagnostic for the shared v1/v2 match
+`mcsim_bridge_match_features` is a host diagnostic for the shared v1/v2/v3 match
 feature encoders, advertised by `bridge_host_match_features_version: 1`. It
+advertises v3 age support separately as `bridge_respawn_age_version: 1`.
 is separate from resident Bridge observation registration. Functional parity has
 T4 coverage; final H100 validation remains outstanding.
 

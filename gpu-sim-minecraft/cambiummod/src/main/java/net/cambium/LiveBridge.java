@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.server.level.ServerPlayer;
@@ -139,6 +140,8 @@ final class LiveBridge implements LiveSession {
 		}
 		boolean caged = match.cageRemaining() > 0;
 		if (caged && lockedPositions == null) lockedPositions = new Vec3[]{fighters[0].position(), fighters[1].position()};
+		HitResult[] pickaxeHits = new HitResult[2];
+		boolean[] pickaxeSelected = new boolean[2];
 		for (int actor = 0; actor < 2; actor++) {
 			if (useDelay[actor] > 0) useDelay[actor]--;
 			if (actor == humanSlot) {
@@ -154,16 +157,23 @@ final class LiveBridge implements LiveSession {
 				if (useDelay[actor] > 0) use = false; else useDelay[actor] = 4;
 			}
 			ReplayTrace.Controls prepared = special ? new ReplayTrace.Controls(action.forward(), action.backward(), action.left(), action.right(),
-					action.jump(), action.sprint(), action.sneak(), false, action.yaw_delta(), action.pitch_delta(),
+					action.jump(), action.sprint(), action.sneak(), selected.equals("pickaxe") && action.attack(), action.yaw_delta(), action.pitch_delta(),
 					action.select_weapon(), action.weapon(), selected.equals("golden_apple") && action.use_item(), action.select_slot())
 					: new ReplayTrace.Controls(action.forward(), action.backward(), action.left(), action.right(), action.jump(), action.sprint(),
 							action.sneak(), action.attack(), action.yaw_delta(), action.pitch_delta(), action.select_weapon(), action.weapon(), use, action.select_slot());
 			bot.prepare(prepared);
-			if (!caged) itemAction(actor, action, selected);
+			pickaxeSelected[actor] = selected.equals("pickaxe");
+			if (!caged) {
+				HitResult eligible = pickaxeSelected[actor] ? bot.pickAttack() : null;
+				if (eligible != null) pickaxeHits[actor] = interactionTarget(bot, fighters[1 - actor]);
+				itemAction(actor, action, selected, pickaxeHits[actor]);
+			}
 		}
 		for (ReplayPlayer bot : session.actors) {
-			HitResult hit = bot.pickAttack();
+			int actor = fighters[0] == bot ? 0 : 1;
+			HitResult hit = pickaxeSelected[actor] ? pickaxeHits[actor] : bot.pickAttack();
 			if (hit == null || !bot.isAlive()) continue;
+			if (pickaxeSelected[actor] && hit.getType() == HitResult.Type.BLOCK) continue;
 			bot.swingReplay();
 			if (hit instanceof EntityHitResult entity) bot.attack(entity.getEntity()); else bot.miss(hit);
 			session.actors.forEach(ReplayPlayer::acceptMotion);
@@ -184,7 +194,7 @@ final class LiveBridge implements LiveSession {
 		}
 		BridgeMatch.Player[] players = new BridgeMatch.Player[2];
 		for (int actor = 0; actor < 2; actor++) players[actor] = new BridgeMatch.Player(!defeated[actor] && fighters[actor].isAlive(), fighters[actor].getY(), fighters[actor].getBoundingBox());
-		BridgeMatch.Events events = match.advance(players);
+		BridgeMatch.Events events = match.advance(players, match.ticks() >= externalLimit - 1);
 		if (events.outcome() != BridgeMatch.Outcome.ONGOING || match.ticks() >= externalLimit) {
 			session.paused = true;
 			cancelForLifecycle();
@@ -204,15 +214,18 @@ final class LiveBridge implements LiveSession {
 		if (!inference.pending()) request();
 	}
 
-	private void itemAction(int actor, ReplayTrace.Controls action, String selected) {
+	private void itemAction(int actor, ReplayTrace.Controls action, String selected, HitResult pickaxeHit) {
 		ServerPlayer player = fighters[actor];
 		if (!selected.equals("pickaxe") || !action.attack()) world.cancelMining(actor);
+		if (selected.equals("pickaxe") && action.attack() && pickaxeHit == null) return;
 		if (selected.equals("golden_apple") && action.use_item() && !player.isUsingItem() && useDelay[actor] == 0) {
 			useDelay[actor] = 4;
 			player.getMainHandItem().use(session.level, player, InteractionHand.MAIN_HAND);
 		}
 		if (!selected.equals("blocks") && !selected.equals("pickaxe")) return;
-		BlockHitResult target = targetBlock(player, fighters[1 - actor]);
+		BlockHitResult target = selected.equals("pickaxe")
+				? pickaxeHit instanceof BlockHitResult block && block.getType() == HitResult.Type.BLOCK ? block : null
+				: targetBlock(player, fighters[1 - actor]);
 		if (selected.equals("blocks") && action.use_item() && useDelay[actor] == 0) {
 			useDelay[actor] = 4;
 			if (target != null && world.place(actor, target.getBlockPos(), target.getBlockPos().relative(target.getDirection()),
@@ -221,19 +234,32 @@ final class LiveBridge implements LiveSession {
 			}
 		} else if (selected.equals("pickaxe") && action.attack() && target != null) {
 			world.mine(actor, target.getBlockPos(), player.onGround());
+			player.resetAttackStrengthTicker();
+			((ReplayPlayer) player).swingReplay();
 		} else if (selected.equals("pickaxe")) world.cancelMining(actor);
 	}
 
 	private BlockHitResult targetBlock(ServerPlayer player, ServerPlayer opponent) {
+		HitResult target = interactionTarget(player, opponent);
+		return target instanceof BlockHitResult block && block.getType() == HitResult.Type.BLOCK ? block : null;
+	}
+
+	private HitResult interactionTarget(ServerPlayer player, ServerPlayer opponent) {
 		JsonObject building = session.trace.environment.definition.getAsJsonObject("experimental_bridge").getAsJsonObject("building");
 		double blockRange = building.get("block_range").getAsDouble(), entityRange = building.get("entity_range").getAsDouble();
 		Vec3 eye = player.getEyePosition();
 		Vec3 end = eye.add(player.getLookAngle().scale(Math.max(blockRange, entityRange)));
 		BlockHitResult hit = session.level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
-		if (hit.getType() != HitResult.Type.BLOCK || eye.distanceToSqr(hit.getLocation()) >= blockRange * blockRange) return null;
 		var entity = opponent.getBoundingBox().clip(eye, end);
-		if (entity.isPresent() && eye.distanceToSqr(entity.get()) < eye.distanceToSqr(hit.getLocation())) return null;
-		return hit;
+		double blockDistance = hit.getType() == HitResult.Type.BLOCK ? eye.distanceToSqr(hit.getLocation()) : eye.distanceToSqr(end);
+		if (opponent.isAlive() && entity.isPresent() && eye.distanceToSqr(entity.get()) < blockDistance) {
+			if (eye.distanceToSqr(entity.get()) < entityRange * entityRange) return new EntityHitResult(opponent, entity.get());
+			Vec3 location = entity.get();
+			return BlockHitResult.miss(location, Direction.getApproximateNearest(end.x - eye.x, end.y - eye.y, end.z - eye.z), BlockPos.containing(location));
+		}
+		if (hit.getType() == HitResult.Type.BLOCK && blockDistance < blockRange * blockRange) return hit;
+		Vec3 location = hit.getLocation();
+		return BlockHitResult.miss(location, Direction.getApproximateNearest(end.x - eye.x, end.y - eye.y, end.z - eye.z), BlockPos.containing(location));
 	}
 
 	boolean participant(ServerPlayer player) { return humanSlot >= 0 && fighters[humanSlot] == player; }
@@ -248,8 +274,9 @@ final class LiveBridge implements LiveSession {
 	boolean attackAllowed(ServerPlayer player, int target) {
 		if (!participant(player)) return fighters[0].getId() != target && fighters[1].getId() != target;
 		String slot = kits[humanSlot].slot(player.getInventory().getSelectedSlot());
-		return !locked() && fighters[1 - humanSlot].getId() == target && !slot.equals("pickaxe")
-				&& !slot.equals("blocks") && !slot.equals("golden_apple");
+		return !locked() && fighters[1 - humanSlot].getId() == target
+				&& !slot.equals("blocks") && !slot.equals("golden_apple")
+				&& (!slot.equals("pickaxe") || interactionTarget(player, fighters[1 - humanSlot]) instanceof EntityHitResult);
 	}
 	void humanBreak(ServerboundPlayerActionPacket.Action action, BlockPos position) {
 		if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {
@@ -316,7 +343,8 @@ final class LiveBridge implements LiveSession {
 		byte[][][][] voxels = new byte[requestedSeats.length][][][];
 		JsonArray goals = session.trace.environment.definition.getAsJsonObject("experimental_bridge").getAsJsonArray("goals");
 		var featureRules = new BridgeObservationEncoder.MatchRules(goalsToWin, maxTicks, cageTicks, refillTicks);
-		var matchState = new BridgeObservationEncoder.MatchState(new int[]{match.score(0), match.score(1)}, match.ticks(), match.cageRemaining());
+		var matchState = new BridgeObservationEncoder.MatchState(new int[]{match.score(0), match.score(1)},
+				match.ticks(), match.cageRemaining(), new int[]{match.respawnAge(0), match.respawnAge(1)});
 		for (int index = 0; index < requestedSeats.length; index++) {
 			int actor = requestedSeats[index];
 			ServerPlayer player = fighters[actor];

@@ -251,13 +251,15 @@ __global__ void observeBridgeEnvironments(BatchView batch, const BridgeMatchRule
     if (index >= count || *status != 0) return;
     const auto world = index / 2;
     const int player = static_cast<int>(index % 2);
-    const int features = match_version == 1 ? bridge_match_feature_count_v1 : bridge_match_feature_count_v2;
+    const int features = match_version == 1 ? bridge_match_feature_count_v1
+        : match_version == 2 ? bridge_match_feature_count_v2 : bridge_match_feature_count_v3;
     auto* match = match_output + std::size_t(index) * features;
     auto* voxels = voxel_output + std::size_t(index) * bridge_local_voxel_count;
     const auto& actor = batch.players[index];
     const bool match_valid = match_version == 1
         ? bridgeMatchFeaturesV1(*rules, matches[world], player, match)
-        : bridgeMatchFeaturesV2(actor, *rules, matches[world], player, match);
+        : match_version == 2 ? bridgeMatchFeaturesV2(actor, *rules, matches[world], player, match)
+        : bridgeMatchFeaturesV3(actor, *rules, matches[world], player, match);
     const bool voxels_valid = bridgeLocalVoxels(batch.block_worlds[world], actor.position, actor.yaw, player, voxels);
     if (!match_valid || !voxels_valid) {
         for (int feature = 0; feature < features; ++feature) match[feature] = 0.0F;
@@ -381,6 +383,7 @@ __global__ void resetFixedWorlds(BatchView batch, const std::uint8_t* mask,
         batch.projectile_states[index].bows[player].ordinary_arrows = batch.players[actor].ordinary_arrow_count;
         if (bridge_rules) {
             resetBridgeKit(bridge_states[index], *bridge_rules, initial_players[actor], player);
+            initializeBridgeHeldItem(batch.players[actor], bridge_rules->kits[player], bridge_states[index].kits[player]);
             const auto& goal = bridge_rules->goals[1 - player];
             const Vec3 target{(goal.lower.x + goal.upper.x) / 2.0, (goal.lower.y + goal.upper.y) / 2.0,
                               (goal.lower.z + goal.upper.z) / 2.0};
@@ -1094,9 +1097,10 @@ void CudaBatch::registerBehaviorBuffer(float* events, std::size_t count) {
 void CudaBatch::registerBridgeBuffers(float* match, std::size_t match_count, std::uint8_t* voxels,
                                       std::size_t voxel_count, std::uint8_t* scored, std::size_t scored_count,
                                       double* task_terms, std::size_t task_count, int match_version) {
-    const auto features = match_version == 1 ? bridge_match_feature_count_v1 : bridge_match_feature_count_v2;
+    const auto features = match_version == 1 ? bridge_match_feature_count_v1
+        : match_version == 2 ? bridge_match_feature_count_v2 : bridge_match_feature_count_v3;
     if (!storage_->bridge_objectives.data || !storage_->action_status.data
-        || !match || !voxels || !scored || !task_terms || (match_version != 1 && match_version != 2)
+        || !match || !voxels || !scored || !task_terms || (match_version != 1 && match_version != 2 && match_version != 3)
         || match_count != checkedProduct(storage_->players.count, std::size_t(features))
         || voxel_count != checkedProduct(storage_->players.count, std::size_t(bridge_local_voxel_count))
         || scored_count != storage_->players.count || task_count != checkedProduct(storage_->players.count, 4)) {

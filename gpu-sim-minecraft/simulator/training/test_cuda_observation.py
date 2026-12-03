@@ -633,7 +633,7 @@ class CUDAObservationChecks(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "resident-bridge.json"
         path.write_text(json.dumps(scene), encoding="utf-8")
-        descriptor = bridge_observation_descriptor(3)
+        descriptor = bridge_observation_descriptor(4)
         options = {"environment": path, "contract": contract, "max_ticks": 20, "seed": 7, "bridge": bridge}
         with Environment(2, device="cpu", library=os.environ["MCSIM_TEST_CPU_LIBRARY"], **options) as cpu, \
              Environment(2, device="cuda", library=os.environ["MCSIM_TEST_CUDA_LIBRARY"], **options) as cuda:

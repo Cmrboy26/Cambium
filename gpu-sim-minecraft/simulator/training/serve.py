@@ -14,7 +14,10 @@ import time
 import numpy as np
 import torch
 
-from simulator.training.models import checkpoint_model_descriptor, create_model, load_trusted_models
+from simulator.training.agent_api import ActorRng
+from simulator.training.models import (AGENT_CHECKPOINT_FORMATS, AgentModelAdapter, checkpoint_model_descriptor,
+                                       create_model, load_inference_weights, load_trusted_models,
+                                       validate_checkpoint_identity, validate_inference_checkpoint)
 from simulator.training.bridge import validate_bridge
 from simulator.training.environment import SCHEMA, SCHEMAS
 from simulator.training.contract import (CATALOGUE_HASH, fingerprint, from_legacy, reject_structured_bridge_checkpoint,
@@ -55,7 +58,8 @@ class Policy:
         if device == "cuda" and not torch.cuda.is_available():
             raise ValueError("CUDA inference requested but unavailable")
         saved = torch.load(self.path, map_location=self.device, weights_only=True)
-        manifest = saved.get("metadata", {})
+        manifest = validate_inference_checkpoint(saved)
+        agent_format = saved["format"] in AGENT_CHECKPOINT_FORMATS
         reject_structured_bridge_checkpoint(manifest)
         reject_bridge_checkpoint(manifest)
         schema = next((candidate for candidate in SCHEMAS.values() if manifest.get("schema") == candidate), None)
@@ -64,8 +68,7 @@ class Policy:
                 schema = validate_contract(manifest.get("schema"))
             except (ValueError, TypeError, KeyError) as error:
                 raise ValueError("Checkpoint is not a compatible standalone two-player PPO policy") from error
-        if (saved.get("format") != "minecraft_sim_ppo" or saved.get("version") != 1
-            or schema is None or manifest.get("players_per_environment") != 2
+        if (schema is None or manifest.get("players_per_environment") != 2
                 or manifest.get("learner") not in ("both_shared_policy", "opponent_pool")):
             raise ValueError("Checkpoint is not a compatible standalone two-player PPO policy")
         self.schema = schema
@@ -83,17 +86,15 @@ class Policy:
                 raise ValueError("Policy weapon action outside scenario loadout")
         json.dumps(definition, allow_nan=False)
         torch.manual_seed(seed)
-        self.model = create_model(checkpoint_model_descriptor(manifest, None), self.schema["observation_dim"], None, hidden,
-            dict(zip(self.contract["action_names"], self.contract["action_sizes"]))).to(self.device)
-        try:
-            self.model.load_state_dict(saved["model"], strict=True)
-        except (KeyError, TypeError, RuntimeError) as error:
-            raise ValueError("Checkpoint model parameters do not match its policy contract") from error
-        if not all(torch.isfinite(parameter).all() for parameter in self.model.parameters()):
-            raise ValueError("Checkpoint contains non-finite parameters")
+        architecture = checkpoint_model_descriptor(manifest, None)
+        self.model = create_model(architecture, self.schema["observation_dim"], None, hidden,
+            dict(zip(self.contract["action_names"], self.contract["action_sizes"])), policy=self.contract).to(self.device)
+        validate_checkpoint_identity(self.model, architecture, required=agent_format)
+        load_inference_weights(self.model, saved.get("model"), strict_tensors=agent_format)
         self.model.eval()
         self.deterministic = deterministic
         self.fixed = fixed_indices(self.contract, manifest.get("controls", {"fixed": {}}))
+        self.actor_rng = ActorRng(self.device, seed) if isinstance(self.model, AgentModelAdapter) else None
         self.lock = threading.Lock()
         self.info = {"protocol": 1, "schema": self.schema, "environment": definition,
                      "contract": self.contract, "contract_hash": fingerprint(self.contract),
@@ -111,12 +112,17 @@ class Policy:
             raise ValueError("Single-player inference requires the negotiated policy contract hash")
         observations = inference_observations(request, self.schema, self.info["contract_hash"], players)
         with self.lock:
-            logits, _ = self.model(torch.as_tensor(observations, device=self.device))
-            actions = torch.stack([
-                torch.full((players,), self.fixed[name], dtype=torch.long, device=self.device) if name in self.fixed
-                else logits[name].argmax(-1) if self.deterministic
-                else torch.distributions.Categorical(logits=logits[name]).sample()
-                for name in self.schema["action_names"]], dim=-1).cpu().tolist()
+            inputs = torch.as_tensor(observations, device=self.device)
+            if isinstance(self.model, AgentModelAdapter):
+                actions = self.model.act(inputs, deterministic=self.deterministic,
+                                         fixed=self.fixed, rng=self.actor_rng).cpu().tolist()
+            else:
+                logits, _ = self.model(inputs)
+                actions = torch.stack([
+                    torch.full((players,), self.fixed[name], dtype=torch.long, device=self.device) if name in self.fixed
+                    else logits[name].argmax(-1) if self.deterministic
+                    else torch.distributions.Categorical(logits=logits[name]).sample()
+                    for name in self.schema["action_names"]], dim=-1).cpu().tolist()
         return {"protocol": 1, "session": request["session"], "tick": request["tick"],
             "contract_hash": self.info["contract_hash"], "actions": actions}
 

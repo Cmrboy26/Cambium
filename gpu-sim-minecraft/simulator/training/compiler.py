@@ -17,8 +17,9 @@ from simulator.training.contract import (CAPABILITIES, RULES, resolve_scenario, 
                                          validate_bridge_observation_descriptor)
 from simulator.training.environment import BRIDGE_UNSUPPORTED_REWARDS, REWARD_NAMES, MAX_MAX_TICKS
 from simulator.training.models import validate_model_descriptor
+from simulator.training.algorithm import validate_algorithm_descriptor
 from simulator.training.plans import (
-    EpisodeSampler, _opponent_mix, _scenario, advance_rule, fields, finite, positive,
+    BridgeEpisodeSampler, EpisodeSampler, _choices, _opponent_mix, _scenario, advance_rule, fields, finite, positive,
 )
 from simulator.training.policies import fixed_indices
 
@@ -292,6 +293,13 @@ def _structured_opponents(value):
         raise ValueError("Structured Bridge supports self-play, checkpoint and scripted stationary_target or bridge_fixed_lane opponents only")
 
 
+def _resolved_scenario(value):
+    scenario = _scenario(value, prepare_bridge_sampling=True)
+    if "bridge" in scenario and any(scenario.get(name) for name in ("spawns", "equipment")):
+        BridgeEpisodeSampler(scenario, 1, 0)
+    return scenario
+
+
 def _validate_bridge_opponents(policy, scenario, opponents):
     if policy["ticks_per_action"] != 1:
         raise ValueError("Bridge research requires ticks_per_action 1")
@@ -299,12 +307,10 @@ def _validate_bridge_opponents(policy, scenario, opponents):
     reserved = {index for kit in kits for index, item in enumerate(kit["slots"])
                 if item in ("pickaxe", "blocks", "golden_apple")}
     if reserved:
-        forbidden = {"self.attack_charge", "self.weapon_damage_fraction", "opponent.weapon_damage_fraction",
-                     "self.weapon_speed_fraction", "opponent.weapon_speed_fraction"}
         for observation in policy["observations"]:
             feature = observation["feature"]
-            if feature in forbidden or any(feature.startswith(f"self.weapon_slot_{slot}.") for slot in reserved):
-                raise ValueError("Bridge reserved kit items cannot use weapon charge or slot attribute observations")
+            if any(feature.startswith(f"self.weapon_slot_{slot}.") for slot in reserved):
+                raise ValueError("Bridge reserved kit items cannot use slot attribute observations")
     for action in policy["actions"]:
         name, choices = action["name"], action["values"]
         neutral = "neutral" if name == "movement" else 0 if name in ("yaw", "pitch", "weapon") else False
@@ -313,6 +319,10 @@ def _validate_bridge_opponents(policy, scenario, opponents):
     players = scenario["arenas"][0]["environment"]["players"]
     if "weapon" in policy["action_names"] and any(player["loadout"].get("selected", 0) != 0 for player in players):
         raise ValueError("Bridge stationary opponent requires initial weapon slot 0")
+    sampled = scenario.get("equipment", {}).get("loadout", {})
+    if ("weapon" in policy["action_names"] and "selected" in sampled
+            and any(value != 0 for value in _choices(sampled["selected"]))):
+        raise ValueError("Bridge stationary opponent requires sampled initial weapon slot 0")
     for opponent in opponents.values():
         if opponent.get("type") in ("self_play", "frozen_self_play", "checkpoint"):
             continue
@@ -323,6 +333,8 @@ def _validate_bridge_opponents(policy, scenario, opponents):
         if opponent["controller"] == "bridge_fixed_lane":
             from simulator.training.controllers import BridgeFixedLaneController
 
+            if any(key in scenario.get("spawns", {}) for key in ("region", "yaw")):
+                raise ValueError("bridge_fixed_lane does not support sampled spawn positions or yaw")
             controller = BridgeFixedLaneController(policy, count=1, seed=0, options=opponent.get("options", {}))
             if controller.place_blocks:
                 kits = scenario["bridge"].get("kits", [])
@@ -354,7 +366,7 @@ def _resolved_condition(value, policy, opponents):
     for arena in scenario["arenas"]:
         fields(arena, ("environment", "weight"), "resolved arena")
         arena["environment"] = _concrete(arena.get("environment"))
-    result["scenario"] = _scenario(scenario)
+    result["scenario"] = _resolved_scenario(scenario)
     _opponent_mix(result.get("opponents"), opponents)
     controls = fields(result.get("controls", {"fixed": {}}), ("fixed",), "controls")
     fixed_indices(policy, controls)
@@ -398,7 +410,8 @@ def _resolved_evaluations(value, policy, opponents):
 
 def _resolved(value, base_dir):
     fields(value, ("format", "version", "name", "seed", "policy", "learner", "opponents",
-                   "stages", "evaluations", "scenario", "snapshots", "bridge_observation", "model"), "resolved experiment")
+                   "stages", "evaluations", "scenario", "snapshots", "bridge_observation", "model",
+                   "algorithm"), "resolved experiment")
     _version(value, "minecraft_sim_experiment", 1, "resolved experiment")
     result = deepcopy(value)
     result["name"] = _name(result.get("name"), "Experiment name")
@@ -407,6 +420,8 @@ def _resolved(value, base_dir):
     result["learner"] = _learner(result.get("learner", {}))
     if "model" in result:
         result["model"] = validate_model_descriptor(result["model"])
+    if "algorithm" in result:
+        result["algorithm"] = validate_algorithm_descriptor(result["algorithm"])
     if "bridge_observation" in result:
         result["bridge_observation"] = validate_bridge_observation_descriptor(result["bridge_observation"])
         _structured_opponents(result.get("opponents"))
@@ -506,7 +521,7 @@ class _Authoring:
                 if component in raw:
                     scenario[component] = deepcopy(raw[component])
             self.environments[path] = {
-                "scenario": _scenario(scenario), "environment_name": raw["name"], "arena_names": [arena["name"]],
+                "scenario": _resolved_scenario(scenario), "environment_name": raw["name"], "arena_names": [arena["name"]],
             }
         return deepcopy(self.environments[path])
 
@@ -521,8 +536,6 @@ class _Authoring:
             result = {key: deepcopy(base[key]) for key in RESOLVED_CONDITION_FIELDS if key in base}
         scenario = result["scenario"]
         changes = fields(value.get("task_override", {}), ("max_ticks", "rewards"), "task override")
-        if "bridge" in scenario and any(key in value for key in ("spawns", "equipment")):
-            raise ValueError("Bridge does not support sampling")
         if "bridge" in scenario and "max_ticks" in changes:
             raise ValueError("Bridge does not support max_ticks task overrides")
         for component in ("spawns", "equipment"):
@@ -538,7 +551,7 @@ class _Authoring:
         task.update(changes)
         task = _task(task)
         concrete.update(max_ticks=task["max_ticks"], reward_weights=task["rewards"])
-        result["scenario"] = _scenario(scenario)
+        result["scenario"] = _resolved_scenario(scenario)
         if base is not None and "opponents" not in value:
             result["opponents"] = deepcopy(base["opponents"])
         else:
@@ -597,7 +610,8 @@ def resolve_experiment(value, base_dir):
     if value.get("format") == "minecraft_sim_experiment":
         return _resolved(value, base_dir)
     fields(value, ("format", "version", "name", "seed", "policy", "environment", "learner",
-                   "opponents", "mixtures", "stages", "evaluations", "snapshots", "bridge_observation", "model"), "training plan")
+                   "opponents", "mixtures", "stages", "evaluations", "snapshots", "bridge_observation", "model",
+                   "algorithm"), "training plan")
     _version(value, "minecraft_sim_training_plan", 2, "training plan")
     if "bridge_observation" in value:
         validate_bridge_observation_descriptor(value["bridge_observation"])
@@ -628,6 +642,8 @@ def resolve_experiment(value, base_dir):
         result["bridge_observation"] = deepcopy(value["bridge_observation"])
     if "model" in value:
         result["model"] = validate_model_descriptor(value["model"])
+    if "algorithm" in value:
+        result["algorithm"] = validate_algorithm_descriptor(value["algorithm"])
     named_stages = {}
     for stage in stages:
         fields(stage, (*CONDITION_FIELDS, "name", "advance", "evaluations", "snapshots"), "stage")

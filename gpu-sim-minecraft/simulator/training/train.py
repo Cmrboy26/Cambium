@@ -1,6 +1,7 @@
 """Train a resolved experiment compiled from arena, environment, policy and plan."""
 
 import argparse
+import json
 from pathlib import Path
 
 from simulator.training.compiler import LEARNER_DEFAULTS, _learner
@@ -12,6 +13,16 @@ def positive(value):
     result = int(value)
     if result < 1:
         raise argparse.ArgumentTypeError("Expected a positive integer")
+    return result
+
+
+def json_object(value):
+    try:
+        result = json.loads(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected a JSON object") from error
+    if not isinstance(result, dict):
+        raise argparse.ArgumentTypeError("Expected a JSON object")
     return result
 
 
@@ -33,6 +44,12 @@ def arguments(argv=None):
     parser.add_argument("--library", help="Explicit native training DLL/SO")
     parser.add_argument("--trusted-model-module", action="append", default=[],
                         help="Explicitly import a trusted Python module that registers model factories")
+    parser.add_argument("--trusted-trainer-module", action="append", default=[],
+                        help="Explicitly trust a trainer registration module")
+    parser.add_argument("--resolved-options", help="Immutable per-run resolved model options JSON snapshot")
+    parser.add_argument("--trainer", help="Opt in to a registered v1 trainer")
+    parser.add_argument("--trainer-version", type=positive, help="Registered trainer version (default 1)")
+    parser.add_argument("--trainer-options", type=json_object, help="Trainer options as a JSON object")
     parser.add_argument("--output", help="Run directory; default timestamp or resumed checkpoint directory")
     parser.add_argument("--save-every", type=positive, default=10)
     replay = parser.add_mutually_exclusive_group()
@@ -72,6 +89,40 @@ def arguments(argv=None):
         options.plan = str(ROOT / "simulator/setups/curricula/shield-axe-curriculum.json")
     if options.plan:
         options.plan = str(Path(options.plan).resolve())
+    if options.resolved_options:
+        try:
+            from simulator.training.plans import load_plan
+            from simulator.training.submit_form import resolve_model_configuration, resume_trainer_identity
+
+            if not options.plan:
+                raise ValueError("A resolved options snapshot requires an explicit plan")
+            with open(options.resolved_options, encoding="utf-8") as stream:
+                snapshot = json.load(stream)
+            if type(snapshot) is not dict or type(snapshot.get("model")) is not dict:
+                raise ValueError("Invalid resolved options snapshot")
+            model = snapshot["model"]
+            if type(model.get("options")) is not dict:
+                raise ValueError("Invalid resolved model options")
+            plan = load_plan(options.plan)
+            for name in LEARNER_DEFAULTS:
+                if getattr(options, name) is not None:
+                    plan["learner"][name] = getattr(options, name)
+            expected = resolve_model_configuration(
+                plan, options.trusted_model_module, model["options"], snapshot.get("legacy_hidden_dim"),
+                trainer_modules=options.trusted_trainer_module, trainer_name=options.trainer,
+                trainer_version=options.trainer_version, trainer_options=options.trainer_options,
+                saved_identity=resume_trainer_identity(options.resume))
+            if json.dumps(expected, sort_keys=True) != json.dumps(snapshot, sort_keys=True):
+                raise ValueError("Resolved options snapshot does not match the selected plan and trusted schema")
+            if "legacy_hidden_dim" in snapshot:
+                if options.hidden_dim is not None and options.hidden_dim != snapshot["legacy_hidden_dim"]:
+                    raise ValueError("hidden-dim differs from the resolved options snapshot")
+                options.hidden_dim = snapshot["legacy_hidden_dim"]
+            elif options.hidden_dim is not None and options.hidden_dim != model["options"].get("hidden_dim"):
+                raise ValueError("hidden-dim differs from the resolved model options")
+            options.resolved_snapshot = snapshot
+        except (ValueError, OSError, ImportError) as error:
+            parser.error(str(error))
     return options
 
 

@@ -27,8 +27,9 @@ resident path also supports structured Bridge as described below. Normal duel ba
 
 Authored Bridge environments place this configuration in their `bridge` field;
 the resolved scenario retains it separately from the native scene. The supported
-research subset has one fixed arena per stage and fixed spawns/loadouts, existing scalar
-policy features or the opt-in local voxel model. Generic combat and shaping reward
+research subset has one arena per stage, fixed Bridge kits and fixed or sampled
+spawns/loadouts, with existing scalar policy features or the opt-in local voxel model.
+Generic combat and shaping reward
 weights are supported; `won_duel` is rejected.
 Supported opponents are stationary targets, fixed-lane runners, compatible
 structured Bridge checkpoints, and current or frozen self-play. The fixed-lane runner follows its initial north/south heading;
@@ -64,7 +65,7 @@ and evaluations may use different fixed Bridge configurations, including task
 rewards and match rules. A changed Bridge scenario recreates worlds at the stage
 boundary; evaluation uses its own batch. Replay
 export runs a separate sampled match; it is not a recording of an in-progress
-training world. Per-episode sampling and `task_override.max_ticks` are rejected.
+training world. Bridge `task_override.max_ticks` remains unsupported.
 Fabric has experimental absolute Bridge replay; input replay and live
 Bridge matches remain unsupported. Bridge checkpoints preserve reset counters
 and resume with fresh episodes; checkpoints missing those counters cannot be resumed.
@@ -79,7 +80,10 @@ independent weights; zero disables either term. The version-2 input requires
 `actor_task_state_version: 1` and uses new, incompatible model weights. The
 portable version-3 descriptor retains the version-2 feature layout but has a
 distinct checkpoint identity and supports host and resident sampling. The
-shared [descriptor registry](../../contracts/bridge_observation_descriptors.json)
+version-4 descriptor appends own respawn age, clipped at 100 ticks, with its
+own checkpoint identity and the lifecycle specified in Bridge mode. Its
+18-feature model weights are incompatible with versions 1–3. The global lane
+tensor is deferred. The shared [descriptor registry](../../contracts/bridge_observation_descriptors.json)
 owns the exact published descriptors; regenerate Java fingerprints with
 `python -B scripts/generate-contract.py` and explicitly implement or reject
 each live layout. A registry entry does not automatically imply live support.
@@ -97,8 +101,8 @@ Bridge rules against its arena before serving and preserves the separate match
 clock and external training cutoff. It reuses the structured checkpoint
 controller and rejects malformed shapes, categories and incompatible checkpoints.
 The ordinary `Policy` and duel configuration paths still reject Bridge. The
-Java structured client and pure encoders have headless tests for descriptor
-versions 1, 2 and 3. The experimental Minecraft world controller is wired but
+Java structured client and pure encoders support descriptor
+versions 1, 2, 3 and 4. The experimental Minecraft world controller is wired but
 not validated in-game; `minecraft_bridge_supported` remains false.
 `Environment.item_progress()` exposes the actor's current eating and mining
 fractions in any host-staged batch; `actor_task_state()` exposes pose, countdown,
@@ -141,12 +145,15 @@ The Bridge match clock produces `terminated`; the constructor's separate
 also enables the mode on an existing batch and resets all worlds.
 
 Optional `kits` is a two-element array, one per player, whose objects contain
-`slots`, `blocks` and `golden_apples`. Slot names are `empty`, `sword`, `bow`,
+`slots`, `blocks`, `golden_apples` and optional `pickaxe_material`. Slot names are `empty`, `sword`, `bow`,
 `pickaxe`, `blocks` or `golden_apple`; nonempty names are unique. Counts are
 integers from 0 to 64 and require the corresponding slot when positive. A kit
 must match the scene loadout exactly: sword and bow slots contain the matching
 weapon, while all other kit slots contain `minecraft:air` placeholders. The
 scene loadout still owns the initial selected slot and initial arrow count.
+Pickaxe material is `wooden`, `stone`, `copper`, `golden`, `iron`, `diamond`,
+or `netherite`; omission means `diamond` for legacy kits. An explicit material
+requires a pickaxe slot.
 For example, the following kit corresponds to scene weapons
 `["minecraft:diamond_sword", "minecraft:bow", "minecraft:air", "minecraft:air", "minecraft:air"]`:
 
@@ -159,15 +166,17 @@ For example, the following kit corresponds to scene weapons
 including item counts, selected slot and refill progress; it is not a policy
 observation. Death restores only that player's kit, a nonwinning goal restores
 both, and a full reset restores selected matches. Without the optional building
-configuration, pickaxe and block actions are suppressed. Holding use with a
+configuration block placement and mining are disabled; pickaxe melee remains
+available. Holding use with a
 golden apple selected consumes one after 32 ticks; release, slot change, death
 or cage filtering cancels use. The experimental subset grants four absorption
 points and regeneration for 100 ticks, with absorption lasting up to 2400 ticks.
 Death, goal and match resets clear the affected players' transient effects.
 General effects and structured score observations remain unimplemented.
-For reserved non-weapon slots, the adapter rejects legacy equipment observations,
-weapon charge/attribute features and weapon-slot features for those slots rather
-than reporting their `minecraft:air` placeholders as the actual kit items.
+For reserved non-weapon slots, the adapter rejects legacy equipment observations
+and weapon-slot features for those slots rather than reporting their
+`minecraft:air` placeholders as the actual kit items. The native adapter exposes
+selected-item attack charge, damage and speed from the actual held item.
 
 Optional `building` requires explicit kits and takes one to eight half-open
 build zones, `block_range`, `entity_range`, `hardness`, `mining_speed` and
@@ -184,8 +193,10 @@ blocks are protected and only placed overlays can be broken. Placement consumes
 one block only on success and checks player occupancy and the zone. Mining uses
 the explicitly supplied hardness/speed/tool values and the grounded/airborne
 multiplier; it does not implement tool materials, effects, fluids, enchantment,
-durability or drops. Pickaxe attacks against entities are suppressed. Held use
-repeats after four ticks; mining cancels on release or target/slot change.
+durability or drops. Pickaxe entity attacks use material-derived vanilla combat
+attributes and the shared attack cooldown; block targets use held mining. Held use
+repeats after four ticks; mining cancels on release, target change or a different
+held item, but identical items in different slots retain progress.
 This is an experimental subset, not a claim of captured vanilla or Hypixel parity.
 Configure building before registering CUDA observation buffers.
 
@@ -203,8 +214,13 @@ reject Bridge; per-step shared reward totals are supported. The additive native 
 `mcsim_build_info` advertises
 `bridge_host_batch_version: 3` for mutable building and
 `bridge_local_voxels_version: 1` for the grid, and `bridge_shared_reward_version: 1`
-for shared rewards. Older libraries reject nonzero Bridge shared weights. Focused CPU and T4 checks
+for shared rewards. `bridge_pickaxe_mechanics_version: 1` is required for kits
+with a pickaxe; rebuild older libraries. Older libraries reject nonzero Bridge shared weights. Focused CPU and T4 checks
 cover the experimental host batch; see the [Phase 1 tracker](../../docs/BRIDGE_PHASE1_CHECKLIST.md)
+
+The public JSON-based training ABI remains 5. The internal Bridge rules and
+mining-state layouts changed; rebuild CPU and CUDA together and do not restore
+raw resident diagnostics from a different native source hash.
 for evidence and remaining integration and conformance gates.
 
 The native library exposes a small C ABI through `ctypes`, without pybind11 or
@@ -252,7 +268,7 @@ decode actions.
 
 `Environment.register_cuda_resident()` registers rewards, termination,
 truncation, losses, contribution and reset-mask tensors after registering
-observations and actions. Bridge additionally requires the portable version-3
+observations and actions. Bridge additionally requires the portable version-3 or version-4
 descriptor and registers match, voxel, score and task-reward tensors.
 For duels, `register_cuda_resident(behavior_events=True)` additionally registers
 the raw per-player wind impulse, mace-smash and grounded events used by evaluation.
@@ -291,6 +307,18 @@ Native per-world reset counters are saved and restored at checkpoint boundaries
 so those fresh episodes use the next device-side physics seeds.
 Resident collection profiles do not include host-native physics breakdowns.
 No throughput improvement is implied without a matched benchmark.
+
+Host-staged Bridge supports world and episode spawn/equipment sampling with
+`BridgeEpisodeSampler`, separate per-world spawn and equipment RNG streams and
+versioned, scenario-bound checkpoint state. The 256-attempt/corner-fallback
+policy fails explicitly when it cannot find a valid pair, but does not prove
+that the region contains no valid interior pair. Every returned sample is
+checked against the Bridge rules, including potential generated terrain and
+both kits. All equipment choices must be kit-compatible for both players.
+Resident training and evaluation require fixed Bridge spawns and equipment;
+`auto` reports a host fallback. Sampled players are assigned through selective
+episode reset and retained across death and goal resets. Sampler state and
+native reset counters are checkpointed together; resume starts fresh episodes.
 
 ## Learner Configuration
 
@@ -826,8 +854,7 @@ preserves the historical maximum of 16 worlds. Behavior evaluations require a
 native library advertising `behavior_events_version: 1`.
 
 When the effective rollout backend is `cuda-resident`, each suite is checked
-independently for resident evaluation. Supported Bridge suites use the portable
-version-3 descriptor and the resident Bridge opponents; supported duel suites use
+independently for resident evaluation. Supported Bridge suites use a portable version-3 or version-4 descriptor and the resident Bridge opponents; supported duel suites use
 stationary or current-policy opponents and require `cuda_resident_behavior_version: 1`.
 Both require one arena and no per-episode spawn/equipment sampling; Bridge also
 requires fixed spawns and equipment. Unsupported suites use host evaluation and

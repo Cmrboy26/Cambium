@@ -5,6 +5,7 @@ import hashlib
 from itertools import combinations, product
 import json
 import math
+import operator
 from pathlib import Path
 
 import numpy as np
@@ -209,7 +210,7 @@ def reached(rule, progress, evaluation):
     return progress[key] >= value
 
 
-def _scenario(value):
+def _scenario(value, *, prepare_bridge_sampling=False):
     fields(value, ("base", "arenas", "spawns", "equipment", "bridge"), "scenario")
     scenario = deepcopy(value)
     if ("base" in scenario) == ("arenas" in scenario):
@@ -218,7 +219,8 @@ def _scenario(value):
         scenario["arenas"] = [{"base": scenario.pop("base"), "weight": 1}]
     weights(scenario["arenas"])
     if "bridge" in scenario:
-        if len(scenario["arenas"]) != 1 or "spawns" in scenario or "equipment" in scenario:
+        if (len(scenario["arenas"]) != 1
+                or (not prepare_bridge_sampling and ("spawns" in scenario or "equipment" in scenario))):
             raise ValueError("Bridge requires one fixed arena without spawn or equipment sampling")
     for arena in scenario["arenas"]:
         fields(arena, ("base", "environment", "weight"), "arena")
@@ -324,6 +326,19 @@ class EpisodeSampler:
                     cache[component] = None
         self.scenario = deepcopy(scenario)
 
+    def _component_rng(self, world, component):
+        return self.spawn_rng if component == "spawns" else self.gear_rng
+
+    def _valid_sample_positions(self, positions, minimum, players, base):
+        return (self._separated(positions, minimum)
+                and all(self._valid_position(position, base) for position in positions))
+
+    def _valid_fallback_pair(self, positions, minimum, players, base):
+        return self._separated(positions, minimum)
+
+    def _validate_sample_players(self, players, base):
+        return players
+
     def players(self, world, counters=None):
         base = self.scenario["arenas"][self.arenas[world]]["environment"]
         players = [{**player, "loadout": {**player["loadout"], "armor": dict(player["loadout"]["armor"])}}
@@ -332,7 +347,8 @@ class EpisodeSampler:
         gear = self.scenario.get("equipment")
         if gear:
             if gear["sample"] == "episode" or cache["equipment"] is None:
-                cache["equipment"] = [draw(gear["loadout"], self.gear_rng) for _ in range(2)]
+                rng = self._component_rng(world, "equipment")
+                cache["equipment"] = [draw(gear["loadout"], rng) for _ in range(2)]
             for player, loadout in zip(players, cache["equipment"]):
                 player["loadout"].update({name: value for name, value in loadout.items() if name != "armor"})
                 player["loadout"]["armor"].update(loadout.get("armor", {}))
@@ -343,6 +359,7 @@ class EpisodeSampler:
         spawn = self.scenario.get("spawns")
         if spawn:
             if spawn["sample"] == "episode" or cache["spawns"] is None:
+                rng = self._component_rng(world, "spawns")
                 poses = [{key: deepcopy(player[key]) for key in ("position", "yaw", "pitch") if key in player}
                          for player in players]
                 if "region" in spawn:
@@ -350,37 +367,37 @@ class EpisodeSampler:
                     for _ in range(256):
                         if counters is not None:
                             counters["spawn_attempts"] = counters.get("spawn_attempts", 0) + 1
-                        positions = self.spawn_rng.uniform(spawn["region"]["min"], spawn["region"]["max"],
-                                                           size=(2, 3)).tolist()
+                        positions = rng.uniform(spawn["region"]["min"], spawn["region"]["max"],
+                                                size=(2, 3)).tolist()
                         for pose, position in zip(poses, positions):
                             pose["position"] = position
-                        if (self._separated([pose["position"] for pose in poses], minimum)
-                                and all(self._valid_position(pose["position"], base) for pose in poses)):
+                        if self._valid_sample_positions(positions, minimum, players, base):
                             break
                     else:
                         if counters is not None:
                             counters["spawn_fallbacks"] = counters.get("spawn_fallbacks", 0) + 1
                         axes = [sorted({low, high}) for low, high in zip(spawn["region"]["min"], spawn["region"]["max"])]
                         corners = [list(position) for position in product(*axes) if self._valid_position(position, base)]
-                        pairs = [pair for pair in combinations(corners, 2) if self._separated(pair, minimum)]
+                        pairs = [pair for pair in combinations(corners, 2)
+                                 if self._valid_fallback_pair(pair, minimum, players, base)]
                         if not pairs:
                             raise ValueError("Could not sample collision-free separated spawns after 256 attempts "
                                              f"and corner fallback (world {world}, region {spawn['region']}, "
                                              f"minimum_separation {minimum})")
-                        pair = pairs[int(self.spawn_rng.integers(len(pairs)))]
-                        for pose, index in zip(poses, self.spawn_rng.permutation(2)):
+                        pair = pairs[int(rng.integers(len(pairs)))]
+                        for pose, index in zip(poses, rng.permutation(2)):
                             pose["position"] = list(pair[index])
                 for pose in poses:
                     for key in ("yaw", "pitch"):
                         if key in spawn:
-                            pose[key] = draw(spawn[key], self.spawn_rng)
+                            pose[key] = draw(spawn[key], rng)
                 cache["spawns"] = poses
             for player, pose in zip(players, cache["spawns"]):
                 player.update(deepcopy(pose))
                 if "region" in spawn:
                     x, y, z = player["position"]
                     player["on_ground"] = not self._valid_position([x, y - 1e-5, z], base)
-        return resolve_players(players)
+        return self._validate_sample_players(resolve_players(players), base)
 
     @staticmethod
     def _separated(positions, minimum):
@@ -442,3 +459,132 @@ class EpisodeSampler:
         self.arenas = list(state["arenas"])
         self.cache = deepcopy(state["cache"])
         self.arena_rng, self.spawn_rng, self.gear_rng = generators
+
+
+def bridge_sampling_resident_unsupported(scenario):
+    """Reason the current resident Bridge implementation cannot use sampling."""
+    if scenario.get("bridge") is not None and any(scenario.get(name) for name in ("spawns", "equipment")):
+        return "Resident Bridge requires fixed spawns and equipment"
+    return None
+
+
+class BridgeEpisodeSampler(EpisodeSampler):
+    """Sample and validate per-world Bridge episode players and fixed kits."""
+
+    VERSION = 1
+
+    def __init__(self, scenario, count, seed):
+        prepared = _scenario(scenario, prepare_bridge_sampling=True)
+        if "bridge" not in prepared:
+            raise ValueError("Bridge sampling preparation requires a Bridge scenario")
+        base = {key: value for key, value in prepared.items() if key != "bridge"}
+        super().__init__(base, count, seed)
+        self.scenario = prepared
+        streams = np.random.SeedSequence(seed).spawn(2)
+        self.world_spawn_rng = [np.random.default_rng(child) for child in streams[0].spawn(count)]
+        self.world_gear_rng = [np.random.default_rng(child) for child in streams[1].spawn(count)]
+        self._validate_equipment_choices()
+
+    def configure(self, scenario):
+        if _scenario(scenario, prepare_bridge_sampling=True) != self.scenario:
+            raise ValueError("Changing a Bridge scenario requires a new sampler")
+
+    def _component_rng(self, world, component):
+        return (self.world_spawn_rng if component == "spawns" else self.world_gear_rng)[world]
+
+    def players(self, world, counters=None):
+        try:
+            index = operator.index(world)
+        except TypeError as error:
+            raise ValueError("Bridge sampler world index is invalid") from error
+        if isinstance(world, (bool, np.bool_)) or not 0 <= index < len(self.cache):
+            raise ValueError("Bridge sampler world index is invalid")
+        return super().players(index, counters)
+
+    def _validate_equipment_choices(self):
+        gear = self.scenario.get("equipment")
+        if not gear:
+            return
+        loadout = gear["loadout"]
+        paths = []
+        if "weapons" in loadout:
+            paths.extend((("weapons", index), _choices(value)) for index, value in enumerate(loadout["weapons"]))
+        for name in ("selected", "offhand", "arrows"):
+            if name in loadout:
+                paths.append(((name,), _choices(loadout[name])))
+        if "armor" in loadout:
+            paths.extend((("armor", slot), _choices(value)) for slot, value in loadout["armor"].items())
+        initial = deepcopy(loadout)
+        for path, candidates in paths:
+            target = initial
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = candidates[0]
+        base = self.scenario["arenas"][0]["environment"]
+        for player_index in range(2):
+            for path, candidates in paths:
+                for candidate in candidates:
+                    scene = deepcopy(base)
+                    override = deepcopy(initial)
+                    target = override
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = candidate
+                    loadout = scene["players"][player_index]["loadout"]
+                    loadout.update({name: value for name, value in override.items() if name != "armor"})
+                    loadout["armor"].update(override.get("armor", {}))
+                    scene["players"] = resolve_players(scene["players"])
+                    validate_bridge(self.scenario["bridge"], scene)
+
+    def _valid_sample_positions(self, positions, minimum, players, base):
+        if not super()._valid_sample_positions(positions, minimum, players, base):
+            return False
+        scene = {**base, "players": deepcopy(players)}
+        for player, position in zip(scene["players"], positions):
+            player["position"] = list(position)
+            x, y, z = position
+            player["on_ground"] = not self._valid_position([x, y - 1e-5, z], base)
+        try:
+            validate_bridge(self.scenario["bridge"], scene)
+        except ValueError:
+            return False
+        return True
+
+    def _valid_fallback_pair(self, positions, minimum, players, base):
+        return self._valid_sample_positions(positions, minimum, players, base)
+
+    def _validate_sample_players(self, players, base):
+        validate_bridge(self.scenario["bridge"], {**base, "players": players})
+        return players
+
+    def state_dict(self):
+        state = super().state_dict()
+        state["bridge_sampling"] = {
+            "version": self.VERSION, "scenario": plan_hash(self.scenario),
+            "spawns": [deepcopy(rng.bit_generator.state) for rng in self.world_spawn_rng],
+            "equipment": [deepcopy(rng.bit_generator.state) for rng in self.world_gear_rng],
+        }
+        return state
+
+    def load_state_dict(self, state):
+        fields(state, ("arenas", "cache", "rng", "bridge_sampling"), "Bridge sampler state")
+        state = deepcopy(state)
+        extra = state.pop("bridge_sampling", None)
+        if (not isinstance(extra, dict) or set(extra) != {"version", "scenario", "spawns", "equipment"}
+                or type(extra["version"]) is not int or extra["version"] != self.VERSION
+                or extra["scenario"] != plan_hash(self.scenario)):
+            raise ValueError("Incompatible Bridge sampling checkpoint identity")
+        streams = []
+        for component in ("spawns", "equipment"):
+            saved = extra[component]
+            if not isinstance(saved, list) or len(saved) != len(self.cache):
+                raise ValueError("Bridge sampler state world count differs")
+            generators = [np.random.default_rng() for _ in saved]
+            for rng, rng_state in zip(generators, saved):
+                try:
+                    rng.bit_generator.state = rng_state
+                except (TypeError, ValueError, KeyError) as error:
+                    raise ValueError("Invalid Bridge sampler RNG state") from error
+            streams.append(generators)
+        super().load_state_dict(state)
+        self.world_spawn_rng, self.world_gear_rng = streams

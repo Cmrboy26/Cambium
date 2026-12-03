@@ -61,8 +61,8 @@ after source/catalogue changes; restart Minecraft. No script deletes old JARs.
 
 `PolicyCatalogue.java` is generated from the root catalogue, not hand-maintained.
 `BridgeDescriptorRegistry.java` is generated from the shared Bridge observation
-registry by `python -B scripts/generate-contract.py`. Descriptor versions 1, 2
-and 3 are explicitly mapped to live encoders; a registry entry alone does not
+registry by `python -B scripts/generate-contract.py`. Descriptor versions 1, 2,
+3 and 4 are explicitly mapped to live encoders; a registry entry alone does not
 enable live support. Preserve published descriptor fingerprints and add
 cross-language fixtures when changing this contract. The helper must bundle the
 same registry; rebuild it on the target OS before rebuilding the JAR. A Python

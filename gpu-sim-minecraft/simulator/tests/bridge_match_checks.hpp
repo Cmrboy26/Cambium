@@ -4,6 +4,61 @@
 
 namespace bridge_match_checks {
 
+MCSIM_HD inline bool respawnAge() {
+    using namespace minecraft_sim;
+    PlayerState players[2]{}, initial[2]{};
+    initial[0].position = {-2, 1, 0};
+    initial[1].position = {2, 1, 0};
+    Controls queued[2]{}, held[2]{};
+    WorldState world_state;
+    WorldView world(players, queued, held, &world_state, 2, {}, {});
+    ProjectileWorldState projectiles;
+    BridgeMatchRules rules;
+    rules.goals[0] = {{-8, 0, -2}, {-6, 3, 2}};
+    rules.goals[1] = {{6, 0, -2}, {8, 3, 2}};
+    rules.cage_ticks = 2;
+    BridgeMatchState state;
+    resetBridgeMatch(world, projectiles, initial, rules, state, 1);
+    for (int tick = 0; tick < 2; ++tick) {
+        finishBridgeWorldTick(world, projectiles, initial, rules, state);
+        if (state.respawn_age[0] != 0 || state.respawn_age[1] != 0) return false;
+    }
+    for (int tick = 0; tick < 3; ++tick) finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (state.respawn_age[0] != 3 || state.respawn_age[1] != 3) return false;
+    players[0].health = 0;
+    auto events = finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.respawn[0] || state.respawn_age[0] != 0 || state.respawn_age[1] != 4) return false;
+    players[1].health = 0;
+    events = finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.respawn[1] || state.respawn_age[0] != 1 || state.respawn_age[1] != 0) return false;
+    players[0].position.x = 7;
+    events = finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.round_reset || state.respawn_age[0] != 0 || state.respawn_age[1] != 0) return false;
+    finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    players[1].health = 0;
+    events = finishBridgeWorldTick(world, projectiles, initial, rules, state, true);
+    if (!events.died[1] || events.respawn[1] || state.respawn_age[0] != 1 || state.respawn_age[1] != 1
+        || players[1].health != 0) return false;
+    resetBridgeMatch(world, projectiles, initial, rules, state, 1);
+    state.cage_remaining = 0;
+    state.respawn_age[0] = 7;
+    state.respawn_age[1] = 11;
+    players[0].position.x = 7;
+    events = finishBridgeWorldTick(world, projectiles, initial, rules, state, true);
+    if (!events.scored[0] || events.round_reset || state.respawn_age[0] != 8 || state.respawn_age[1] != 12
+        || players[0].position.x != 7) return false;
+    state.scores[0] = rules.goals_to_win - 1;
+    events = finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.terminated || state.respawn_age[0] != 9 || state.respawn_age[1] != 13) return false;
+    resetBridgeMatch(world, projectiles, initial, rules, state, 1);
+    if (state.respawn_age[0] != 0 || state.respawn_age[1] != 0) return false;
+    state.cage_remaining = 0;
+    state.respawn_age[0] = INT_MAX;
+    finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    return state.respawn_age[0] == INT_MAX && state.respawn_age[1] == 1;
+}
+
 MCSIM_HD inline bool independentOutcomes() {
     using namespace minecraft_sim;
     BridgeMatchRules rules;
@@ -795,7 +850,8 @@ MCSIM_HD inline bool kitsAndRefill(minecraft_sim::MathView math) {
     inputs.use_item = true;
     world.player(0).setInputs(inputs);
     if (!processBridgeWorldTick(world, projectiles, initial, rules, state).advanced
-        || players[0].last_attack.attempted || players[0].using_shield || state.kits[0].selected_slot != 1
+        || !players[0].last_attack.attempted || players[0].last_attack.target != -1
+        || players[0].using_shield || state.kits[0].selected_slot != 1
         || state.kits[0].blocks != 64 || state.kits[0].golden_apples != 2) return false;
     inputs = {};
     inputs.select_weapon = true;
@@ -841,6 +897,151 @@ MCSIM_HD inline bool kitsAndRefill(minecraft_sim::MathView math) {
     state.kits[0].blocks = 1;
     resetBridgeMatch(world, projectiles, initial, rules, state, 123);
     return state.kits[0].blocks == 64 && state.kits[0].golden_apples == 2 && state.kits[0].arrows == 1;
+}
+
+MCSIM_HD inline int pickaxeCombat(minecraft_sim::MathView math) {
+    using namespace minecraft_sim;
+    Block cells[9 * 4 * 9]{};
+    PlacedBlock overlay[9 * 4 * 9]{};
+    BlockWorldView blocks{cells, 9, 4, 9, -4, 0, -4, overlay};
+    for (int z = -4; z < 5; ++z) for (int x = -4; x < 5; ++x)
+        cells[blocks.cellIndex(x, 0, z)] = Block::solid;
+    PlayerState players[2]{}, initial[2]{};
+    initial[0].position = {0.5, 1.0, -1.5};
+    initial[1].position = {0.5, 1.0, 0.5};
+    initial[0].on_ground = initial[1].on_ground = true;
+    initial[0].attack_strength_ticks = 30;
+    Controls queued[2]{}, held[2]{};
+    WorldState world_state;
+    WorldView world(players, queued, held, &world_state, 2, blocks, math);
+    ProjectileWorldState projectiles;
+    BridgeMatchRules rules;
+    rules.cage_ticks = 0;
+    rules.void_y = -100;
+    rules.kits[0].explicit_hotbar = true;
+    rules.kits[0].slot_count = 3;
+    rules.kits[0].slots[0] = BridgeHotbarItem::pickaxe;
+    rules.kits[0].slots[1] = BridgeHotbarItem::sword;
+    rules.kits[0].slots[2] = BridgeHotbarItem::empty;
+    rules.building.enabled = true;
+    rules.building.zone_count = 1;
+    rules.building.zones[0] = {{-4, 0, -4}, {5, 4, 5}};
+    rules.building.hardness = 1;
+    rules.building.mining_speed = 15;
+    BridgeMatchState state;
+    const WeaponItem materials[]{WeaponItem::wooden_pickaxe, WeaponItem::stone_pickaxe, WeaponItem::copper_pickaxe,
+        WeaponItem::golden_pickaxe, WeaponItem::iron_pickaxe, WeaponItem::diamond_pickaxe, WeaponItem::netherite_pickaxe};
+    const float damages[]{2, 3, 3, 2, 4, 5, 6};
+    Controls attack;
+    attack.attack = true;
+    for (int i = 0; i < 7; ++i) {
+        rules.kits[0].pickaxe = materials[i];
+        resetBridgeMatch(world, projectiles, initial, rules, state, 123);
+        if (players[0].weapon != materials[i] || players[0].attack_damage != damages[i]
+            || players[0].attack_speed != 4.0 + double(-2.8F)) return 1;
+        world.player(0).setInputs(attack);
+        auto events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+        if (!events.attacks[0].accepted || events.attacks[0].target != 1
+            || events.attacks[0].incoming_damage != damages[i] || events.attacks[0].sweep
+            || events.attack_weapons[0] != materials[i]) return 2;
+        players[1].position = initial[1].position;
+        world.player(0).setInputs(attack);
+        events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+        if (!events.attacks[0].attempted || events.attacks[0].charge >= 0.2F
+            || events.attacks[0].incoming_damage >= damages[i]) return 3;
+        resetBridgeMatch(world, projectiles, initial, rules, state, 123);
+        if (!blocks.setPlacedBlock(0, 2, 0, PlacedBlock::team0)) return 9;
+        for (int tick = 0; tick < 3; ++tick) {
+            players[0].on_ground = true;
+            world.player(0).setInputs(attack);
+            events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+            if (events.attacks[0].attempted || players[1].health != 20 || events.broke[0] != (tick == 2)) return 10;
+        }
+    }
+    resetBridgeMatch(world, projectiles, initial, rules, state, 123);
+    rules.building.entity_range = 1;
+    world.player(0).setInputs(attack);
+    auto events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.attacks[0].attempted || events.attacks[0].target != -1
+        || players[1].health != 20 || players[0].attack_miss_time != 10) return 4;
+    rules.building.entity_range = 3;
+    resetBridgeMatch(world, projectiles, initial, rules, state, 123);
+    players[1].position = {-3, 1, 3};
+    if (!blocks.setPlacedBlock(0, 2, 0, PlacedBlock::team0)) return 5;
+    world.player(0).setInputs(attack);
+    events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!state.kits[0].building.breaking || events.broke[0] || events.attacks[0].attempted
+        || players[0].attack_strength_ticks != 1) return 6;
+    players[0].on_ground = true;
+    world.player(0).setInputs(attack);
+    processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (state.kits[0].building.break_progress != 0.5F) return 7;
+    // Same material in a different slot continues; changing the item restarts.
+    rules.kits[0].slots[2] = BridgeHotbarItem::pickaxe;
+    attack.select_weapon = true;
+    attack.selected_slot = 2;
+    players[0].on_ground = true;
+    world.player(0).setInputs(attack);
+    events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.broke[0]) return 8;
+    state.kits[0].building.break_delay = 0;
+    if (!blocks.setPlacedBlock(0, 2, 0, PlacedBlock::team0)) return 11;
+    attack.select_weapon = false;
+    players[0].on_ground = true;
+    world.player(0).setInputs(attack);
+    processBridgeWorldTick(world, projectiles, initial, rules, state);
+    players[0].on_ground = true;
+    world.player(0).setInputs(attack);
+    processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (state.kits[0].building.break_progress != 0.5F) return 12;
+    rules.kits[0].pickaxe = WeaponItem::wooden_pickaxe;
+    players[0].on_ground = true;
+    world.player(0).setInputs(attack);
+    events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (events.broke[0] || state.kits[0].building.break_progress != 0.0F
+        || state.kits[0].building.destroying_item != WeaponItem::wooden_pickaxe) return 13;
+    players[0].using_shield = true;
+    players[0].shield_equipped = true;
+    players[0].on_ground = true;
+    world.player(0).setInputs(attack);
+    processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (state.kits[0].building.break_progress != 0.0F) return 14;
+    players[0].health = 0;
+    world.player(0).setInputs({});
+    events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.respawn[0] || players[0].weapon != WeaponItem::wooden_pickaxe
+        || players[0].attack_damage != 2 || state.kits[0].building.breaking) return 15;
+    Controls select;
+    select.select_weapon = true;
+    select.selected_slot = 1;
+    select.weapon = WeaponItem::diamond_sword;
+    world.player(0).setInputs(select);
+    processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (players[0].weapon != WeaponItem::diamond_sword || players[0].attack_strength_ticks != 1) return 16;
+    select.selected_slot = 0;
+    select.weapon = WeaponItem::unarmed;
+    world.player(0).setInputs(select);
+    processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (players[0].weapon != WeaponItem::wooden_pickaxe || players[0].attack_strength_ticks != 1) return 17;
+    rules.goals[1] = {{3, 1, 3}, {4, 3, 4}};
+    players[0].position = {3.5, 1, 3.5};
+    events = finishBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.round_reset || players[0].weapon != WeaponItem::wooden_pickaxe
+        || players[0].attack_damage != 2 || state.kits[0].building.breaking) return 18;
+    rules.kits[1].explicit_hotbar = true;
+    rules.kits[1].slot_count = 1;
+    rules.kits[1].slots[0] = BridgeHotbarItem::pickaxe;
+    initial[1].yaw = 180;
+    initial[1].attack_strength_ticks = 30;
+    resetBridgeMatch(world, projectiles, initial, rules, state, 123);
+    Controls both;
+    both.attack = true;
+    world.player(0).setInputs(both);
+    world.player(1).setInputs(both);
+    events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+    if (!events.attacks[0].accepted || !events.attacks[1].accepted
+        || events.attacks[0].incoming_damage != 2 || events.attacks[1].incoming_damage != 5) return 19;
+    return 0;
 }
 
 MCSIM_HD inline bool buildingConsumers(minecraft_sim::BlockWorldView blocks, minecraft_sim::MathView math, bool blocked) {
@@ -985,7 +1186,8 @@ MCSIM_HD inline bool building(minecraft_sim::MathView math) {
     controls.attack = false;
     world.player(0).setInputs(controls);
     events = processBridgeWorldTick(world, projectiles, initial, rules, state);
-    if (events.broke[0] || state.kits[0].building.breaking || state.kits[0].building.break_progress != 0.0F) return false;
+    if (events.broke[0] || state.kits[0].building.breaking || state.kits[0].building.break_progress != 0.0F
+        || players[0].attack_strength_ticks != 2) return false;
     controls.attack = true;
     players[0].on_ground = true;
     world.player(0).setInputs(controls);

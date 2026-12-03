@@ -291,6 +291,7 @@ final class ReplayTrace {
 						|| SimulationContract.integer(match.get("cage_ticks")) > 1000000) {
 					throw new IOException("Invalid Bridge replay match settings");
 				}
+				new BridgeReplayKits(bridge, environment.loadouts);
 			}
 			Set<Integer> bridgeOverlay = new HashSet<>();
 			List<Frame> frames = new ArrayList<>();

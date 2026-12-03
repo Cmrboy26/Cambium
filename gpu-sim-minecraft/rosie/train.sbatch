@@ -11,6 +11,17 @@
 
 set -euo pipefail
 
+HANDOFF_ARGS=()
+while (( $# )); do
+    case "$1" in
+        --resolved-options|--trusted-model-module|--trusted-trainer-module|--trainer|--trainer-version|--trainer-options)
+            if (( $# < 2 )); then echo "ERROR: Missing value after $1." >&2; exit 1; fi
+            HANDOFF_ARGS+=("$1" "$2")
+            shift 2 ;;
+        *) echo "ERROR: Unsupported launcher argument: $1" >&2; exit 1 ;;
+    esac
+done
+
 SIM_ROOT="${SLURM_SUBMIT_DIR:-$PWD}"
 CUDA_ARCHITECTURES="${MCSIM_CUDA_ARCHITECTURES:-75}"
 BUILD_DIR="${SIM_BUILD_DIR:-$SIM_ROOT/simulator/build-rosie-cuda-$CUDA_ARCHITECTURES}"
@@ -202,6 +213,10 @@ if [[ "${SIM_VERIFY_GENERATED_TERRAIN:-0}" == 1 ]]; then
 fi
 
 if [[ -n "$SIM_SWEEP" ]]; then
+    if (( ${#HANDOFF_ARGS[@]} )); then
+        echo "ERROR: Shared-GPU sweeps do not support resolved options or plugin flags." >&2
+        exit 1
+    fi
     echo "Running shared-GPU sweep: $SIM_SWEEP"
     "$PYTHON" -B -m simulator.training.sweep run "$SIM_SWEEP" --library "$LIBRARY" \
         --allocated-cpus "${SLURM_CPUS_PER_TASK:-${SLURM_CPUS_PER_GPU:-8}}" &
@@ -235,6 +250,7 @@ TRAIN_ARGS=(
     --save-every "$SIM_SAVE_EVERY" \
     --library "$LIBRARY" \
     --output "$SIM_OUTPUT"
+    "${HANDOFF_ARGS[@]}"
 )
 if [[ -n "$SIM_ENVS" ]]; then TRAIN_ARGS+=(--envs "$SIM_ENVS"); fi
 if [[ -n "$SIM_ROLLOUT_STEPS" ]]; then TRAIN_ARGS+=(--rollout-steps "$SIM_ROLLOUT_STEPS"); fi

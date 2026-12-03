@@ -79,8 +79,11 @@ projectile mechanics retaining their established internal ordering:
 1. Select both controls. Apply slot selection before attack/use; cage-locked
    players may change look but cannot move, attack, use items or change slots.
 2. Resolve enabled item and terrain actions in stable player-index order,
-   then run the shared player and projectile tick. New building mechanics must
-   specify their precise arbitration within this phase before implementation.
+   then run the shared player and projectile tick. For pickaxes, the nearest
+   block/entity interaction target is selected once using the configured ranges
+   after look and slot selection. A block receives held mining, an entity receives
+   shared melee, and a miss follows the shared miss cooldown. Mining is blocked
+   during active item use and miss delay. Caged controls cannot interact.
 3. Determine both players' death/void status and goal intersections from the
    resulting state. A dead or voided player cannot score on that tick. Each
    living player intersecting the opposing goal scores once; apply both scores
@@ -94,6 +97,25 @@ projectile mechanics retaining their established internal ordering:
    death also occurred, emit the death event but do not perform a second reset.
    With no goal, respawn each dead player independently. Sample the resulting
    observation and emit score/death events before the next controls are chosen.
+
+The optional kit `pickaxe_material` is `wooden`, `stone`, `copper`, `golden`,
+`iron`, `diamond`, or `netherite`; omitted legacy kits use diamond. An explicit
+material requires a pickaxe slot. Full-charge damage is respectively 2, 3, 3,
+2, 4, 5 and 6; speed is `4.0 + double(-2.8F)`. Mining uses the configured
+hardness, speed and correct-tool settings independently of this material. Replay
+frames retain air weapon placeholders for reserved slots; the embedded kit is
+the source of item/material identity.
+
+26.3 source: `Items` pickaxe registrations, `ToolMaterial.createToolAttributes`,
+`Player.tick`/`attack`, `Minecraft.handleKeybinds`/`startAttack`/`continueAttack`,
+`LocalPlayer.pick`/`filterHitResult`, and `MultiPlayerGameMode.startDestroyBlock`/
+`continueDestroyBlock`/`sameDestroyTarget`. Mining identity is block position and
+same item/components, not slot index. Survival client swings send a punch packet
+which resets attack strength; `ServerGamePacketListenerImpl.handlePunch` resets
+the server ticker. `stopDestroyBlock` resets the client ticker on cancellation,
+but the server's abort action does not; the native cooldown models server state.
+The simulator remains a synchronized subset, not a capture of
+arbitrary client/network scheduling or full inventory/durability mechanics.
 
 A cage locks exactly the next configured number of complete match ticks after
 match initialization or a round reset. A duration of zero opens immediately;
@@ -227,6 +249,22 @@ Version 3 has the same 17-feature layout and model architecture as version 2,
 but uses `sampling: current_state` and a distinct descriptor identity for host
 and CUDA-resident observations. Version-2 checkpoints are not interchangeable
 with version 3. Host evaluation still requires the declared host capabilities.
+
+Version 4 appends `own_respawn_age` to those 17 features and requires native
+`bridge_respawn_age_version: 1`. The actor's age starts at zero at match
+initialization, its individual respawn and a goal-round reset. A tick that
+begins with the cage closed does not increment it; each completed uncaged tick
+increments it, unless that actor is reset at the end of the tick. A terminal
+or external-cutoff tick retains the post-step, pre-reset age. The observation
+is `min(age, 100) / 100`, sampled before the next action. It is not respawn
+protection and does not expose the opponent's age or inventory. Version 4 has
+18 match features, a distinct descriptor identity and incompatible weights;
+versions 1–3 remain unchanged. The global lane tensor remains deferred.
+The extra resident match column costs 8 bytes per two-player world; the
+learner-only rollout adds 4 bytes per world per step. At 65,536 worlds and
+256 steps these are 512 KiB and 64 MiB respectively. Native age counters add
+two integers per world (512 KiB at that size). These estimates exclude
+alignment and allocator overhead.
 
 Optional `task_rewards.opponent_score` pays when the opposing player scores.
 Optional `task_rewards.draw` pays each player once on a match draw, including

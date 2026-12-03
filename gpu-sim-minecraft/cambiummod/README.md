@@ -89,7 +89,7 @@ Restart the service to load newer weights. [Full commands and limits](AGENTS.md#
 
 Bridge live play is wired in source but has not been validated in a Minecraft
 client. Use only a disposable private singleplayer world without containers or
-block entities in the arena. From the repository root, start the separate
+block entities in the arena. From the `gpu-sim-minecraft` directory, start the separate
 structured service with a trusted Bridge checkpoint:
 
 ```bash
@@ -142,10 +142,24 @@ states. `analyze` writes comparison reports under the game's `sim-replays/analys
 Share the summary JSON and detailed JSONL together. [Playback reference](AGENTS.md#simulation-playback).
 
 Bridge version-4 replays support absolute playback, including generated terrain,
-recorded block edits, scores and cage timing. Bridge kit items are not yet
-reconstructed, and Bridge input playback and analysis are unavailable. Bridge
-playback and the experimental live path have not yet been validated in an
+recorded block edits, scores and cage timing. Pickaxes and remaining block counts
+are visualized when kit metadata and recorded edits allow reconstruction; apple
+use is not reconstructed. Bridge input playback and analysis are unavailable.
+Bridge playback and the experimental live path have not yet been validated in an
 actual Minecraft client.
+
+### Later Bridge Client Validation
+
+Use an authorized disposable private world and keep a backup. Record the
+Minecraft, Fabric and JAR versions, JAR hash, checkpoint identity, observation
+descriptor and inference-service command; restart the client and service after
+installing before testing. In both fighter seats, check movement, aiming, melee,
+bow, block placement and mining, eating, death and respawn, scoring, cage release,
+match end, and reset. Compare the recorded terrain, scores, held items and
+block counts in absolute replay, including pause, restart and stop. Verify that
+normal cleanup restores the arena and participant state. Save the client and
+service logs and record mismatches or unsupported actions rather than treating
+headless tests or absolute playback as proof of in-game parity.
 
 ## Recording
 

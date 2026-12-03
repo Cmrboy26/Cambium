@@ -958,7 +958,10 @@ public:
         finishTick();
     }
 
-    MCSIM_HD void beginTick(const bool* item_release_suppressed = nullptr) {
+    // -2 means ordinary targeting; -1 is an explicit miss, nonnegative an entity.
+    MCSIM_HD void beginTick(const bool* item_release_suppressed = nullptr,
+                            const int* target_overrides = nullptr, const bool* block_overrides = nullptr,
+                            const bool* suppress_attacks = nullptr) {
         latchInputs();
         for (int index = 0; index < player_count_; ++index) {
             player(index).prepareTick();
@@ -966,15 +969,21 @@ public:
         }
         for (int index = 0; index < player_count_; ++index) {
             auto& state = players_[index];
-            if (held_[index].attack && state.alive() && state.attack_miss_time == 0 && !state.attack_suppressed) {
+            if (held_[index].attack && state.alive() && state.attack_miss_time == 0 && !state.attack_suppressed
+                && !(suppress_attacks && suppress_attacks[index])) {
                 state.last_attack.attempted = true;
                 state.last_attack.attack_speed = state.attack_speed;
-                state.last_attack.target = pickAttackTarget(index, &state.last_attack.hit_block);
+                if (target_overrides && target_overrides[index] != -2) {
+                    state.last_attack.target = target_overrides[index];
+                    state.last_attack.hit_block = block_overrides && block_overrides[index];
+                } else {
+                    state.last_attack.target = pickAttackTarget(index, &state.last_attack.hit_block);
+                }
             }
         }
     }
 
-    MCSIM_HD void finishTick(const bool* movement_locked = nullptr) {
+    MCSIM_HD void finishTick(const bool* movement_locked = nullptr, const bool* reset_attack_after_melee = nullptr) {
         for (int index = 0; index < player_count_; ++index) {
             auto& state = players_[index];
             if (!state.last_attack.attempted || !state.alive()) {
@@ -993,6 +1002,9 @@ public:
             }
         }
         for (int index = 0; index < player_count_; ++index) {
+            if (reset_attack_after_melee && reset_attack_after_melee[index]) {
+                players_[index].attack_strength_ticks = 0;
+            }
             player(index).tick(blocks_, math_, players_, player_count_, true,
                                movement_locked && movement_locked[index]);
         }
@@ -1020,7 +1032,10 @@ private:
 
     MCSIM_HD void latchInputs() {
         for (int index = 0; index < player_count_; ++index) {
+            // CUDA 12.0 can drop the attack bit during the aggregate copy in local-memory fixtures.
+            const bool attack = queued_[index].attack;
             held_[index] = queued_[index];
+            held_[index].attack = attack;
             queued_[index].yaw_delta = 0.0F;
             queued_[index].pitch_delta = 0.0F;
             queued_[index].attack = false;

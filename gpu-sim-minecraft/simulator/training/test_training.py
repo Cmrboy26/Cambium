@@ -73,7 +73,15 @@ class InferenceChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "descriptor"):
                 validate_bridge_observation_descriptor(descriptor)
             self.assertNotEqual(bridge_observation_descriptor(version), descriptor)
-        for version in (0, 4, True, "3"):
+        descriptor = bridge_observation_descriptor(4)
+        self.assertEqual(descriptor["match_features"][-1], "own_respawn_age")
+        self.assertEqual(descriptor["match_scales"][-1], "100_ticks_clipped")
+        self.assertEqual(descriptor["match_features"][:-1], bridge_observation_descriptor(3)["match_features"])
+        self.assertEqual(validate_bridge_observation_descriptor(descriptor), descriptor)
+        descriptor["match_features"][-1] = "opponent_respawn_age"
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            validate_bridge_observation_descriptor(descriptor)
+        for version in (0, 5, True, "3"):
             with self.assertRaisesRegex(ValueError, "descriptor"):
                 bridge_observation_descriptor(version)
 
@@ -697,6 +705,42 @@ class InferenceChecks(unittest.TestCase):
         torch.save(self.saved, self.path)
         return contract
 
+    def test_bridge_v4_http_observation_shape_and_checkpoint_compatibility(self):
+        from simulator.training.contract import bridge_observation_descriptor
+        from simulator.training.serve import BridgePolicy
+
+        contract = self.save_bridge_fixture(4)
+        policy = BridgePolicy(self.path, deterministic=True)
+        descriptor = bridge_observation_descriptor(4)
+        self.assertEqual(policy.info["bridge_observation"], descriptor)
+        match = np.zeros((2, 18), dtype=np.float32)
+        match[:, 17] = [0.37, 1]
+        request = {"protocol": 2, "session": "bridge-v4", "tick": 7, "players": [0, 1],
+                   "contract_hash": policy.info["contract_hash"],
+                   "bridge_observation_hash": policy.info["bridge_observation_hash"],
+                   "observations": {"scalar": np.zeros((2, contract["observation_dim"])).tolist(),
+                                    "match": match.tolist(),
+                                    "voxels": np.zeros((2, 5, 9, 9), dtype=np.uint8).tolist()}}
+        with make_server(policy, 0) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/act"
+                with urlopen(Request(url, json.dumps(request).encode(), {"Content-Type": "application/json"}), timeout=3) as response:
+                    self.assertEqual(len(json.load(response)["actions"]), 2)
+                request["observations"]["match"] = match[:, :17].tolist()
+                with self.assertRaises(HTTPError) as failure:
+                    urlopen(Request(url, json.dumps(request).encode(), {"Content-Type": "application/json"}), timeout=3)
+                self.assertEqual(failure.exception.code, 400)
+                failure.exception.close()
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
+        self.saved["metadata"]["bridge_observation"] = bridge_observation_descriptor(3)
+        torch.save(self.saved, self.path)
+        with self.assertRaises(ValueError):
+            BridgePolicy(self.path, deterministic=True)
+
     @unittest.skipUnless(os.environ.get("MCSIM_INFERENCE_EXECUTABLE"), "No bundled inference executable selected")
     def test_bundled_bridge_v3_helper(self):
         contract = self.save_bridge_fixture(3)
@@ -732,23 +776,33 @@ class InferenceChecks(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("MCSIM_LIVE_JAVA_CHECK") == "1", "Explicit Java/Python integration check")
     def test_java_structured_bridge_versions(self):
         from backend.fast_rl_model import BridgeActorCritic
-        from simulator.training.compiler import resolve_experiment
         from simulator.training.serve import BridgePolicy
 
         wrapper = ROOT / "cambiummod" / ("gradlew.bat" if os.name == "nt" else "gradlew")
         command = [str(wrapper)] if os.name == "nt" else ["bash", str(wrapper)]
-        plan_path = ROOT / "simulator/setups/curricula/colten/cbridge2.json"
-        plan = resolve_experiment(json.loads(plan_path.read_text(encoding="utf-8")), plan_path.parent)
-        cases = [(version, None) for version in (1, 2, 3)] + [(3, stage) for stage in plan["stages"][1:3]]
-        for version, stage in cases:
-            with self.subTest(version=version, stage=stage["name"] if stage else None):
-                self.save_bridge_fixture(version)
-                if stage:
-                    scenario = deepcopy(stage["scenario"]["arenas"][0]["environment"])
-                    scenario["experimental_bridge"] = deepcopy(stage["scenario"]["bridge"])
-                    contract = plan["policy"]
+        cases = [(version, None) for version in (1, 2, 3, 4)] + [(3, 1), (3, 2)]
+        for version, obstacle in cases:
+            with self.subTest(version=version, obstacle=obstacle):
+                contract = self.save_bridge_fixture(version)
+                if obstacle:
+                    scenario = deepcopy(self.saved["metadata"]["scenario"])
+                    scenario["bounds"] = {"min": [-3, 0, -6], "size": [7, 4, 12]}
+                    scenario["blocks"] = [{"from": [0, 0, -6], "to": [0, 0, 5], "block": "minecraft:stone"}]
+                    for player, position in zip(scenario["players"], ([0.5, 1, -4.5], [0.5, 1, 3.5])):
+                        player["position"] = position
+                        player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:air"], "selected": 0}
+                    kit = {"slots": ["sword", "blocks"], "blocks": 64, "golden_apples": 0}
+                    scenario["experimental_bridge"].update(
+                        goals=[{"min": [0, 1, -6], "max": [1, 3, -5]}, {"min": [0, 1, 4], "max": [1, 3, 5]}],
+                        kits=[kit, kit],
+                        building={"zones": [{"min": [-3, 0, -3], "max": [4, 4, 3]}],
+                                  "block_range": 4.5, "entity_range": 3.0, "hardness": 0.8,
+                                  "mining_speed": 1.0, "correct_tool": True},
+                        terrain_generation={"bridge": {"min": [0, 0, -3], "max": [1, 1, 3]},
+                                            "patterns": [{"type": "constant", "location": "top",
+                                                          "value": obstacle, "percent": 1}]})
                     self.saved["metadata"].update(schema=contract, contract=contract, scenario=scenario)
-                    self.saved["model"] = BridgeActorCritic(contract["observation_dim"], plan["bridge_observation"], 16,
+                    self.saved["model"] = BridgeActorCritic(contract["observation_dim"], self.saved["metadata"]["bridge_observation"], 16,
                         dict(zip(contract["action_names"], contract["action_sizes"]))).state_dict()
                     torch.save(self.saved, self.path)
                 policy = BridgePolicy(self.path, deterministic=True)

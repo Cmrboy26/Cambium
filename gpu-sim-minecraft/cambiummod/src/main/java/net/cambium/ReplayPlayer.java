@@ -379,6 +379,14 @@ final class ReplayPlayer extends ServerPlayer {
 		swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
 	}
 
+	void applyBridgeVisual(BridgeReplayKits.Display display) {
+		if (display == null) return;
+		ItemStack stack = new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(display.item())), display.count());
+		stack.set(DataComponents.UNBREAKABLE, Unit.INSTANCE);
+		setItemSlot(EquipmentSlot.MAINHAND, stack);
+		refreshMainHand();
+	}
+
 	void setAnalysisEnabled(boolean enabled) {
 		analysisEnabled = enabled;
 		damageEvents = new JsonArray();

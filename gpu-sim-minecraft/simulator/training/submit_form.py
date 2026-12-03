@@ -1,6 +1,8 @@
 """Editable terminal form and validation for Rosie training submissions."""
 
 import argparse
+from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +14,8 @@ from simulator.training.plans import load_plan
 
 LEARNER_FIELDS = {"HIDDEN": "hidden_dim", "EPOCHS": "epochs", "MINIBATCH": "minibatch_size", "LR": "lr",
                   **{key.upper(): key for key in LEARNER_DEFAULTS if key not in ("hidden_dim", "epochs", "minibatch_size", "lr")}}
+RUN_LEARNER_KEYS = ("epochs", "minibatch_size", "lr", "gamma", "gae_lambda", "clip_eps",
+                    "vf_coef", "ent_coef", "max_grad_norm")
 LABELS = {"JOB_NAME": "Job/run name", "ROLLOUT_BACKEND": "Rollout backend", "WORKLOAD_PRESET": "Workload preset",
           "DURATION_PRESET": "Duration preset", "TIME": "Wall time", "ENVS": "Parallel worlds",
           "UPDATES": "Maximum PPO updates", "ROLLOUT": "Steps per rollout", "HIDDEN": "Hidden width",
@@ -27,6 +31,134 @@ ORDER = tuple(LABELS)
 RESOURCE_FIELDS = ("TIME", "CPUS", "MEMORY")
 LOCAL_ORDER = tuple(key for key in ORDER if key not in (*RESOURCE_FIELDS, "DEPENDENCY"))
 OPTIONAL_TEXT_FIELDS = ("RESUME", "INITIALIZE", "START_STAGE")
+MODEL_PREFIX = "MODEL__"
+
+
+def model_configuration(plan, modules=()):
+    """Discover options only after the caller explicitly authorizes imports."""
+    from simulator.training.agent_api import agent_registration
+    from simulator.training.model_options import discover_options
+    from simulator.training import models
+
+    models.load_trusted_models(list(modules))
+    descriptor = plan.get("model") or models.legacy_model_descriptor(plan.get("bridge_observation"))
+    name, version = descriptor["name"], descriptor["model_version"]
+    if hasattr(models, "resolve_model_descriptor"):
+        try:
+            models.model_factory(descriptor)
+        except ValueError as error:
+            if "not registered" in str(error).lower():
+                raise ValueError(f"{error}; explicitly trust the module that registers this model") from error
+            raise
+    try:
+        registration = agent_registration(name, version)
+    except ValueError as error:
+        if not str(error).startswith("Not registered:"):
+            raise
+        try:
+            models.model_factory(descriptor)
+        except ValueError as missing:
+            raise ValueError(f"{missing}; explicitly trust the module that registers this model") from missing
+        if descriptor["options"]:
+            raise ValueError("Legacy model options have no declared schema and cannot be validated for submission")
+        return descriptor, None
+    return descriptor, discover_options(registration.options_type)
+
+
+def resolve_model_configuration(plan, modules=(), overrides=None, hidden_width=None, *,
+                                trainer_modules=(), trainer_name=None, trainer_version=None,
+                                trainer_options=None, saved_identity=None):
+    from simulator.training.agent_api import agent_registration
+    from simulator.training.algorithm import resolve_algorithm
+    from simulator.training.model_options import resolve_options
+    from simulator.training import models
+
+    descriptor, schema = model_configuration(plan, modules)
+    models.load_trusted_models(list(trainer_modules))
+    algorithm, _ = resolve_algorithm(plan, name=trainer_name, version=trainer_version,
+                                     options=trainer_options, saved_identity=saved_identity,
+                                     implicit=schema is not None)
+    overrides = {} if overrides is None else overrides
+    if type(overrides) is not dict:
+        raise ValueError("Model overrides must be a JSON object")
+    if schema is None:
+        if overrides:
+            raise ValueError("This legacy model does not declare model options")
+        width = plan["learner"]["hidden_dim"] if hidden_width is None else hidden_width
+        _learner({"hidden_dim": width})
+        if width > 4096:
+            raise ValueError("Hidden width must be <=4096")
+        return {"format": "minecraft_sim_submission_options", "version": 1,
+                "model": descriptor, "legacy_hidden_dim": width, "trainer": algorithm}
+    if hidden_width is not None:
+        if "hidden_dim" not in schema["fields"]:
+            raise ValueError("Hidden width is inapplicable: this model does not declare hidden_dim")
+        overrides = {**overrides, "hidden_dim": hidden_width}
+    merged = {**descriptor["options"], **overrides}
+    registration = agent_registration(descriptor["name"], descriptor["model_version"])
+    _, resolved = resolve_options(registration.options_type, merged)
+    resolved_descriptor = {**descriptor, "options": resolved}
+    if hasattr(models, "resolve_model_descriptor"):
+        resolved_descriptor = models.resolve_model_descriptor(resolved_descriptor)
+    return {"format": "minecraft_sim_submission_options", "version": 1,
+            "model": resolved_descriptor, "trainer": algorithm}
+
+
+def resume_trainer_identity(path):
+    if not path:
+        return None
+    import torch
+    from simulator.training.algorithm import descriptor_from_identity
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as error:
+        raise ValueError(f"Cannot read resume checkpoint {path}: {error}") from error
+    if not isinstance(checkpoint, dict):
+        raise ValueError("Invalid resume checkpoint")
+    if checkpoint.get("format") != "minecraft_sim_agent_training":
+        return None
+    if type(checkpoint.get("version")) is not int or checkpoint["version"] != 1:
+        raise ValueError("Unsupported registered trainer checkpoint version")
+    identity = checkpoint.get("trainer_identity")
+    descriptor_from_identity(identity)
+    return identity
+
+
+def parse_model_fields(fields, schema):
+    result = {}
+    for name, spec in schema["fields"].items():
+        text = fields[MODEL_PREFIX + name]
+        if not text and spec.get("required") and spec["type"] != "str":
+            raise ValueError(f"Model {spec['label']}: a value is required")
+        try:
+            result[name] = text if spec["type"] == "str" else json.loads(text)
+        except (ValueError, TypeError) as error:
+            raise ValueError(f"Model {spec['label']}: expected a valid JSON value") from error
+    return result
+
+
+def write_snapshot(path, snapshot):
+    """Create a new, read-only snapshot without following or replacing a file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(snapshot, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o400)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def check_model_resume(path, snapshot):
+    if not path or "legacy_hidden_dim" in snapshot:
+        return
+    _, metadata = resume_details(path)
+    if json.dumps(metadata.get("model"), sort_keys=True) != json.dumps(snapshot["model"], sort_keys=True):
+        raise ValueError("Resume checkpoint model/options differ from the resolved configuration")
 
 
 def matching_plans(plans, query):
@@ -98,7 +230,9 @@ def replay_default(plan):
     return "0" if any(stage["scenario"].get("bridge") is not None for stage in plan["stages"]) else "50000"
 
 
-def resident_reason(plan):
+def resident_reason(plan, registered_trainer=False):
+    if registered_trainer:
+        return "registered trainers currently require host trajectory collection"
     from simulator.training.research import resident_unsupported
     return resident_unsupported(plan, "cuda")
 
@@ -167,7 +301,7 @@ def validate_checkpoints(settings, unsupported):
         raise ValueError(f"Resume checkpoint requires backend {saved_backend}; use initialize to change backend")
     for key, saved_value in (("ENVS", research["world_count"]), ("ROLLOUT", research["rollout_steps"]),
                              ("HIDDEN", metadata.get("hidden_dim"))):
-        if saved_value is not None and settings[key] != str(saved_value):
+        if key in settings and saved_value is not None and settings[key] != str(saved_value):
             raise ValueError(f"Resume checkpoint requires {LABELS[key]} = {saved_value}")
 
 
@@ -277,7 +411,8 @@ def normalize(values, shared_gpu=False, max_parallel=0, local=False, bridge=Fals
 
 class SubmissionForm:
     def __init__(self, values, shared_gpu=False, max_parallel=0, input=None, output=None, local=False, bridge=False,
-                 unsupported=None, workloads=None, durations=None, budgets=None):
+                 unsupported=None, workloads=None, durations=None, budgets=None, model_schema=None,
+                 plan=None, modules=(), algorithm_kwargs=None):
         from prompt_toolkit import Application
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
@@ -287,7 +422,12 @@ class SubmissionForm:
         from prompt_toolkit.widgets import Button, Label, TextArea
 
         self.local = local
-        field_order = LOCAL_ORDER if local else ORDER
+        field_order = list(LOCAL_ORDER if local else ORDER)
+        if model_schema is not None:
+            field_order.remove("HIDDEN")
+            insertion = field_order.index("EPOCHS")
+            model_keys = [MODEL_PREFIX + name for name in model_schema["fields"]]
+            field_order[insertion:insertion] = model_keys
         self.fields = {key: TextArea(text=values[key], multiline=False, height=1,
                         wrap_lines=False, style="class:value") for key in field_order}
         self.error = Label("", style="class:error")
@@ -335,25 +475,62 @@ class SubmissionForm:
 
         def submit():
             try:
-                result = normalize({key: field.text for key, field in self.fields.items()}, shared_gpu,
+                raw = {key: field.text for key, field in self.fields.items()}
+                model_fields = {key: raw.pop(key) for key in list(raw) if key.startswith(MODEL_PREFIX)}
+                result = normalize(raw, shared_gpu,
                                    max_parallel, local=self.local, bridge=bridge, unsupported=unsupported)
+                if model_schema is not None:
+                    overrides = parse_model_fields(model_fields, model_schema)
+                    form_plan = deepcopy(plan)
+                    for key, name in LEARNER_FIELDS.items():
+                        if key in result[0]:
+                            form_plan["learner"][name] = (int(result[0][key]) if name in
+                                ("hidden_dim", "epochs", "minibatch_size") else float(result[0][key]))
+                    form_plan["learner"] = _learner(form_plan["learner"])
+                    snapshot = resolve_model_configuration(
+                        form_plan, modules, overrides, saved_identity=resume_trainer_identity(result[0]["RESUME"]),
+                        **(algorithm_kwargs or {}))
+                    check_model_resume(result[0]["RESUME"], snapshot)
+                    result[0]["MODEL_OPTIONS_JSON"] = json.dumps(snapshot["model"]["options"], allow_nan=False)
                 if budgets is not None and result[0]["START_STAGE"] not in budgets:
                     raise ValueError("Unknown start stage; choose a stage in the selected plan")
                 validate_checkpoints(result[0], unsupported)
+                if model_schema is not None:
+                    result[0]["HIDDEN"] = ""
             except ValueError as error:
                 self.error.text = str(error)
             else:
                 self.application.exit(result=result)
 
         self.submit = Button("Submit", handler=submit)
-        rows = [VSplit([Label(LABELS[key], width=32), field], padding=1) for key, field in self.fields.items()]
+        labels = dict(LABELS)
+        if model_schema is not None:
+            for name, spec in model_schema["fields"].items():
+                label = "Hidden width" if name == "hidden_dim" and spec["label"] == "Hidden dim" else spec["label"]
+                labels[MODEL_PREFIX + name] = "Model: " + label
+        rows = [VSplit([Label(labels[key], width=32), field], padding=1) for key, field in self.fields.items()]
         bindings = KeyBindings()
         choices = {"ROLLOUT_BACKEND": ("cuda-resident", "host", "auto"),
                    "WORKLOAD_PRESET": ("small", "medium", "large", "custom"),
                    "DURATION_PRESET": ("short", "standard", "extended", "custom")}
+        if model_schema is not None:
+            for name, spec in model_schema["fields"].items():
+                if spec["type"] == "bool":
+                    choices[MODEL_PREFIX + name] = ("false", "true")
+                elif spec["type"] == "literal":
+                    choices[MODEL_PREFIX + name] = tuple(json.dumps(choice) for choice in spec["choices"])
 
         def selected_choice():
             return next((key for key in choices if self.application.layout.has_focus(self.fields[key])), None)
+
+        def model_help():
+            if model_schema is None:
+                return ""
+            for name, spec in model_schema["fields"].items():
+                if self.application.layout.has_focus(self.fields[MODEL_PREFIX + name]):
+                    bounds = " ".join(f"{key}={spec[key]}" for key in ("min", "max") if key in spec)
+                    return " ".join(part for part in (spec["help"], bounds, "required" if spec["required"] else "") if part)
+            return ""
 
         def cycle_choice(event, offset):
             key = selected_choice()
@@ -400,9 +577,10 @@ class SubmissionForm:
         title = "Local Training Setup" if local else "Rosie Training Submission"
         layout = HSplit([Label(title),
                  Label("Up/Down: select   Type: edit   Ctrl+U: clear   Ctrl+C: cancel"),
-                 Label("Left/Right: change backend or presets; preset values remain editable."),
+                 Label("Left/Right: change backend, presets, booleans or choices; JSON for complex model values."),
                  Label("Short duration may stop before curriculum stages are completed."),
                  Label("Sweep: comma-separated values in one field, e.g. 0,0.01,0.02"),
+                 Label(model_help),
              Label(lambda: backend_status(self.fields["ROLLOUT_BACKEND"].text, unsupported)),
                          ScrollablePane(HSplit(rows)), self.error, self.submit])
         self.application = Application(layout=Layout(layout, focused_element=self.fields["JOB_NAME"]),
@@ -420,6 +598,7 @@ def main(argv=None):
     parser.add_argument("--choose-plan", action="store_true")
     parser.add_argument("--backend-default", choices=("host", "cuda-resident", "auto"), default="host")
     parser.add_argument("--recommend-backend", action="store_true")
+    parser.add_argument("--registered-trainer", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--envs-default", default="8192")
     parser.add_argument("--rollout-default", default="128")
     parser.add_argument("--time-default", default="1-00:00:00")
@@ -433,6 +612,22 @@ def main(argv=None):
     parser.add_argument("--start-stage-default", default="")
     parser.add_argument("--override", nargs=2, action="append", default=[])
     parser.add_argument("--learner-only", action="store_true")
+    parser.add_argument("--trusted-model-module", action="append", default=[],
+                        help="Explicitly trust and import a model registration module")
+    parser.add_argument("--trusted-trainer-module", action="append", default=[],
+                        help="Explicitly trust and import a trainer registration module")
+    parser.add_argument("--trainer")
+    parser.add_argument("--trainer-version", type=int)
+    parser.add_argument("--trainer-options", type=json.loads)
+    parser.add_argument("--model-options", default="{}", help="JSON object of per-run model option overrides")
+    parser.add_argument("--prepare-model", action="store_true", help="Resolve model options without opening the form")
+    parser.add_argument("--model-kind", action="store_true", help="Print legacy or agent for the selected model")
+    parser.add_argument("--algorithm-present", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--hidden-width", type=int, help="Legacy model width override")
+    parser.add_argument("--snapshot", action="append", default=[], help="Create a new immutable per-run options snapshot")
+    parser.add_argument("--expect-snapshot", action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--run-width", action="append", help=argparse.SUPPRESS)
+    parser.add_argument("--run-learner", nargs=len(RUN_LEARNER_KEYS), action="append", help=argparse.SUPPRESS)
     options = parser.parse_args(argv)
     if options.local and options.shared_gpu:
         parser.error("Local training does not use shared-GPU Slurm mode")
@@ -454,8 +649,70 @@ def main(argv=None):
         return 0
     if not options.plan:
         parser.error("--plan is required")
-    plan = load_plan(options.plan)
-    unsupported = None if options.learner_only else resident_reason(plan)
+    try:
+        plan = load_plan(options.plan)
+        overrides = json.loads(options.model_options)
+        if type(overrides) is not dict:
+            raise ValueError("Model overrides must be a JSON object")
+        descriptor, model_schema = model_configuration(plan, options.trusted_model_module)
+        if options.algorithm_present:
+            print("true" if "algorithm" in plan else "false")
+            return 0
+        if options.model_kind:
+            print("legacy" if model_schema is None else "agent")
+            return 0
+        if options.prepare_model:
+            widths = options.run_width or [options.hidden_width]
+            if options.run_width and options.hidden_width is not None:
+                raise ValueError("Cannot combine hidden-width with run-width")
+            if options.snapshot and len(options.snapshot) != len(widths):
+                raise ValueError("A snapshot path is required for every run")
+            if options.expect_snapshot and len(options.expect_snapshot) != len(widths):
+                raise ValueError("A reviewed configuration is required for every run")
+            if options.run_learner and len(options.run_learner) != len(widths):
+                raise ValueError("Learner settings are required for every run")
+            saved_identity = resume_trainer_identity(options.resume_default)
+            snapshots = []
+            for index, width in enumerate(widths):
+                width = None if width in (None, "") else int(width)
+                run_plan = deepcopy(plan)
+                if options.run_learner:
+                    values = options.run_learner[index]
+                    learner = {key: int(value) if key in ("epochs", "minibatch_size") else float(value)
+                               for key, value in zip(RUN_LEARNER_KEYS, values, strict=True)}
+                    run_plan["learner"] = _learner({**run_plan["learner"], **learner})
+                snapshot = resolve_model_configuration(
+                    run_plan, options.trusted_model_module, overrides, width,
+                    trainer_modules=options.trusted_trainer_module, trainer_name=options.trainer,
+                    trainer_version=options.trainer_version, trainer_options=options.trainer_options,
+                    saved_identity=saved_identity)
+                check_model_resume(options.resume_default, snapshot)
+                if options.expect_snapshot and json.dumps(snapshot, sort_keys=True) != json.dumps(
+                        json.loads(options.expect_snapshot[index]), sort_keys=True):
+                    raise ValueError("Resolved model changed since review; nothing submitted")
+                snapshots.append(snapshot)
+            for path, snapshot in zip(options.snapshot, snapshots):
+                write_snapshot(path, snapshot)
+            for snapshot in snapshots:
+                print(json.dumps(snapshot, sort_keys=True, allow_nan=False))
+            return 0
+        if options.snapshot:
+            parser.error("--snapshot requires --prepare-model")
+        if model_schema is None and overrides:
+            raise ValueError("This legacy model does not declare model options")
+        if model_schema is not None:
+            unknown = set(overrides) - set(model_schema["fields"])
+            if unknown:
+                raise ValueError(f"Unknown model options: {sorted(unknown)}")
+            if options.hidden_width is not None:
+                if "hidden_dim" not in model_schema["fields"]:
+                    raise ValueError("Hidden width is inapplicable: this model does not declare hidden_dim")
+                overrides["hidden_dim"] = options.hidden_width
+    except (ValueError, OSError, ImportError) as error:
+        parser.exit(1, f"{error}\nNothing submitted.\n")
+    unsupported = (None if options.learner_only else
+                   resident_reason(plan, options.registered_trainer or model_schema is not None or
+                                   "algorithm" in plan or options.trainer is not None))
     budgets = stage_budgets(plan)
     updates = budgets.get(options.start_stage_default, budgets[""])
     backend = ("cuda-resident" if options.recommend_backend and unsupported is None and not options.shared_gpu
@@ -469,11 +726,21 @@ def main(argv=None):
               "TIME": options.time_default, "ENVS": options.envs_default if workload == "custom" else str(workloads[workload]),
               "UPDATES": str(updates),
               "ROLLOUT": options.rollout_default, "CPUS": "8", "MEMORY": "24G", "THREADS": "auto",
-              "REPLAY": replay_default(plan), "PROFILE_EVERY": options.profile_every_default,
+              "REPLAY": ("0" if options.registered_trainer or model_schema is not None or
+                         "algorithm" in plan or options.trainer is not None else replay_default(plan)),
+              "PROFILE_EVERY": options.profile_every_default,
               "SAVE_EVERY": options.save_every_default, "RESUME": options.resume_default,
               "INITIALIZE": options.initialize_default, "START_STAGE": options.start_stage_default,
               "DEPENDENCY": "none",
               **{key: str(plan["learner"][name]) for key, name in LEARNER_FIELDS.items()}}
+    if model_schema is None and options.hidden_width is not None:
+        values["HIDDEN"] = str(options.hidden_width)
+    if model_schema is not None:
+        for name, spec in model_schema["fields"].items():
+            value = overrides.get(name, descriptor["options"].get(name, spec.get("default")))
+            values[MODEL_PREFIX + name] = (value if spec["type"] == "str" and value is not None
+                                          else json.dumps(value) if value is not None else
+                                          "" if spec["required"] else "null")
     if options.resume_default and not options.learner_only:
         try:
             research, metadata = resume_details(options.resume_default)
@@ -497,7 +764,11 @@ def main(argv=None):
             result = SubmissionForm(values, options.shared_gpu, options.max_parallel,
                                     output=create_output(stdout=sys.stderr), local=options.local,
                                     bridge=replay_default(plan) == "0", unsupported=unsupported,
-                                    workloads=workloads, durations=durations, budgets=budgets).run()
+                                    workloads=workloads, durations=durations, budgets=budgets,
+                                    model_schema=model_schema, plan=plan, modules=options.trusted_model_module,
+                                    algorithm_kwargs={"trainer_modules": options.trusted_trainer_module,
+                                        "trainer_name": options.trainer, "trainer_version": options.trainer_version,
+                                        "trainer_options": options.trainer_options}).run()
     except (KeyboardInterrupt, EOFError):
         parser.exit(1, "Cancelled; nothing submitted.\n")
     except ImportError:

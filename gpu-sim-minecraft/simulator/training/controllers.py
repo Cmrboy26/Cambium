@@ -19,7 +19,7 @@ corresponding behaviors. It follows the initial north/south spawn heading
 without position-aware navigation.
 tactical_melee accepts basic_melee options plus style: evasive, aggressive or
 patient. These vary retreat/pressure/charge-based movement, not just timing.
-Checkpoint files are trusted standalone PPO archives, loaded with weights_only.
+Checkpoint files are trusted standalone policy archives, loaded with weights_only.
 Both shared-policy and opponent-pool checkpoints retain saved fixed controls.
 Self-play uses the bound learner's rollout-frozen weights and its own sampling RNG.
 """
@@ -732,6 +732,7 @@ class _PolicyController(_BatchedController):
 
     def act(self, observations, indices=None):
         import torch
+        from simulator.training.models import AgentModelAdapter, actor_rng_for_generator
 
         observations, indices = self._policy_batch(observations, indices)
         if not len(indices):
@@ -743,6 +744,18 @@ class _PolicyController(_BatchedController):
             if not torch.stack([torch.isfinite(value).all()
                                 for value in (inputs.values() if isinstance(inputs, dict) else (inputs,))]).all():
                 raise ValueError("Observations are not finite at model precision")
+            if isinstance(self.model, AgentModelAdapter):
+                if isinstance(inputs, dict):
+                    actions = []
+                    for row, actor in enumerate(indices):
+                        selected = {name: value[row:row + 1] for name, value in inputs.items()}
+                        rng = actor_rng_for_generator(self._actor_generators[int(actor)])
+                        actions.append(self.model.act(selected, deterministic=self.deterministic,
+                                                      fixed=self._fixed, rng=rng))
+                    return torch.cat(actions, dim=0).cpu().numpy()
+                rng = actor_rng_for_generator(self._generator)
+                return self.model.act(inputs, deterministic=self.deterministic,
+                                      fixed=self._fixed, rng=rng).cpu().numpy()
             logits, _ = self.model(inputs)
             if not torch.stack([torch.isfinite(value).all() for value in logits.values()]).all():
                 raise ValueError("Policy inference produced non-finite logits")
@@ -801,19 +814,23 @@ class _PolicyController(_BatchedController):
 class SelfPlayController(_PolicyController):
     def __init__(self, learner, contract, count, device="cpu", seed=1, deterministic=False):
         import torch
-        from simulator.training.models import bridge_model_descriptor, validate_structured_model
+        from simulator.training.models import bridge_model_descriptor, validate_agent_policy, validate_structured_model
 
         super().__init__(contract, count, seed)
         if learner is None:
             raise ValueError("Self-play requires the learner policy model")
         if type(deterministic) is not bool:
             raise ValueError("deterministic must be boolean")
+        validate_agent_policy(learner, self.contract)
         if bridge_model_descriptor(learner) is not None:
             descriptor = validate_structured_model(learner, self.contract)
             self._description["bridge_observation"] = descriptor
         self.model = learner
-        self.device = next(learner.parameters()).device
         requested = torch.device(device)
+        reference = next(learner.parameters(), None)
+        if reference is None:
+            reference = next(learner.buffers(), None)
+        self.device = reference.device if reference is not None else requested
         if (requested.type != self.device.type
                 or requested.index is not None and requested.index != self.device.index):
             raise ValueError("Self-play and learner devices must match")
@@ -844,7 +861,7 @@ class FrozenSelfPlayController(SelfPlayController):
         self.snapshots = {0: (self.model, {})}
 
     def capture(self, learner, update, controls, force=False):
-        from simulator.training.models import bridge_model_descriptor, model_identity
+        from simulator.training.models import bridge_model_descriptor, model_identity, validate_agent_policy
 
         from simulator.training.policies import fixed_indices
 
@@ -853,6 +870,7 @@ class FrozenSelfPlayController(SelfPlayController):
             return
         if bridge_model_descriptor(learner) != self._description.get("bridge_observation"):
             raise ValueError("Frozen self-play model descriptor differs")
+        validate_agent_policy(learner, self.contract)
         if model_identity(learner) != model_identity(self.model):
             raise ValueError("Frozen self-play model architecture differs")
         fixed = fixed_indices(self.contract, controls)
@@ -881,7 +899,7 @@ class FrozenSelfPlayController(SelfPlayController):
         return actions
 
     def copy_snapshot(self, source, update=None):
-        from simulator.training.models import model_identity
+        from simulator.training.models import model_identity, validate_agent_policy
 
         if (not isinstance(source, FrozenSelfPlayController)
             or source.contract_hash != self.contract_hash
@@ -889,6 +907,7 @@ class FrozenSelfPlayController(SelfPlayController):
             raise ValueError("Frozen self-play snapshot is incompatible")
         update = source.latest_update if update is None else update
         model, fixed = source.snapshots[update]
+        validate_agent_policy(model, self.contract)
         if model_identity(model) != model_identity(self.model):
             raise ValueError("Frozen self-play model architecture differs")
         self.model = deepcopy(model).to(self.device).eval().requires_grad_(False)
@@ -938,7 +957,9 @@ class CheckpointController(_PolicyController):
                  expected_sha256=None, bridge_observation=None):
         import torch
         from simulator.training.contract import validate_bridge_observation_descriptor
-        from simulator.training.models import checkpoint_model_descriptor, create_model
+        from simulator.training.models import (AGENT_CHECKPOINT_FORMATS, checkpoint_model_descriptor, create_model,
+                                               load_inference_weights, validate_checkpoint_identity,
+                                               validate_inference_checkpoint)
         from simulator.training.policies import fixed_indices
 
         super().__init__(contract, count, seed)
@@ -959,10 +980,8 @@ class CheckpointController(_PolicyController):
         if expected_sha256 is not None and expected_sha256 != self.sha256:
             raise ValueError("Checkpoint SHA256 differs from the resolved plan")
         saved = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
-        if (not isinstance(saved, dict) or saved.get("format") != "minecraft_sim_ppo"
-                or type(saved.get("version")) is not int or saved["version"] != 1):
-            raise ValueError("Checkpoint is not a compatible standalone PPO policy")
-        metadata = saved.get("metadata")
+        metadata = validate_inference_checkpoint(saved)
+        agent_format = saved["format"] in AGENT_CHECKPOINT_FORMATS
         if (not isinstance(metadata, dict) or metadata.get("players_per_environment") != 2
                 or metadata.get("learner") not in ("both_shared_policy", "opponent_pool")):
             raise ValueError("Checkpoint is not a compatible standalone PPO policy")
@@ -992,13 +1011,9 @@ class CheckpointController(_PolicyController):
             sizes = dict(zip(self.contract["action_names"], self.contract["action_sizes"]))
             architecture = checkpoint_model_descriptor(metadata, bridge_observation)
             self.model = create_model(architecture, self.contract["observation_dim"],
-                                      bridge_observation, hidden, sizes)
-        try:
-            self.model.load_state_dict(saved["model"], strict=True)
-        except (KeyError, TypeError, RuntimeError) as error:
-            raise ValueError("Checkpoint model parameters do not match its contract") from error
-        if not all(torch.isfinite(parameter).all() for parameter in self.model.parameters()):
-            raise ValueError("Checkpoint contains non-finite parameters")
+                                      bridge_observation, hidden, sizes, policy=self.contract)
+            validate_checkpoint_identity(self.model, architecture, required=agent_format)
+        load_inference_weights(self.model, saved.get("model"), strict_tensors=agent_format)
         self.model.to(self.device).eval().requires_grad_(False)
         self.deterministic = deterministic
         self._generator = torch.Generator(device=self.device).manual_seed(self.seed)

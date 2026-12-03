@@ -268,6 +268,7 @@ final class SimulationReplay {
 		final List<RenderedProjectile> renderedProjectiles = new ArrayList<>();
 		BlockState[] originalBlocks;
 		ReplayTrace.BridgeTerrain bridgeTerrain;
+		BridgeReplayKits bridgeKits;
 		int frame;
 		boolean paused = true;
 		double speed = 1.0;
@@ -314,6 +315,7 @@ final class SimulationReplay {
 			if (buildArena) rebuildEnvironment();
 			if (live != null) live.afterEnvironmentBuilt();
 			bridgeTerrain = trace.frames.getFirst().bridge() == null ? null : new ReplayTrace.BridgeTerrain(trace.environment);
+			bridgeKits = bridgeTerrain == null ? null : new BridgeReplayKits(trace.header.getAsJsonObject("bridge"), trace.environment.loadouts);
 			if (bridgeTerrain != null) applyBridgeTerrain(trace.frames.getFirst());
 			if (live != null) live.spawnHuman();
 			for (ReplayTrace.Actor initial : initialActors) {
@@ -323,12 +325,13 @@ final class SimulationReplay {
 			for (int index = 0; index < actors.size(); index++) {
 				ReplayPlayer player = actors.get(index);
 				player.applyState(initialActors.get(player.replayIndex), origin);
+				if (bridgeKits != null) player.applyBridgeVisual(bridgeKits.display(initialActors.get(player.replayIndex)));
 				if (live != null && !buildArena) player.setOnGround(!level.noCollision(player, player.getBoundingBox().move(0, -0.001, 0)));
 			}
 			if (live != null) for (int index = 0; index < initialActors.size(); index++) live.afterActorSpawned(index);
 			if (live != null) live.updateTargets();
 			else if (absolute) renderRecordedProjectiles(trace.frames.getFirst().projectiles());
-			if (bridgeTerrain != null) tell("Bridge absolute replay: block terrain and match state are shown; kit items are not reconstructed.");
+			if (bridgeTerrain != null) tell("Bridge absolute replay: pickaxe and block counts are shown when recorded kit and slot data permit; apple use is not reconstructed.");
 			tell("Replay origin: " + origin.x + ", " + origin.y + ", " + origin.z);
 		}
 
@@ -559,9 +562,11 @@ final class SimulationReplay {
 			}
 			ReplayTrace.Frame sample = trace.frames.get(++frame);
 			if (bridgeTerrain != null) applyBridgeTerrain(sample);
+			if (bridgeKits != null) bridgeKits.apply(sample);
 			if (absolute) {
 				for (int index = 0; index < 2; index++) {
 					actors.get(index).applyState(sample.actors().get(index), origin);
+					if (bridgeKits != null) actors.get(index).applyBridgeVisual(bridgeKits.display(sample.actors().get(index)));
 					if (sample.actors().get(index).outcome().attempted() && actors.get(index).isAlive()) {
 						actors.get(index).swingReplay();
 					}

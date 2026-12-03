@@ -136,8 +136,9 @@ effective conditions and distinguish legacy duels from Bridge.
   reject invalid goals, overlapping/unsafe spawns, kits, zones, limits,
   unsupported capabilities and inconsistent versions. Confirm current duel
   setups load and incompatible checkpoints reject explicitly. **In progress:**
-  fixed arena, kit and build-zone subsets validate and train; sampling and the
-  full declared Bridge capability gate remain open.
+  fixed arena, kit and build-zone subsets validate and train. Host-staged
+  spawn/equipment sampling uses fixed, validated Bridge kits; resident sampling
+  and the full declared Bridge capability gate remain open.
 
 ## 2. Per-World Mutable Terrain
 
@@ -216,11 +217,13 @@ existing movement, combat and ordinary-bow behavior where applicable.
 - [ ] P1-04-03: Implement held-attack pickaxe breaking with the supported
   hardness/tool/speed subset, progress and completion; cover release,
   cancellation, target/item switches and protected-block rejection.
-  Full-cube mining is implemented; target/item-switch coverage remains open.
+  Full-cube mining and target/item-switch checks are implemented; final CUDA
+  and in-game validation remain open.
 - [ ] P1-04-04: Define hotbar selection and per-player counts/refills for sword,
   bow, pickaxe, blocks and apples. Resolve use/attack/slot precedence without
-  regressing existing melee, shields and projectiles. Pickaxe entity combat
-  and broader interaction validation remain open.
+  regressing existing melee, shields and projectiles. Configurable pickaxe
+  material and entity combat have CPU checks; broader interaction validation
+  remains open.
 - [x] P1-04-05: Implement supported golden-apple eating time, cancellation,
   absorption and regeneration; separately specify and implement the custom
   single-arrow refill timer. Do not claim general effects, inventory,
@@ -260,12 +263,13 @@ or repository-wide programming changes.
   lane data global/omniscient if it includes information outside local view.
   Local voxels are implemented; the
   [lane specification](bridge_mode_v1.md#proposed-structured-terrain-observations)
-  remains provisional and needs agreement.
+  remains provisional and is deferred.
 - [ ] P1-05-02: Add permitted score, inventory, arrow, cage/respawn and match
   observations; define held place/break actions and any finer look choices.
   Preserve semantic action order and avoid hidden opponent inventory leakage.
-  The host model exposes scores, clock, cage and own item state; respawn state
-  and general-task policy integration remain open.
+  The model exposes scores, clock, cage, own item state and, with descriptor
+  version 4, own respawn age. General-task integration and in-game validation
+  remain open.
 - [ ] P1-05-03: Extend the shared [catalogue](../contracts/policy_catalogue.json),
   generated C++/Java consumers, [Python contract](../simulator/training/contract.py),
   native extraction and setup compiler together. The current 128-input scalar
@@ -279,11 +283,16 @@ or repository-wide programming changes.
   shapes, device behavior and validation. Keep stable current-format MLP
   state-dict keys; implement a test-only alternate model to prove the extension
   interface. External Python factories execute trusted code and must be
-  explicitly trusted.
+  explicitly trusted. Registered agents and trainers, typed options and a
+  trainable voxel example are implemented. CPU and host-collected CUDA plugin
+  training, checkpoint resume and serving have passed; the broader observation
+  and in-game gates remain open.
 - [ ] P1-05-06: Route training, PPO, frozen/checkpoint opponents, evaluation,
   serving and inference packaging through the same model contract. Reject
   incompatible model/policy descriptors rather than silently reinitializing or
   relabeling checkpoints; support current-format scalar and Bridge checkpoints.
+  Registered trainers currently collect on the host, with explicit rejection
+  or fallback for resident collection.
 - [ ] P1-05-07: Add CPU/CUDA/Java fixtures for both teams, empty/boundary/placed
   cells, negative coordinates and yaw 0/45/90; test inputs, semantic actions,
   checkpoint identity, unsupported descriptors and memory bounds.
@@ -346,7 +355,9 @@ checkpoints remain required for save/resume and checkpoint opponents.
   the target H100: no per-decision host/device transfer, host scalar wait or
   device-wide synchronization. Device-to-device copies are allowed; setup,
   rollout-boundary metrics/evaluation/replay/checkpoint transfers and profiler
-  shutdown must be labeled separately.
+  shutdown must be labeled separately. Controlled H100 captures observed no
+  such transfers or waits in the sampled decisions, but Nsight warned that
+  events might be missing. A loss-free trace remains unverified.
 - [ ] P1-06-08: **Gate:** run actual resident Bridge PPO and the final current
   code on H100. Compare at least three warmed, unprofiled, matched host/resident
   duel runs and three matched representative Bridge runs. Record source/dirty state,
@@ -356,11 +367,15 @@ checkpoints remain required for save/resume and checkpoint opponents.
   throughput separately; do not call the old aiming-only run Bridge performance.
   Report full evaluation timing separately. Keep this gate open if resident
   collection fails to improve either the matched duel or Bridge workload, unless
-  the owner revises the goal. **In progress:** one matched H100 pair on the
-  original gap-5-assisted stage, before its restricted-zone scaffold (2,048
-  worlds, 128 steps, five warmed updates), measured median 40.7k host versus
-  227.5k resident learner transitions/s. This single-seed result does not
-  satisfy the multi-run, memory or trace gates.
+  the owner revises the goal. **In progress:** final-code H100 runs with 1,024
+  worlds, 64-step rollouts and three seeds measured median collection rates of
+  98,703 host versus 277,173 resident learner transitions/s for duel and
+  30,530 versus 180,166 for Bridge. All measured episodes timed out. A
+  profiled Bridge-resident repeat recorded 763.18 MiB of simultaneous tracked
+  dynamic device allocations, including native and PyTorch allocations; the
+  sampled whole-process peak was 1,398 MiB, not an exact peak. The CUDA RNG
+  issue found in an earlier run was fixed and plugin train/resume/serve passed.
+  The loss-free trace and overall gate remain open.
 
 ## 7. Replay, Live Integration And Final Validation
 
@@ -375,15 +390,16 @@ validation requires the applicable mechanics, observations and resident path.
 - [ ] P1-07-02: Update the dashboard and Fabric replay consumers to reconstruct
   terrain and match state deterministically, including pause, restart, cleanup
   and legacy replay compatibility. Test place/break, goals and deaths. The
-  dashboard supports Bridge replay; Fabric has experimental absolute playback,
-  but kit visualization and in-game validation are still missing.
+  dashboard supports Bridge replay; experimental Fabric absolute playback
+  visualizes pickaxes and reconstructible block counts. Apple use and in-game
+  validation remain open.
 - [ ] P1-07-03: Extend the Python service and Java policy contract, encoder,
   control application and [live adapter](../cambiummod/AGENTS.md) for the same
   Bridge observations, actions and model descriptors. Reject unsupported modes
   or features explicitly instead of fabricating observations. Experimental
   structured HTTP inference, headless Java encoders and a live controller are
   wired in source. A shared descriptor registry and Python/Java HTTP fixtures
-  cover observation versions 1, 2 and 3; in-game behavior and mixin loading
+  cover observation versions 1 through 4; in-game behavior and mixin loading
   remain unverified.
 - [ ] P1-07-04: Implement or explicitly integrate a private-singleplayer Bridge
   rule controller for live scores, cages, respawns, protected blocks, kits and
@@ -393,6 +409,8 @@ validation requires the applicable mechanics, observations and resident path.
 - [ ] P1-07-05: Run shared Java fixtures, the actual Python/Java inference
   bridge and JDK 25 mod checks/build. Install only into an explicitly authorized
   disposable instance; record JAR/service identities and restart verification.
+  Headless JDK 25 checks and the Python/Java bridge passed, including a trained
+  voxel plugin; installation and in-game verification remain deferred.
 - [ ] P1-07-06: Capture reproducible real 26.3 placement, breaking, eating and
   respawn-related behavior, stating initial state, controls, tick order,
   tolerances and limitations. Validate goals/cages as custom Bridge rules.

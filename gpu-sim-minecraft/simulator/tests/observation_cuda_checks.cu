@@ -47,10 +47,11 @@ __global__ void orderedTerrainScenario(minecraft_sim::BatchView batch, int* resu
     const auto environment = blockIdx.x * blockDim.x + threadIdx.x;
     if (environment >= static_cast<unsigned int>(batch.environment_count)) return;
     const auto blocks = batch.block_worlds[environment];
-    bool result = bridge_match_checks::outcomes() && bridge_match_checks::lifecycle()
+    bool result = bridge_match_checks::outcomes() && bridge_match_checks::respawnAge() && bridge_match_checks::lifecycle()
         && bridge_match_checks::selectedWorldReset()
         && bridge_match_checks::completeMatch(batch.math) && bridge_match_checks::externalCutoff(batch.math)
         && bridge_match_checks::kitsAndRefill(batch.math)
+        && bridge_match_checks::pickaxeCombat(batch.math) == 0
         && bridge_match_checks::building(batch.math)
         && bridge_match_checks::simultaneousBuilding(batch.math)
         && golden_apple_checks::run(batch.math) == 0

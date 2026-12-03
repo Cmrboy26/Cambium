@@ -140,6 +140,44 @@ workload preset and duration preset; other fields use ordinary editing keys.
 Enter moves to the next row; Enter on **Submit** validates settings and shows a
 review and command preview. Confirm explicitly to start or submit. Errors leave
 the form open.
+For explicitly trusted schema-bearing agents, the form instead shows the
+registered model's fields, initialized from `model.options` in the selected
+plan. Numbers are entered as numbers; booleans and literal choices can be
+cycled with Left/Right. Lists, maps, nested records and optional values use
+JSON; commas inside those fields are never sweeps. A model field is not itself
+sweepable. Per-run overrides beat plan options, which beat declared defaults.
+Errors include the offending option path. Legacy factories retain **Hidden
+width** and its existing sweep behavior; schema-bearing agents show it only
+when they declare `hidden_dim`. `--hidden-dim N` overrides that declared
+field or the legacy width and rejects an inapplicable override.
+
+Explicitly authorize each registration module with repeatable
+`--trusted-model-module package.module`; plan and checkpoint metadata never
+authorize imports. `--model-options '{"channels":[8,16]}'` supplies model
+overrides to either form or line mode. Only use modules whose code, dataclass
+defaults and validation hooks are trusted: schema discovery executes them.
+Unknown registrations, unloadable modules, malformed JSON, unknown fields and
+invalid values fail before submission. The review prints complete resolved
+model settings per run. The source plan is not modified.
+
+After confirmation, normal independent submissions create exclusive,
+read-only `simulator/training/submissions/<run>.json` snapshots. Files are
+created once, never overwritten; their containing checkout must remain
+available to queued jobs, and a user with filesystem write privileges can
+still change permissions and tamper with them. A failed submission retains the
+snapshots; select a new run name rather than replacing them. Dry runs and
+cancellation write nothing. The snapshot path and each explicitly trusted
+module travel as separate quoted launcher arguments, not JSON or module lists
+inside Slurm's comma-delimited export. Existing shared-GPU sweeps retain their
+frozen trial plans and do not yet support model options, plugin flags or these
+snapshots.
+
+Schema-bearing agent and trainer submissions can launch on the registered
+host-staged path. Training revalidates the snapshot and passes the semantic
+policy to the adapter; explicit model/trainer trust flags remain required.
+Periodic and dashboard replays are supported. Shared-GPU plugin trials,
+strict CUDA-resident collection, profiling and initialization from another
+checkpoint remain unsupported. See [training handoff](#model-options-training-handoff).
 The form scrolls on shorter terminals and keeps Submit visible. `--dry-run` uses
 the same form but only previews commands, submitting/writing nothing. Install the
 updated training requirements for `prompt-toolkit` (or rerun `rosie/setup.sh`).
@@ -388,6 +426,28 @@ SLURM output and error logs are `rosie/logs/gpu-sim-<JOB_ID>.out` and `.err`.
 The trainer writes metrics and checkpoints under its run directory. A one-update
 smoke job is a wiring check, not a useful training duration; check its logs before
 scaling up.
+
+### Model Options Training Handoff
+
+The version-1 `minecraft_sim_submission_options` snapshot is JSON containing
+`model` (the complete `minecraft_sim_model` descriptor and resolved `options`),
+`trainer` (the resolved `minecraft_sim_algorithm` descriptor, or null for
+ordinary legacy PPO), and, for legacy factories only, `legacy_hidden_dim`. It contains
+no import authorization. Both launchers forward `--resolved-options PATH`,
+`--trainer NAME`, `--trainer-version N`, `--trainer-options JSON`, and repeated
+`--trusted-model-module` / `--trusted-trainer-module` arguments as distinct
+arguments. Training revalidates the snapshot against the selected plan and
+trusted schema before constructing the model, and persists the separately
+resolved trainer identity/options. CLI trainer identity and options override
+the setup algorithm; resume rejects incompatible identities.
+
+Registered trainer collection currently requires host or auto, profiling
+disabled and no initialization checkpoint. Periodic and dashboard replays
+are supported. Shared-GPU plugin trials remain unsupported. Explicit trust
+flags must accompany every process that imports plugins. Serving, evaluation
+and checkpoint opponents support the new agent training/policy formats without
+instantiating the trainer.
+See [trainer runtime](../simulator/training/TRAINER_ADAPTER_WIRING.md).
 
 ## SSH Key Setup
 

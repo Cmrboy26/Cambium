@@ -12,6 +12,7 @@ namespace minecraft_sim {
 inline constexpr int bridge_local_voxel_count = 5 * 9 * 9;
 inline constexpr int bridge_match_feature_count_v1 = 10;
 inline constexpr int bridge_match_feature_count_v2 = 17;
+inline constexpr int bridge_match_feature_count_v3 = 18;
 
 MCSIM_HD inline bool bridgeMatchFeaturesV1(const BridgeMatchRules& rules, const BridgeMatchState& state,
                                           int player, float* output) {
@@ -65,6 +66,15 @@ MCSIM_HD inline bool bridgeMatchFeaturesV2(const PlayerState& actor, const Bridg
     features[15] = static_cast<float>(double(item.use_delay) / 4.0);
     features[16] = static_cast<float>(double(item.mining_delay) / 5.0);
     for (int index = 0; index < bridge_match_feature_count_v2; ++index) output[index] = features[index];
+    return true;
+}
+
+MCSIM_HD inline bool bridgeMatchFeaturesV3(const PlayerState& actor, const BridgeMatchRules& rules,
+                                          const BridgeMatchState& state, int player, float* output) {
+    if (!output || (player != 0 && player != 1) || state.respawn_age[player] < 0) return false;
+    if (!bridgeMatchFeaturesV2(actor, rules, state, player, output)) return false;
+    const int age = state.respawn_age[player];
+    output[17] = static_cast<float>(age < 100 ? age : 100) / 100.0F;
     return true;
 }
 

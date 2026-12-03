@@ -15,10 +15,15 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from simulator.training.contract import fingerprint, reject_structured_bridge_checkpoint
-from simulator.training.controllers import create_controller
+from simulator.training.contract import (fingerprint, reject_structured_bridge_checkpoint,
+                                         validate_bridge_observation_descriptor)
+from simulator.training.controllers import CheckpointController, create_controller
 from simulator.training.environment import ROOT
-from simulator.training.models import checkpoint_model_descriptor, create_model, load_trusted_models
+from simulator.training.agent_api import ActorRng
+from simulator.training.models import (AGENT_CHECKPOINT_FORMATS, AgentModelAdapter, bridge_model_descriptor,
+                                       checkpoint_model_descriptor, create_model, load_inference_weights,
+                                       load_trusted_models, validate_checkpoint_identity,
+                                       validate_inference_checkpoint)
 from simulator.training.policies import fixed_indices, policy_actions
 from simulator.training.research import SampledWorlds
 
@@ -57,10 +62,28 @@ def _load_checkpoint(path):
         saved = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
     except Exception as error:
         raise ValueError(f"Could not load trusted checkpoint {path}: {error}") from error
-    if (not isinstance(saved, dict) or saved.get("format") != "minecraft_sim_ppo"
-            or type(saved.get("version")) is not int or saved["version"] != 1):
-        raise ValueError(f"Unsupported PPO checkpoint envelope: {path}")
+    try:
+        validate_inference_checkpoint(saved)
+    except ValueError as error:
+        raise ValueError(f"Unsupported policy checkpoint: {path}: {error}") from error
     return saved, _hash_bytes(payload)
+
+
+def _snapshot_info(saved):
+    metadata = saved["metadata"]
+    snapshot = metadata.get("snapshot")
+    if isinstance(snapshot, dict):
+        return snapshot
+    if saved["format"] == "minecraft_sim_agent_training":
+        research = saved.get("research")
+        if (isinstance(research, dict) and isinstance(research.get("progress"), dict)
+                and isinstance(metadata.get("experiment"), dict)
+                and type(research.get("stage_index")) is int
+                and type(metadata["experiment"].get("stage_index")) is int
+                and research.get("stage_index") == metadata["experiment"].get("stage_index")):
+            return {"name": "training", "update": saved.get("update"),
+                    "stage_updates": research["progress"].get("updates")}
+    raise ValueError("Checkpoint is not a retained snapshot or compatible agent training checkpoint")
 
 
 def _checkpoint_record(path):
@@ -69,9 +92,9 @@ def _checkpoint_record(path):
     if not isinstance(metadata, dict):
         raise ValueError(f"Checkpoint metadata is missing: {path}")
     experiment = metadata.get("experiment")
-    snapshot = metadata.get("snapshot")
-    if not isinstance(experiment, dict) or not isinstance(snapshot, dict):
+    if not isinstance(experiment, dict):
         raise ValueError(f"Checkpoint is not a retained research snapshot: {path}")
+    snapshot = _snapshot_info(saved)
     update = saved.get("update")
     samples = saved.get("samples")
     stage_index = experiment.get("stage_index")
@@ -91,7 +114,7 @@ def _checkpoint_record(path):
         raise ValueError(f"Checkpoint has incomplete update, stage, or policy metadata: {path}")
     if snapshot.get("update") != update:
         raise ValueError(f"Checkpoint update does not match its retained snapshot metadata: {path}")
-    return {
+    result = {
         "key": (update, stage_name, stage_index, stage_updates),
         "snapshot_name": snapshot.get("name", Path(path).stem),
         "checkpoint_path": Path(path).resolve(),
@@ -106,6 +129,11 @@ def _checkpoint_record(path):
         "policy_sha256": fingerprint(contract),
         "controls": deepcopy(controls),
     }
+    if saved["format"] in AGENT_CHECKPOINT_FORMATS:
+        result["model"] = deepcopy(metadata["model"])
+    if "bridge_observation" in metadata:
+        result["bridge_observation"] = validate_bridge_observation_descriptor(metadata["bridge_observation"])
+    return result
 
 
 def _load_run(run_root, run_name):
@@ -123,6 +151,16 @@ def _load_run(run_root, run_name):
         raise ValueError(f"Run config does not contain its resolved experiment: {config_path}")
     snapshots = run_path / "snapshots"
     paths = sorted(snapshots.glob("*.pt")) if snapshots.is_dir() else []
+    latest = run_path / "latest.pt"
+    if latest.is_file():
+        try:
+            saved, _ = _load_checkpoint(latest)
+        except ValueError:
+            if not paths:
+                raise
+        else:
+            if saved["format"] == "minecraft_sim_agent_training":
+                paths.append(latest)
     if not paths:
         raise ValueError(f"No retained snapshot checkpoints found in {snapshots}")
     inventory = {}
@@ -195,8 +233,22 @@ def _resolved_stage(plan, record):
         raise ValueError("Checkpoint fixed controls differ from the resolved stage")
     if "scenario" not in stage or not isinstance(stage.get("rewards"), dict):
         raise ValueError("Resolved checkpoint stage is missing scenario or reward conditions")
-    if stage["scenario"].get("bridge") is not None:
-        raise ValueError("Bridge checkpoints require the Bridge-aware research evaluator")
+    bridge = stage["scenario"].get("bridge")
+    observation = record.get("bridge_observation")
+    if "bridge_observation" in plan:
+        validate_bridge_observation_descriptor(plan["bridge_observation"])
+    if observation != plan.get("bridge_observation"):
+        raise ValueError("Checkpoint Bridge observation descriptor differs from the resolved experiment")
+    if observation is not None:
+        validate_bridge_observation_descriptor(observation)
+        if bridge is None:
+            raise ValueError("Structured Bridge observations require a Bridge scenario")
+    if (bridge is not None and
+            (not isinstance(bridge, dict) or bridge.get("mode") != {"name": "bridge", "version": 1}
+             or type(bridge.get("mode", {}).get("version")) is not int)):
+        raise ValueError("Bridge checkpoints require the Bridge-aware research evaluator for incomplete scenarios")
+    if "model" in record and _canonical(record["model"]) != _canonical(plan.get("model")):
+        raise ValueError("Checkpoint model descriptor differs from the resolved experiment")
     condition = {
         "policy_sha256": policy_sha256,
         "stage": record["stage_name"],
@@ -207,6 +259,8 @@ def _resolved_stage(plan, record):
         "rewards": stage["rewards"],
         "max_ticks": record["max_ticks"],
     }
+    if bridge is not None:
+        condition["bridge_observation"] = observation
     return stage, _hash_value(condition)
 
 
@@ -296,7 +350,7 @@ def prepare(run_names=DEFAULT_RUNS, run_root=RUNS_ROOT, requested_update=None, o
                                      ".pt", record["checkpoint_sha256"])
         config_path = _freeze_file(run["config_path"], destination, "provenance",
                                    ".json", run["config_sha256"])
-        candidates.append({
+        candidate = {
             "id": run["id"],
             "source_run": str(run["path"]),
             "snapshot_name": record["snapshot_name"],
@@ -312,7 +366,11 @@ def prepare(run_names=DEFAULT_RUNS, run_root=RUNS_ROOT, requested_update=None, o
             "checkpoint": {"path": artifact_path, "sha256": record["checkpoint_sha256"]},
             "config": {"path": config_path, "sha256": run["config_sha256"]},
             "experiment_sha256": run["plan_sha256"],
-        })
+        }
+        for field in ("model", "bridge_observation"):
+            if field in record:
+                candidate[field] = deepcopy(record[field])
+        candidates.append(candidate)
     opponents = [{"id": f"scripted/{name}", "type": "scripted", "definition": definition}
                  for name, definition in reference["scripts"].items()]
     opponents.extend({
@@ -392,6 +450,9 @@ def _load_manifest(bundle):
         "controls": reference.get("controls"),
         "max_ticks": reference.get("max_ticks"),
     }
+    for field in ("model", "bridge_observation"):
+        if field in reference:
+            reference_record[field] = reference[field]
     reference_plan_stage, manifest_condition = _resolved_stage(experiment, reference_record)
     if (manifest_condition != manifest.get("condition_sha256")
             or stage_info != {"name": reference_stage.get("name"),
@@ -431,6 +492,9 @@ def _load_manifest(bundle):
             "controls": candidate.get("controls"),
             "max_ticks": candidate.get("max_ticks"),
         }
+        for field in ("model", "bridge_observation"):
+            if field in candidate:
+                record[field] = candidate[field]
         _, condition_sha256 = _resolved_stage(plan, record)
         if condition_sha256 != candidate.get("condition_sha256"):
             raise ValueError(f"Frozen candidate conditions differ for {candidate.get('id')}")
@@ -450,28 +514,50 @@ def _load_candidate_model(root, candidate, contract, device):
     path = _bundle_file(root, candidate["checkpoint"])
     saved, digest = _load_checkpoint(path)
     metadata = saved.get("metadata", {})
-    snapshot = metadata.get("snapshot", {})
+    snapshot = _snapshot_info(saved)
     summary = metadata.get("experiment", {})
+    agent_format = saved.get("format") in AGENT_CHECKPOINT_FORMATS
+    if (agent_format and (type(saved.get("update")) is not int or type(saved.get("samples")) is not int
+                          or type(snapshot.get("update")) is not int
+                          or type(snapshot.get("stage_updates")) is not int
+                          or type(summary.get("stage_index")) is not int
+                          or snapshot.get("update") != saved["update"]
+                          or min(saved["update"], saved["samples"], snapshot["stage_updates"],
+                                 summary["stage_index"]) < 0)):
+        raise ValueError(f"Frozen candidate metadata differs from manifest: {candidate.get('id')}")
     if (digest != candidate["checkpoint"]["sha256"] or saved.get("update") != candidate.get("update")
             or saved.get("samples") != candidate.get("samples")
             or snapshot.get("name") != candidate.get("snapshot_name")
+            or snapshot.get("update", saved.get("update")) != saved.get("update")
             or summary.get("stage") != candidate.get("stage", {}).get("name")
             or summary.get("stage_index") != candidate.get("stage", {}).get("index")
             or snapshot.get("stage_updates") != candidate.get("stage", {}).get("stage_updates")
             or _canonical(metadata.get("controls", {"fixed": {}})) != _canonical(candidate.get("controls"))
             or metadata.get("max_ticks") != candidate.get("max_ticks")
-            or fingerprint(metadata.get("contract")) != candidate.get("policy_sha256")):
+            or (agent_format and metadata.get("hidden_dim") != candidate.get("hidden_dim"))
+            or fingerprint(metadata.get("contract")) != candidate.get("policy_sha256")
+            or fingerprint(contract) != candidate.get("policy_sha256")
+            or metadata.get("bridge_observation") != candidate.get("bridge_observation")
+            or (agent_format and _canonical(metadata.get("model")) != _canonical(candidate.get("model")))):
         raise ValueError(f"Frozen candidate metadata differs from manifest: {candidate.get('id')}")
     hidden_dim = candidate.get("hidden_dim")
-    reject_structured_bridge_checkpoint(metadata)
-    model = create_model(checkpoint_model_descriptor(metadata, None), contract["observation_dim"], None, hidden_dim,
-                         dict(zip(contract["action_names"], contract["action_sizes"])))
+    bridge = candidate.get("bridge_observation")
+    if bridge is None:
+        reject_structured_bridge_checkpoint(metadata)
+    else:
+        bridge = validate_bridge_observation_descriptor(bridge)
+        scenario = metadata.get("scenario", {})
+        mode = scenario.get("experimental_bridge", {}).get("mode") if isinstance(scenario, dict) else None
+        if mode != {"name": "bridge", "version": 1} or type(mode.get("version")) is not int:
+            raise ValueError("Checkpoint is not a Bridge policy")
+    architecture = checkpoint_model_descriptor(metadata, bridge)
+    model = create_model(architecture, contract["observation_dim"], bridge, hidden_dim,
+                         dict(zip(contract["action_names"], contract["action_sizes"])), policy=contract)
+    validate_checkpoint_identity(model, architecture, required=agent_format)
     try:
-        model.load_state_dict(saved["model"], strict=True)
-    except (KeyError, RuntimeError, TypeError) as error:
+        load_inference_weights(model, saved.get("model"), strict_tensors=agent_format)
+    except ValueError as error:
         raise ValueError(f"Candidate model does not match its policy contract: {candidate.get('id')}") from error
-    if not all(torch.isfinite(parameter).all() for parameter in model.parameters()):
-        raise ValueError(f"Candidate contains non-finite model parameters: {candidate.get('id')}")
     return model.to(device).eval().requires_grad_(False), metadata
 
 
@@ -532,8 +618,14 @@ def _summarize(episodes):
 
 
 def _evaluate_pairing(model, contract, stage, opponent, options, episodes, seed):
-    if stage.get("scenario", {}).get("bridge") is not None:
-        raise ValueError("Bridge checkpoints require the Bridge-aware research evaluator")
+    bridge = stage.get("scenario", {}).get("bridge")
+    if (bridge is not None and
+            (not isinstance(bridge, dict) or bridge.get("mode") != {"name": "bridge", "version": 1}
+             or type(bridge.get("mode", {}).get("version")) is not int)):
+        raise ValueError("Bridge checkpoints require the Bridge-aware research evaluator for incomplete scenarios")
+    descriptor = bridge_model_descriptor(model)
+    if descriptor is not None and bridge is None:
+        raise ValueError("Structured Bridge model requires a Bridge scenario")
     device = torch.device(options.device)
     cuda_devices = [torch.cuda.current_device()] if device.type == "cuda" else []
     world_count = min(options.worlds, episodes)
@@ -557,8 +649,14 @@ def _evaluate_pairing(model, contract, stage, opponent, options, episodes, seed)
                                    options.library, options.max_ticks, batch_seed)
             try:
                 worlds.configure(stage)
-                controller = create_controller(definition, contract, batch_count, options.device,
-                                               seed=batch_seed)
+                if descriptor is not None and definition.get("type") == "checkpoint":
+                    controller = CheckpointController(
+                        definition["path"], contract, batch_count, options.device, seed=batch_seed,
+                        deterministic=definition.get("deterministic", False),
+                        expected_sha256=definition.get("sha256"), bridge_observation=descriptor)
+                else:
+                    controller = create_controller(definition, contract, batch_count, options.device,
+                                                   seed=batch_seed)
                 active = np.ones(batch_count, dtype=bool)
                 controller.reset(active)
                 episode_ids = np.arange(batch_start, batch_start + batch_count, dtype=np.int64)
@@ -566,6 +664,7 @@ def _evaluate_pairing(model, contract, stage, opponent, options, episodes, seed)
                 lengths = np.zeros(batch_count, dtype=np.int64)
                 returns = np.zeros(batch_count, dtype=np.float64)
                 fixed = fixed_indices(contract, stage.get("controls", {"fixed": {}}))
+                actor_rng = ActorRng(device, batch_seed) if isinstance(model, AgentModelAdapter) else None
                 observations = worlds.observe()
                 ticks = 0
                 with torch.no_grad():
@@ -574,12 +673,21 @@ def _evaluate_pairing(model, contract, stage, opponent, options, episodes, seed)
                             raise RuntimeError("Evaluation world exceeded its configured max_ticks without finishing")
                         active_worlds = np.flatnonzero(active)
                         active_slots = learner_slots[active_worlds]
-                        learner_observations = observations[active_worlds, active_slots]
-                        inputs = torch.as_tensor(learner_observations, dtype=torch.float32, device=device)
-                        learner_actions, _, _, _ = policy_actions(model, inputs, worlds.action_names, fixed)
+                        structured = worlds.bridge_observations(observations, descriptor) if descriptor is not None else None
+                        inputs = ({name: torch.as_tensor(value[active_worlds, active_slots], device=device)
+                                   for name, value in structured.items()} if structured is not None else
+                                  torch.as_tensor(observations[active_worlds, active_slots],
+                                                  dtype=torch.float32, device=device))
+                        if isinstance(model, AgentModelAdapter):
+                            learner_actions = model.act(inputs, deterministic=False, fixed=fixed, rng=actor_rng)
+                        else:
+                            learner_actions, _, _, _ = policy_actions(model, inputs, worlds.action_names, fixed)
                         learner_actions = learner_actions.cpu().numpy()
                         opponent_slots = 1 - active_slots
-                        opponent_observations = observations[active_worlds, opponent_slots]
+                        opponent_observations = (
+                            {name: value[active_worlds, opponent_slots] for name, value in structured.items()}
+                            if structured is not None and isinstance(controller, CheckpointController)
+                            else observations[active_worlds, opponent_slots])
                         opponent_actions = controller.act(opponent_observations, active_worlds)
                         actions = np.zeros((batch_count, 2, worlds.action_count), dtype=np.int64)
                         actions[active_worlds, active_slots] = learner_actions
@@ -591,15 +699,21 @@ def _evaluate_pairing(model, contract, stage, opponent, options, episodes, seed)
                         finished = terminated | truncated
                         done = finished & active
                         if done.any():
-                            losses = worlds.losses(done)
-                            for world in np.flatnonzero(done):
+                            finished_worlds = np.flatnonzero(done)
+                            if bridge is not None:
+                                outcomes = worlds.outcomes(done, terminated, learner_slots)
+                            else:
+                                losses = worlds.losses(done)
+                                outcomes = [_outcome(bool(terminated[world]), bool(truncated[world]),
+                                                     losses[world], int(learner_slots[world]))
+                                            for world in finished_worlds]
+                            for world, outcome in zip(finished_worlds, outcomes, strict=True):
                                 slot = int(learner_slots[world])
                                 completed.append({
                                     "episode_id": int(episode_ids[world]),
                                     "seed": batch_seed,
                                     "batch": batch_index,
-                                    "outcome": _outcome(bool(terminated[world]), bool(truncated[world]),
-                                                         losses[world], slot),
+                                    "outcome": outcome,
                                     "learner_slot": slot,
                                     "length": int(lengths[world]),
                                     "return": float(returns[world]),

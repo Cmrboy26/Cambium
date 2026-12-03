@@ -43,6 +43,9 @@ Alternatively, `--initialize PATH`, `--resume PATH`, `--start-stage NAME`,
 optimizer and curriculum progress from a full checkpoint and cannot be combined
 with initialization or stage selection.
 Use `--line-mode` for the original sequential prompts and `multiple` entry.
+Trusted model schemas can be previewed with `--trusted-model-module MODULE`;
+schema-bearing agent/trainer execution is not integrated yet and cannot launch.
+See [model options and the handoff contract](AGENTS.md#interactive-submission).
 Use `--shared-gpu` for one job and an overlaid PNG; `--max-parallel N` caps concurrency. [Details](AGENTS.md#shared-gpu-sweeps).
 For a one-update CUDA smoke test, use `sbatch rosie/train.sbatch` instead.
 Set `SIM_VERIFY_GENERATED_TERRAIN=1` when submitting `rosie/train.sbatch` to

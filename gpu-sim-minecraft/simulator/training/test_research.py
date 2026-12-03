@@ -494,6 +494,12 @@ register_model("external_bridge_test", 1, factory)
                                        "--envs", "2", "--rollout-steps", "2", *common]), 0)
 
     def test_structured_trainer_checkpoint_resume_and_consumers(self):
+        self._structured_trainer_checkpoint_resume_and_consumers(2)
+
+    def test_v4_trainer_checkpoint_resume_and_consumers(self):
+        self._structured_trainer_checkpoint_resume_and_consumers(4)
+
+    def _structured_trainer_checkpoint_resume_and_consumers(self, version):
         import simulator.training.research as research
 
         with tempfile.TemporaryDirectory() as directory:
@@ -514,7 +520,7 @@ register_model("external_bridge_test", 1, factory)
             environment_path.write_text(json.dumps(environment))
             plan = {"format": "minecraft_sim_training_plan", "version": 2, "name": "structured-test", "seed": 42,
                 "policy": str(TEST_SETUPS / "policy.json"), "environment": str(environment_path),
-                "bridge_observation": bridge_observation_descriptor(2),
+                "bridge_observation": bridge_observation_descriptor(version),
                 "learner": {"hidden_dim": 8, "epochs": 1, "minibatch_size": 2},
                 "opponents": {"target": {"type": "scripted", "controller": "stationary_target"}},
                 "mixtures": {"target": [{"id": "target", "weight": 1}]},
@@ -791,8 +797,8 @@ register_model("external_bridge_test", 1, factory)
         actions[1, 1, 0] = 2
         for _ in range(20):
             scalar = worlds.observe()
-            for version, count in ((1, 10), (2, 17)):
-                expected = bridge_observation_inputs(environment, scalar, bridge_observation_descriptor(version))["match"]
+            for version, descriptor_version, count in ((1, 1, 10), (2, 2, 17), (3, 4, 18)):
+                expected = bridge_observation_inputs(environment, scalar, bridge_observation_descriptor(descriptor_version))["match"]
                 actual = np.empty((3, 2, count), dtype=np.float32)
                 self.assertEqual(function(environment._handle, version, actual.ctypes.data, actual.size), 0)
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
@@ -800,9 +806,29 @@ register_model("external_bridge_test", 1, factory)
             if (terminated | truncated).any():
                 break
         invalid = np.full((3, 2, 17), 123, dtype=np.float32)
-        self.assertNotEqual(function(environment._handle, 3, invalid.ctypes.data, invalid.size), 0)
+        self.assertNotEqual(function(environment._handle, 4, invalid.ctypes.data, invalid.size), 0)
         self.assertNotEqual(function(environment._handle, 2, invalid.ctypes.data, invalid.size - 1), 0)
         np.testing.assert_array_equal(invalid, np.full_like(invalid, 123))
+
+    def test_v4_respawn_age_cage_selective_reset_and_final_observations(self):
+        self.scenario["bridge"]["match"]["cage_ticks"] = 2
+        worlds = self.worlds(count=2, max_ticks=4)
+        descriptor = bridge_observation_descriptor(4)
+        actions = np.zeros((2, 2, 1), dtype=np.int64)
+        inputs = worlds.bridge_observations(worlds.observe(), descriptor)
+        np.testing.assert_array_equal(inputs["match"][..., 17], 0)
+        for expected in (0, 0, 0.01, 0.02):
+            scalar, _, terminated, truncated = worlds.step(actions)
+            final = worlds.bridge_observations(scalar, descriptor)
+            np.testing.assert_allclose(final["match"][..., 17], expected, atol=1e-7)
+        self.assertFalse(terminated.any())
+        self.assertTrue(truncated.all())
+        saved = final["match"].copy()
+        scalar = worlds.reset(np.array([True, False]))
+        reset = worlds.bridge_observations(scalar, descriptor)
+        np.testing.assert_array_equal(reset["match"][0, :, 17], 0)
+        np.testing.assert_allclose(reset["match"][1, :, 17], 0.02, atol=1e-7)
+        np.testing.assert_allclose(saved[..., 17], 0.02, atol=1e-7)
 
     def test_v2_rollout_uses_task_state_for_both_seats(self):
         self.scenario["bridge"]["task_rewards"].update(opponent_score=-1, toward=0.25, away=0)
@@ -816,6 +842,27 @@ register_model("external_bridge_test", 1, factory)
         self.assertTrue(torch.isfinite(rollout["observations"]["match"]).all())
         self.assertGreater(rollout["bridge_events"]["bridge_reward_toward"], 0)
         self.assertEqual(rollout["bridge_events"]["bridge_reward_away"], 0)
+
+    def test_v4_rollout_transports_age_for_both_seats(self):
+        worlds = self.worlds(count=2, max_ticks=3)
+        pool = self.pool(2)
+        pool.learner_slots[:] = [0, 1]
+        model = BridgeActorCritic(1, bridge_observation_descriptor(4), 8, {"movement": 3})
+        rollout, _, _, _ = collect(model, worlds, pool, worlds.observe(), 3, torch.device("cpu"),
+                                    {"movement": 0}, structured_bridge=True)
+        ages = rollout["observations"]["match"][..., 17].numpy()
+        np.testing.assert_allclose(ages, [[0, 0], [0.01, 0.01], [0.02, 0.02]], atol=1e-7)
+        self.assertEqual(rollout["observations"]["match"].shape, (3, 2, 18))
+
+    def test_v4_rejects_stale_native_age_capability(self):
+        worlds = self.worlds()
+        environment = worlds.groups[0][1]
+        scalar = worlds.observe()
+        with patch.dict(environment.build_info, {"bridge_respawn_age_version": 0}):
+            with self.assertRaisesRegex(RuntimeError, "respawn age"):
+                bridge_observation_inputs(environment, scalar, bridge_observation_descriptor(4))
+            self.assertEqual(bridge_observation_inputs(environment, scalar, bridge_observation_descriptor(3))["match"].shape,
+                             (1, 2, 17))
 
     def test_objective_rewards_score_and_round_reset_for_both_sides(self):
         self.scenario["bridge"]["task_rewards"].update(opponent_score=-1, toward=0.25, away=0)
@@ -1995,13 +2042,102 @@ register_model("external_bridge_test", 1, factory)
             with self.subTest(definition=definition), self.assertRaises(ValueError):
                 evaluate(self.model(), plan, suite, options, torch.device("cpu"), {})
         plan["opponents"] = self.definitions
-        suite["scenario"] = {**self.scenario, "spawns": {"sample": "episode"}}
-        with self.assertRaisesRegex(ValueError, "fixed scenario"):
-            evaluate(self.model(), plan, suite, options, torch.device("cpu"), {})
-        sampled = deepcopy(self.scenario)
-        sampled["spawns"] = {"sample": "episode"}
-        with self.assertRaisesRegex(ValueError, "fixed spawns"):
-            SampledWorlds(sampled, self.contract, 1, "cpu", self.library, 100, 42)
+        for sampling in ("world", "episode"):
+            sampled = {**self.scenario, "spawns": {"sample": sampling}}
+            resident_plan = {"stages": [{**self.stage, "scenario": sampled}],
+                             "opponents": self.definitions, "policy": self.contract,
+                             "bridge_observation": bridge_observation_descriptor(3)}
+            self.assertIn("fixed spawns", resident_unsupported(resident_plan, "cuda"))
+
+    def test_sampled_bridge_reset_is_world_isolated_and_resumable(self):
+        scenario = deepcopy(self.scenario)
+        scenario["spawns"] = {"sample": "episode",
+            "region": {"min": [-2.2, 1, -2.2], "max": [2.2, 1, 2.2]},
+            "minimum_separation": 1}
+        worlds = SampledWorlds(scenario, self.contract, 4, "cpu", self.library, 100, 42)
+        self.addCleanup(worlds.close)
+        before = [worlds.episode_scenario(world)["players"] for world in range(4)]
+        sampler_before = worlds.sampler.state_dict()
+        worlds.reset(np.array([True, False, True, False]))
+        after = [worlds.episode_scenario(world)["players"] for world in range(4)]
+        self.assertNotEqual(before[0], after[0])
+        self.assertEqual(before[1], after[1])
+        self.assertNotEqual(before[2], after[2])
+        self.assertEqual(before[3], after[3])
+        for world in (1, 3):
+            self.assertEqual(sampler_before["bridge_sampling"]["spawns"][world],
+                             worlds.sampler.state_dict()["bridge_sampling"]["spawns"][world])
+
+        sampler_state = worlds.sampler.state_dict()
+        episodes = worlds.bridge_reset_episodes()
+        worlds.reset()
+        expected = [worlds.episode_scenario(world)["players"] for world in range(4)]
+        restored = SampledWorlds(scenario, self.contract, 4, "cpu", self.library, 100, 42, sampler_state)
+        self.addCleanup(restored.close)
+        restored.restore_bridge_reset_episodes(episodes)
+        self.assertEqual([restored.episode_scenario(world)["players"] for world in range(4)], expected)
+
+    def test_sampled_structured_bridge_train_evaluate_and_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = json.loads((TEST_SETUPS / "environment.json").read_text())
+            environment["arena"] = str(TEST_SETUPS / "arena.json")
+            environment.pop("equipment")
+            environment["spawns"] = {
+                "sample": "episode", "region": {"min": [-4, 1, -3], "max": [4, 1, 3]},
+                "minimum_separation": 1}
+            environment["task"] = {"max_ticks": 3, "rewards": {}}
+            environment["bridge"] = {"mode": {"name": "bridge", "version": 1},
+                "goals": [{"min": [-6, 1, -1], "max": [-5, 3, 1]},
+                          {"min": [5, 1, -1], "max": [6, 3, 1]}],
+                "void_y": 0, "match": {"goals_to_win": 2, "max_ticks": 3, "cage_ticks": 0,
+                    "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+            environment_path = root / "environment.json"
+            environment_path.write_text(json.dumps(environment))
+            plan = {"format": "minecraft_sim_training_plan", "version": 2, "name": "sampled", "seed": 42,
+                "policy": str(TEST_SETUPS / "policy.json"), "environment": str(environment_path),
+                "bridge_observation": bridge_observation_descriptor(4),
+                "learner": {"hidden_dim": 8, "epochs": 1, "minibatch_size": 2},
+                "opponents": {"target": {"type": "scripted", "controller": "stationary_target"}},
+                "mixtures": {"target": [{"id": "target", "weight": 1}]},
+                "stages": [{"name": "bridge", "opponents": "target", "advance": {"updates": 3},
+                            "evaluations": {"held": {"every_updates": 1, "episodes": 2,
+                                                     "worlds": 2, "seed": 9}}}]}
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps(plan))
+            output = root / "run"
+            common = ["--device", "cpu", "--threads", "1", "--library", self.library,
+                      "--updates", "1", "--replay-every", "0"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--plan", str(plan_path), "--output", str(output),
+                                       "--envs", "2", "--rollout-steps", "3", *common]), 0)
+                self.assertEqual(main(["--resume", str(output / "latest.pt"), *common]), 0)
+            checkpoint = torch.load(output / "latest.pt", weights_only=True)
+            self.assertEqual(checkpoint["update"], 2)
+            self.assertIn("bridge_sampling", checkpoint["research"]["sampler"])
+            metrics = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+            self.assertEqual([entry["evaluations"]["held"]["episodes"] for entry in metrics], [2, 2])
+
+    def test_sampled_bridge_round_reset_retains_episode_players(self):
+        scenario = deepcopy(self.scenario)
+        scenario["equipment"] = {"sample": "episode", "players": "independent",
+            "loadout": {"offhand": {"choices": [{"value": "minecraft:shield"}, {"value": "minecraft:air"}]}}}
+        worlds = SampledWorlds(scenario, self.contract, 1, "cpu", self.library, 100, 42)
+        self.addCleanup(worlds.close)
+        initial = worlds.episode_scenario(0)["players"]
+        sampler_state = worlds.sampler.state_dict()
+        actions = np.zeros((1, 2, 1), dtype=np.int64)
+        actions[0, 0, 0] = 1
+        for _ in range(50):
+            _, _, terminated, truncated = worlds.step(actions)
+            if worlds.bridge_states()[0]["round_reset"]:
+                break
+            self.assertFalse(terminated[0] or truncated[0])
+        else:
+            self.fail("Player did not score")
+        self.assertEqual(worlds.episode_scenario(0)["players"], initial)
+        self.assertEqual(worlds.sampler.state_dict(), sampler_state)
 
     def test_stage_reuse_respects_bridge_conditions_and_legacy_duels(self):
         bridge = deepcopy(self.scenario)

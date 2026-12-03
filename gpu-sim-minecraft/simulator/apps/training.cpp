@@ -445,9 +445,6 @@ struct TrainingBatch {
         }
         if (!layout) return;
         for (const int source : layout->observations) {
-            if (source == 29 || (source >= 35 && source <= 38)) {
-                throw std::invalid_argument("Weapon charge/attributes cannot represent reserved Bridge kit items");
-            }
             if (source < 43 || source > 78) continue;
             const int slot = (source - 43) / 4;
             for (const auto& kit : rules.kits) {
@@ -532,7 +529,8 @@ struct TrainingBatch {
             if (!kits.is_array() || kits.size() != 2) throw std::invalid_argument("Bridge requires two kit definitions");
             for (int player = 0; player < 2; ++player) {
                 const auto& source = kits[player];
-                if (!source.is_object() || source.size() != 3 || !source.contains("slots")
+                if (!source.is_object() || (source.size() != 3 && source.size() != 4)
+                    || (source.size() == 4 && !source.contains("pickaxe_material")) || !source.contains("slots")
                     || !source.contains("blocks") || !source.contains("golden_apples")
                     || !source["slots"].is_array() || source["slots"].empty() || source["slots"].size() > 9
                     || !source["blocks"].is_number_integer() || !source["golden_apples"].is_number_integer()
@@ -545,6 +543,18 @@ struct TrainingBatch {
                 kit.slot_count = static_cast<int>(source["slots"].size());
                 kit.blocks = source["blocks"].get<int>();
                 kit.golden_apples = source["golden_apples"].get<int>();
+                if (source.contains("pickaxe_material")) {
+                    if (!source["pickaxe_material"].is_string()) throw std::invalid_argument("Invalid Bridge pickaxe material");
+                    const auto material = source["pickaxe_material"].get<std::string>();
+                    kit.pickaxe = material == "wooden" ? WeaponItem::wooden_pickaxe
+                        : material == "stone" ? WeaponItem::stone_pickaxe
+                        : material == "copper" ? WeaponItem::copper_pickaxe
+                        : material == "golden" ? WeaponItem::golden_pickaxe
+                        : material == "iron" ? WeaponItem::iron_pickaxe
+                        : material == "diamond" ? WeaponItem::diamond_pickaxe
+                        : material == "netherite" ? WeaponItem::netherite_pickaxe
+                        : throw std::invalid_argument("Unsupported Bridge pickaxe material");
+                }
                 bool seen[6]{};
                 for (int slot = 0; slot < kit.slot_count; ++slot) {
                     if (!source["slots"][slot].is_string()) throw std::invalid_argument("Bridge kit items must be strings");
@@ -562,7 +572,8 @@ struct TrainingBatch {
                     kit.slots[slot] = item;
                 }
                 if ((kit.blocks > 0 && !seen[static_cast<int>(BridgeHotbarItem::blocks)])
-                    || (kit.golden_apples > 0 && !seen[static_cast<int>(BridgeHotbarItem::golden_apple)])) {
+                    || (kit.golden_apples > 0 && !seen[static_cast<int>(BridgeHotbarItem::golden_apple)])
+                    || (source.contains("pickaxe_material") && !seen[static_cast<int>(BridgeHotbarItem::pickaxe)])) {
                     throw std::invalid_argument("Bridge item counts require corresponding hotbar slots");
                 }
             }
@@ -875,6 +886,8 @@ struct TrainingBatch {
                 const auto index = std::size_t(environment) * 2 + player;
                 players[index] = episode_players[environment].players[player];
                 if (bridge_enabled) {
+                    initializeBridgeHeldItem(players[index], bridge_rules.kits[player],
+                                             bridge_states[environment].kits[player]);
                     const auto& goal = bridge_rules.goals[1 - player];
                     const Vec3 target{(goal.lower.x + goal.upper.x) / 2.0,
                                       (goal.lower.y + goal.upper.y) / 2.0,
@@ -1261,10 +1274,12 @@ MCSIM_EXPORT const char* mcsim_build_info() {
         {"cuda_resident_step_version", 1},
         {"cuda_resident_episode_version", 1},
         {"bridge_host_batch_version", 3},
+        {"bridge_pickaxe_mechanics_version", 1},
         {"bridge_shared_reward_version", 1},
         {"bridge_outcome_reward_version", 1},
         {"bridge_local_voxels_version", 1},
         {"bridge_host_match_features_version", 1},
+        {"bridge_respawn_age_version", 1},
         {"bridge_terrain_generation_version", 1},
         {"bridge_terrain_patterns_version", 1},
         {"bridge_opponent_score_version", 1},
@@ -1540,10 +1555,11 @@ MCSIM_EXPORT int mcsim_bridge_match_features(void* handle, int version, float* o
         if (!handle || !output) throw std::invalid_argument("Null Bridge match feature argument");
         const auto& batch = *static_cast<TrainingBatch*>(handle);
         batch.requireHostState();
-        if (!batch.bridge_enabled || (version != 1 && version != 2)) {
+        if (!batch.bridge_enabled || (version != 1 && version != 2 && version != 3)) {
             throw std::invalid_argument("Unsupported Bridge match feature version or batch");
         }
-        const auto features = version == 1 ? bridge_match_feature_count_v1 : bridge_match_feature_count_v2;
+        const auto features = version == 1 ? bridge_match_feature_count_v1
+            : version == 2 ? bridge_match_feature_count_v2 : bridge_match_feature_count_v3;
         if (count != batch.players.size() * std::size_t(features)) {
             throw std::invalid_argument("Invalid Bridge match feature buffer size");
         }
@@ -1554,7 +1570,8 @@ MCSIM_EXPORT int mcsim_bridge_match_features(void* handle, int version, float* o
             float* row = encoded.data() + index * features;
             const bool valid = version == 1
                 ? bridgeMatchFeaturesV1(batch.bridge_rules, batch.bridge_states[world], player, row)
-                : bridgeMatchFeaturesV2(batch.players[index], batch.bridge_rules, batch.bridge_states[world], player, row);
+                : version == 2 ? bridgeMatchFeaturesV2(batch.players[index], batch.bridge_rules, batch.bridge_states[world], player, row)
+                : bridgeMatchFeaturesV3(batch.players[index], batch.bridge_rules, batch.bridge_states[world], player, row);
             if (!valid) throw std::runtime_error("Invalid Bridge match feature snapshot");
         }
         std::copy(encoded.begin(), encoded.end(), output);
@@ -1963,8 +1980,26 @@ MCSIM_EXPORT const char* mcsim_replay_frame(void* handle, int environment) {
     #if defined(MCSIM_HAS_CUDA)
         if (batch.gpu) batch.gpu->download(batch.view());
     #endif
+        // Bridge reserved slots remain air placeholders in the legacy replay frame contract;
+        // the embedded kit identifies the actual item and material.
+        minecraft_sim::PlayerState replay_players[2];
+        minecraft_sim::Controls replay_controls[2];
+        const auto* frame_players = batch.players.data() + environment * 2;
+        const auto* frame_controls = batch.held.data() + environment * 2;
+        if (batch.bridge_enabled) {
+            for (int player = 0; player < 2; ++player) {
+                replay_players[player] = frame_players[player];
+                replay_controls[player] = frame_controls[player];
+                if (replay_players[player].weapon >= minecraft_sim::WeaponItem::wooden_pickaxe)
+                    replay_players[player].weapon = minecraft_sim::WeaponItem::unarmed;
+                if (replay_controls[player].weapon >= minecraft_sim::WeaponItem::wooden_pickaxe)
+                    replay_controls[player].weapon = minecraft_sim::WeaponItem::unarmed;
+            }
+            frame_players = replay_players;
+            frame_controls = replay_controls;
+        }
         auto recorded = minecraft_sim::app::replayFrame(batch.worlds[environment].tick,
-            batch.players.data() + environment * 2, batch.held.data() + environment * 2, true,
+            frame_players, frame_controls, true,
             batch.selected_slots.data() + environment * 2,
             &batch.projectile_states[environment]);
         if (batch.bridge_enabled) {

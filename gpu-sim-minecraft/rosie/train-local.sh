@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+HANDOFF_ARGS=()
+while (( $# )); do
+    case "$1" in
+        --resolved-options|--trusted-model-module|--trusted-trainer-module|--trainer|--trainer-version|--trainer-options)
+            if (( $# < 2 )); then echo "ERROR: Missing value after $1." >&2; exit 1; fi
+            HANDOFF_ARGS+=("$1" "$2")
+            shift 2 ;;
+        *) echo "ERROR: Unsupported launcher argument: $1" >&2; exit 1 ;;
+    esac
+done
+
 SIM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CUDA_ARCHITECTURES="${MCSIM_CUDA_ARCHITECTURES:-86}"
 BUILD_DIR="${SIM_BUILD_DIR:-$SIM_ROOT/simulator/build-local-cuda-$CUDA_ARCHITECTURES}"
@@ -136,6 +147,7 @@ TRAIN_ARGS=(
     --save-every "$SIM_SAVE_EVERY"
     --library "$LIBRARY"
     --output "$SIM_OUTPUT"
+    "${HANDOFF_ARGS[@]}"
 )
 if [[ -n "$SIM_ENVS" ]]; then TRAIN_ARGS+=(--envs "$SIM_ENVS"); fi
 if [[ -n "$SIM_ROLLOUT_STEPS" ]]; then TRAIN_ARGS+=(--rollout-steps "$SIM_ROLLOUT_STEPS"); fi

@@ -2,12 +2,13 @@
 
 from contextlib import ExitStack, contextmanager
 from collections import deque
-from copy import deepcopy
+from copy import Error as CopyError, deepcopy
 from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import tempfile
 import time
@@ -20,11 +21,13 @@ from simulator.training.contract import fingerprint, validate_bridge_observation
 from simulator.training.controllers import (BridgeFixedLaneController, CheckpointController, FrozenSelfPlayController, SelfPlayController,
                                             StationaryTargetController, create_controller)
 from simulator.training.environment import Environment, REWARD_NAMES, REWARD_SEMANTICS, ROOT, actor_lost as _lost
-from simulator.training.models import (bridge_model_descriptor, checkpoint_model_descriptor, create_model,
-                                       legacy_model_descriptor, load_trusted_models, model_factory,
+from simulator.training.models import (AgentModelAdapter, bridge_model_descriptor, checkpoint_model_descriptor, create_model,
+                                       legacy_model_descriptor, load_trusted_models, model_factory, model_identity,
+                                       resolve_model_descriptor, validate_checkpoint_identity,
                                        validate_structured_model)
 from simulator.training.objectives import actor_task_observations
-from simulator.training.plans import EpisodeSampler, plan_hash, reached, resolve_plan, weights
+from simulator.training.plans import (BridgeEpisodeSampler, EpisodeSampler, bridge_sampling_resident_unsupported,
+                                     plan_hash, reached, resolve_plan, weights)
 from simulator.training.policies import fixed_indices, policy_actions, resident_policy_actions
 from simulator.training.ppo import compute_gae, metadata, optimize
 from simulator.training.timing import CollectionTimer, OptimizationTimer
@@ -58,7 +61,7 @@ def bridge_observation_inputs(environment, scalar, descriptor=None, states=None)
     kits = [environment.bridge_kits(player) for player in (0, 1)]
     voxels = environment.bridge_local_voxels()
     version = 1 if descriptor is None else validate_bridge_observation_descriptor(descriptor)["version"]
-    features = np.empty((environment.count, 2, 10 if version == 1 else 17), dtype=np.float32)
+    features = np.empty((environment.count, 2, 10 if version == 1 else 18 if version == 4 else 17), dtype=np.float32)
     for world, state in enumerate(states):
         for player in (0, 1):
             kit = kits[player][world]
@@ -76,7 +79,9 @@ def bridge_observation_inputs(environment, scalar, descriptor=None, states=None)
         targets = np.asarray([(np.asarray(goals[1 - player]["min"]) + goals[1 - player]["max"]) / 2
                               for player in (0, 1)], dtype=np.float64)
         targets = np.broadcast_to(targets, (environment.count, 2, 3))
-        features[..., 10:] = actor_task_observations(environment.actor_task_state(), targets)
+        features[..., 10:17] = actor_task_observations(environment.actor_task_state(), targets)
+    if version == 4:
+        features[..., 17] = environment.bridge_match_features_v3()[..., 17]
     return {"scalar": scalar.copy(), "match": features, "voxels": voxels}
 
 
@@ -90,7 +95,6 @@ def _validate_structured_bridge_consumer(model, plan, scenario):
     if validate_bridge_observation_descriptor(plan.get("bridge_observation")) != model.descriptor:
         raise ValueError("Structured Bridge plan and model descriptors differ")
     if (scenario.get("bridge") is None or len(scenario.get("arenas", [])) != 1
-            or any(scenario.get(name) for name in ("spawns", "equipment"))
             or policy["ticks_per_action"] != 1):
         raise ValueError("Structured Bridge requires a compatible fixed Bridge model and stage")
     _structured_opponents(plan["opponents"])
@@ -143,8 +147,11 @@ def resident_unsupported(plan, device):
         scenario = stage["scenario"]
         bridge = scenario.get("bridge") is not None
         if bridge:
+            reason = bridge_sampling_resident_unsupported(scenario)
+            if reason:
+                return f"Stage {stage['name']!r}: {reason}"
             descriptor = plan.get("bridge_observation")
-            if descriptor is None or validate_bridge_observation_descriptor(descriptor)["version"] != 3:
+            if descriptor is None or validate_bridge_observation_descriptor(descriptor)["version"] not in (3, 4):
                 return f"Stage {stage['name']!r} requires a portable Bridge observation descriptor"
         if len(scenario["arenas"]) != 1:
             return f"Stage {stage['name']!r} has multiple arenas"
@@ -254,10 +261,10 @@ class SampledWorlds:
         self.action_count = len(self.action_names)
         bridge = scenario.get("bridge")
         self.bridge_scenario = deepcopy(scenario) if bridge is not None else None
-        if bridge is not None and any(scenario.get(name) for name in ("spawns", "equipment")):
-            raise ValueError("Bridge research requires fixed spawns and equipment")
+        self.sampled_bridge = bridge is not None and any(scenario.get(name) for name in ("spawns", "equipment"))
         sampler_scenario = {name: value for name, value in scenario.items() if name != "bridge"}
-        self.sampler = EpisodeSampler(sampler_scenario, count, seed)
+        self.sampler = (BridgeEpisodeSampler(scenario, count, seed) if self.sampled_bridge
+                        else EpisodeSampler(sampler_scenario, count, seed))
         if state is not None:
             self.sampler.load_state_dict(state)
         self.groups = []
@@ -272,7 +279,7 @@ class SampledWorlds:
                 path.write_text(json.dumps(definition, allow_nan=False), encoding="utf-8")
                 environment = self.resources.enter_context(Environment(len(ids), device, path, library,
                     max_ticks, (seed + arena_id) % 2**63, contract=contract, bridge=bridge))
-                if bridge is None:
+                if bridge is None or self.sampled_bridge:
                     environment.reset_players([initial[int(world)] for world in ids], np.ones(len(ids), dtype=bool))
                 self.groups.append((ids, environment))
             self.max_ticks = max(environment.max_ticks for _, environment in self.groups)
@@ -326,7 +333,7 @@ class SampledWorlds:
             raise ValueError("Bridge scalar observations have an invalid shape or dtype")
         version = 1 if descriptor is None else validate_bridge_observation_descriptor(descriptor)["version"]
         result = {"scalar": np.empty((self.count, 2, self.observation_dim), dtype=np.float32),
-                  "match": np.empty((self.count, 2, 10 if version == 1 else 17), dtype=np.float32),
+                  "match": np.empty((self.count, 2, 10 if version == 1 else 18 if version == 4 else 17), dtype=np.float32),
                   "voxels": np.empty((self.count, 2, 5, 9, 9), dtype=np.uint8)}
         for ids, environment in self.groups:
             group_states = None if states is None else [states[int(world)] for world in ids]
@@ -355,7 +362,7 @@ class SampledWorlds:
         mask = np.ones(self.count, dtype=bool) if mask is None else np.asarray(mask)
         if mask.shape != (self.count,) or mask.dtype.kind != "b":
             raise ValueError("Sampled reset mask must contain one boolean per world")
-        if self.bridge_scenario is not None:
+        if self.bridge_scenario is not None and not self.sampled_bridge:
             observations = np.empty((self.count, 2, self.observation_dim), dtype=np.float32)
             for ids, environment in self.groups:
                 selected = mask[ids]
@@ -823,6 +830,8 @@ class ResidentCollector:
     def __init__(self, worlds, pool, seed, bridge_descriptor=None, behavior_events=False):
         if worlds.device != "cuda" or len(worlds.groups) != 1 or len(worlds.sampler.scenario["arenas"]) != 1:
             raise ValueError("Resident rollout requires one CUDA arena batch")
+        if worlds.sampled_bridge:
+            raise ValueError("Resident Bridge requires fixed spawns and equipment")
         for component in ("spawns", "equipment"):
             if worlds.sampler.scenario.get(component, {}).get("sample") == "episode":
                 raise ValueError(f"Resident rollout does not support per-episode {component} sampling")
@@ -1393,9 +1402,8 @@ def _evaluate_bridge(model, plan, suite, options, device, opponent_pool):
     structured = bridge_model_descriptor(model) is not None
     if structured:
         _validate_structured_bridge_consumer(model, plan, scenario)
-    if (len(scenario.get("arenas", [])) != 1 or any(scenario.get(name) for name in ("spawns", "equipment"))
-            or plan["policy"].get("ticks_per_action") != 1):
-        raise ValueError("Bridge evaluation requires one fixed scenario and ticks_per_action 1")
+    if len(scenario.get("arenas", [])) != 1 or plan["policy"].get("ticks_per_action") != 1:
+        raise ValueError("Bridge evaluation requires one arena and ticks_per_action 1")
     _validate_bridge_opponents(plan["policy"], scenario, plan["opponents"])
     count = min(suite.get("worlds", 16), suite["episodes"])
     fixed = fixed_indices(plan["policy"], suite["controls"])
@@ -1414,6 +1422,9 @@ def _evaluate_bridge(model, plan, suite, options, device, opponent_pool):
         pool.learner_slots[:] = tickets % 2
         next_ticket = count
         generator = torch.Generator(device=device).manual_seed(suite["seed"])
+        if isinstance(model, AgentModelAdapter):
+            from simulator.training.agent_runtime import ActorStreams
+            agent_streams = ActorStreams(count * 2, device, suite["seed"])
         observations = worlds.observe()
         rewards_sum = np.zeros(count, dtype=np.float64)
         totals = {name: 0 for name in ("wins", "losses", "draws", "truncations", "goals_for", "goals_against")}
@@ -1430,9 +1441,14 @@ def _evaluate_bridge(model, plan, suite, options, device, opponent_pool):
                            for name, value in inputs.items()}
             else:
                 current = torch.as_tensor(observations[ids, slots], device=device)
-            actions, _, _, valid = resident_policy_actions(model, current, worlds.action_names, fixed, generator)
-            if not bool(valid.all()):
-                raise ValueError("Nonfinite Bridge evaluation policy outputs")
+            if isinstance(model, AgentModelAdapter):
+                from simulator.training.agent_runtime import act_rows
+                actions = act_rows(model.agent, model.observations(current), ids * 2 + slots, agent_streams,
+                                   fixed, action_spec=model.agent.action_spec, deterministic=False).indices
+            else:
+                actions, _, _, valid = resident_policy_actions(model, current, worlds.action_names, fixed, generator)
+                if not bool(valid.all()):
+                    raise ValueError("Nonfinite Bridge evaluation policy outputs")
             learner_actions = actions.cpu().numpy()
             combined = (pool.act(observations, learner_actions, inputs) if structured
                         else pool.act(observations, learner_actions))
@@ -1605,9 +1621,18 @@ def evaluate(model, plan, suite, options, device, fixed, opponent_pool=None):
         observations = worlds.observe()
         pool.reset(np.ones(count, dtype=bool))
         ids = np.arange(count)
+        if isinstance(model, AgentModelAdapter):
+            from simulator.training.agent_runtime import ActorStreams
+            agent_streams = ActorStreams(count * 2, device, suite["seed"])
         while finished < suite["episodes"]:
             current = torch.as_tensor(observations[ids, pool.learner_slots], device=device)
-            actions, _, _, _ = policy_actions(model, current, worlds.action_names, fixed)
+            if isinstance(model, AgentModelAdapter):
+                from simulator.training.agent_runtime import act_rows
+                actions = act_rows(model.agent, model.observations(current), ids * 2 + pool.learner_slots,
+                                   agent_streams, fixed, action_spec=model.agent.action_spec,
+                                   deterministic=False).indices
+            else:
+                actions, _, _, _ = policy_actions(model, current, worlds.action_names, fixed)
             observations, rewards, terminated, truncated = worlds.step(pool.act(observations, actions.cpu().numpy()))
             behavior.step(worlds.step_behavior_events(), pool.learner_slots)
             episode_rewards += rewards[ids, pool.learner_slots]
@@ -1639,9 +1664,75 @@ def evaluate(model, plan, suite, options, device, fixed, opponent_pool=None):
         worlds.close()
 
 
+@contextmanager
+def _preserve_replay_rng(device):
+    target = torch.device(device)
+    devices = [target.index if target.index is not None else torch.cuda.current_device()] if target.type == "cuda" else []
+    python_rng, numpy_rng = random.getstate(), np.random.get_state()
+    try:
+        with torch.random.fork_rng(devices=devices):
+            yield
+    finally:
+        random.setstate(python_rng)
+        np.random.set_state(numpy_rng)
+
+
+def _replay_has_logits(agent, observation):
+    from simulator.training.agent_api import ModelOutput, ObservationBatch
+
+    with _preserve_replay_rng(observation.device):
+        try:
+            probe = deepcopy(agent)
+        except (CopyError, TypeError, ValueError, RuntimeError) as error:
+            raise ValueError("Registered replay requires a copyable agent for inference probing") from error
+        copied = ObservationBatch(observation.spec,
+                                  {name: value.clone() for name, value in observation.fields.items()})
+        output = probe(copied)
+        if not isinstance(output, ModelOutput):
+            raise ValueError("Agent forward must return ModelOutput")
+        output.validate(agent.action_spec, observation.batch_shape, observation.device)
+        return output.policy_logits is not None
+
+
 @torch.no_grad()
 def export_replay(model, plan, stage, options, scenario, provenance, device, rounds, update, directory,
-                  opponent_pool=None):
+                  opponent_pool=None, agent=None, trainer=None, replay_seed=None):
+    if agent is None and trainer is None:
+        return _export_replay(model, plan, stage, options, scenario, provenance, device, rounds, update,
+                              directory, opponent_pool)
+    if agent is None or trainer is None or type(replay_seed) is not int or not 0 <= replay_seed < 2**64:
+        raise ValueError("Registered replay requires an agent, trainer and unsigned 64-bit replay seed")
+    from simulator.training.agent_api import ActorRng
+
+    target = torch.device(device)
+    devices = [target.index if target.index is not None else torch.cuda.current_device()] if target.type == "cuda" else []
+    python_rng, numpy_rng = random.getstate(), np.random.get_state()
+    try:
+        with torch.random.fork_rng(devices=devices):
+            random.seed(replay_seed)
+            np.random.seed(replay_seed % 2**32)
+            torch.random.default_generator.manual_seed(replay_seed)
+            for index in devices:
+                torch.cuda.default_generators[index].manual_seed(replay_seed)
+            try:
+                with _preserve_replay_rng(device):
+                    memo = {}
+                    replay_model = deepcopy(model, memo)
+                    replay_agent = deepcopy(agent, memo)
+            except (CopyError, TypeError, ValueError, RuntimeError) as error:
+                raise ValueError("Registered replay requires copyable model and agent state") from error
+            replay_agent.eval()
+            return _export_replay(replay_model, plan, stage, options, scenario, provenance, device, rounds, update,
+                                  directory, opponent_pool, replay_agent, trainer, memo,
+                                  ActorRng(device, replay_seed), replay_seed)
+    finally:
+        random.setstate(python_rng)
+        np.random.set_state(numpy_rng)
+
+
+def _export_replay(model, plan, stage, options, scenario, provenance, device, rounds, update, directory,
+                   opponent_pool=None, replay_agent=None, trainer=None, replay_memo=None,
+                   replay_rng=None, replay_seed=None):
     bridge = stage["scenario"].get("bridge")
     structured = bridge_model_descriptor(model) is not None
     if structured:
@@ -1721,6 +1812,9 @@ def export_replay(model, plan, stage, options, scenario, provenance, device, rou
                               "training": {"stage": stage["name"], "controls": stage["controls"],
                                            "experiment": deployment_summary(plan, stage, plan["stages"].index(stage)),
                                            "opponent": provenance, "completed_rounds": rounds, "policy_update": update}}
+                    if replay_agent is not None:
+                        header["training"]["replay_seed"] = replay_seed
+                        header["training"]["replay_actor"] = "trainer"
                     if bridge is not None:
                         initial_scene = environment.episode_scenario(0)
                         initial_scene.pop("experimental_bridge", None)
@@ -1737,7 +1831,9 @@ def export_replay(model, plan, stage, options, scenario, provenance, device, rou
                             raise RuntimeError("Research replay exceeds the viewer's 64 MiB limit")
                         output.write(line)
 
+                    header_width = len(json.dumps(header, allow_nan=False, separators=(",", ":")))
                     write(header)
+                    replay_trainer, actors_used = None, set()
                     observations = environment.observe()
                     write(environment.replay_frame())
                     for _ in range(environment.max_ticks):
@@ -1748,17 +1844,51 @@ def export_replay(model, plan, stage, options, scenario, provenance, device, rou
                                        for name, value in inputs.items()}
                         else:
                             current = torch.as_tensor(observations[:, slot], device=device)
-                        actions, _, _, _ = policy_actions(model,
-                            current, environment.action_names, fixed)
+                        if replay_agent is not None:
+                            from simulator.training.agent_api import Agent, ObservationBatch, validate_actions
+                            fields = current if structured else {"scalar": current}
+                            observation = ObservationBatch(replay_agent.observation_spec, fields)
+                            use_agent = (getattr(replay_agent.act, "__func__", None) is not Agent.act
+                                         or _replay_has_logits(replay_agent, observation))
+                            if use_agent:
+                                actors_used.add("agent")
+                                actions = replay_agent.act(observation, deterministic=False, fixed=fixed, rng=replay_rng)
+                            else:
+                                actors_used.add("trainer")
+                                if replay_trainer is None:
+                                    try:
+                                        with _preserve_replay_rng(device):
+                                            replay_trainer = deepcopy(trainer, replay_memo)
+                                    except (CopyError, TypeError, ValueError, RuntimeError) as error:
+                                        raise ValueError("Trainer-only replay requires copyable trainer state") from error
+                                actions = replay_trainer.act(observation, fixed=fixed, rng=replay_rng)
+                            validate_actions(actions, observation, replay_agent.action_spec, fixed=fixed)
+                            actions = actions.indices
+                        else:
+                            actions, _, _, _ = policy_actions(model, current, environment.action_names, fixed)
                         learner_actions = actions.cpu().numpy()
-                        combined = (pool.act(observations, learner_actions, inputs) if structured
-                                    else pool.act(observations, learner_actions))
+                        try:
+                            combined = (pool.act(observations, learner_actions, inputs) if structured
+                                        else pool.act(observations, learner_actions))
+                        except ValueError as error:
+                            if (replay_agent is not None
+                                    and isinstance(controller, (SelfPlayController, CheckpointController))
+                                    and "requires policy logits" in str(error)):
+                                raise ValueError("Replay opponent requires an inference-capable Agent.act; "
+                                                 "trainer-only acting cannot control an opponent") from error
+                            raise
                         observations, _, terminated, truncated = environment.step(combined)
                         frame = environment.replay_frame()
                         frame.update(terminated=bool(terminated[0]), truncated=bool(truncated[0]))
                         write(frame)
                         if terminated[0] or truncated[0]:
                             break
+                    if replay_agent is not None:
+                        # The reserved field fits all actor labels without buffering the replay.
+                        header["training"]["replay_actor"] = next(iter(actors_used)) if len(actors_used) == 1 else "mixed"
+                        line = json.dumps(header, allow_nan=False, separators=(",", ":"))
+                        output.seek(0)
+                        output.write(line.ljust(header_width) + "\n")
         partial.rename(destination)
     except BaseException:
         partial.unlink(missing_ok=True)
@@ -1777,6 +1907,7 @@ def run(options, checkpoint=None):
     from simulator.training.replay_requests import finish_request, read_request, requested_replay_round
 
     load_trusted_models(getattr(options, "trusted_model_module", []))
+    load_trusted_models(getattr(options, "trusted_trainer_module", []))
     run_started = time.perf_counter()
     if options.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA training requested but unavailable")
@@ -1785,6 +1916,8 @@ def run(options, checkpoint=None):
     device = torch.device(options.device)
     if checkpoint is None and options.resume:
         checkpoint = torch.load(options.resume, map_location=device, weights_only=True)
+    plugin_checkpoint = checkpoint is not None and checkpoint.get("format") == "minecraft_sim_agent_training"
+    plugin = plugin_checkpoint or getattr(options, "trainer", None) is not None
     if options.plan:
         raw = json.loads(Path(options.plan).read_text(encoding="utf-8"))
     elif checkpoint is not None and "research" in checkpoint:
@@ -1798,14 +1931,42 @@ def run(options, checkpoint=None):
             plan["learner"][name] = override
         setattr(options, name, plan["learner"][name])
     plan = resolve_plan(plan)
+    snapshot = getattr(options, "resolved_snapshot", None)
+    if snapshot is not None and "legacy_hidden_dim" not in snapshot:
+        plan["model"] = deepcopy(snapshot["model"])
     descriptor = plan.get("bridge_observation")
     architecture = plan.get("model", legacy_model_descriptor(descriptor))
     model_factory(architecture)
+    from simulator.training.models import MODEL_REGISTRY
+    if "algorithm" in plan or (
+            checkpoint is None and (architecture["name"], architecture["model_version"]) not in MODEL_REGISTRY):
+        plugin = True
+    if checkpoint is not None and plugin and not plugin_checkpoint:
+        raise ValueError("A legacy PPO checkpoint cannot be resumed as a registered trainer")
+    from simulator.training.algorithm import resolve_algorithm
+    saved_identity = checkpoint.get("trainer_identity") if plugin_checkpoint else None
+    if plugin_checkpoint and saved_identity is None:
+        raise ValueError("Checkpoint is missing trainer identity")
+    algorithm, trainer_options = resolve_algorithm(
+        plan, name=getattr(options, "trainer", None), version=getattr(options, "trainer_version", None),
+        options=getattr(options, "trainer_options", None), saved_identity=saved_identity, implicit=plugin)
+    if snapshot is not None and snapshot["trainer"] is not None and snapshot["trainer"] != algorithm:
+        raise ValueError("Resolved algorithm differs from the submission snapshot")
+    trainer_identity = ({"name": algorithm["name"], "version": algorithm["algorithm_version"],
+                         "options": algorithm["options"]} if algorithm is not None else None)
+    if plugin and options.initialize:
+        raise ValueError("Registered trainer initialization from another checkpoint is not supported")
+    if plugin and options.profile_every:
+        raise ValueError("Registered trainers do not yet support profiling")
+    if plugin:
+        architecture = resolve_model_descriptor(architecture)
+        plan["model"] = deepcopy(architecture)
     if checkpoint is not None:
         _validate_checkpoint_model(checkpoint.get("metadata"), descriptor, architecture)
     saved = {} if checkpoint is None else checkpoint.get("research", {})
     requested_backend = getattr(options, "rollout_backend", "host")
-    reason = resident_unsupported(plan, options.device) if requested_backend != "host" else None
+    reason = ("Registered trainer collection only supports the host backend" if plugin and requested_backend != "host"
+              else resident_unsupported(plan, options.device) if requested_backend != "host" else None)
     if requested_backend == "cuda-resident" and reason is not None:
         raise ValueError(f"CUDA resident rollout unavailable: {reason}")
     rollout_backend = "host" if requested_backend == "host" or reason is not None else "cuda-resident"
@@ -1865,12 +2026,35 @@ def run(options, checkpoint=None):
             print(f"CUDA resident rollout unavailable; using host collection: {reason}")
         action_sizes = dict(zip(worlds.action_names, plan["policy"]["action_sizes"]))
         model = create_model(architecture, worlds.observation_dim, descriptor,
-                     options.hidden_dim, action_sizes).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=options.lr, eps=1e-5)
+                     options.hidden_dim, action_sizes, policy=plan["policy"],
+                     backend="resident" if rollout_backend == "cuda-resident" else "host").to(device)
+        trainer = actor_streams = api_agent = None
+        if plugin:
+            from simulator.training.agent_api import CollectionRequirements, create_trainer
+            from simulator.training.agent_runtime import ActorStreams, validate_event_requirements
+            if isinstance(model, AgentModelAdapter):
+                api_agent = model.agent
+            else:
+                from simulator.training.models import _specs
+                from simulator.training.ppo_adapter import LegacyAgent
+                observation_spec, action_spec = _specs(plan["policy"], worlds.observation_dim, descriptor, action_sizes)
+                api_agent = LegacyAgent(model, observation_spec, action_spec)
+            architecture = model_identity(model)
+            validate_checkpoint_identity(model, architecture)
+            trainer = create_trainer(algorithm["name"], algorithm["algorithm_version"], agent=api_agent,
+                                     observation_spec=api_agent.observation_spec,
+                                     action_spec=api_agent.action_spec, device=device,
+                                     options=trainer_options, backend="host")
+            validate_event_requirements(getattr(trainer, "requirements", CollectionRequirements()), worlds)
+            actor_streams = ActorStreams(options.envs * 2, device, plan["seed"])
+            optimizer = None
+        else:
+            optimizer = torch.optim.Adam(model.parameters(), lr=options.lr, eps=1e-5)
         pool = OpponentPool(plan["opponents"], plan["policy"], options.envs, options.device, plan["seed"], learner=model)
         pool.configure(stage["opponents"], stage["controls"])
         if checkpoint is not None:
-            if (checkpoint.get("format") != "minecraft_sim_ppo" or checkpoint.get("version") != 1
+            expected_format = "minecraft_sim_agent_training" if plugin else "minecraft_sim_ppo"
+            if (checkpoint.get("format") != expected_format or checkpoint.get("version") != 1
                     or checkpoint["metadata"].get("reward_semantics") != (
                         bridge_reward_semantics(worlds.bridge_scenario["bridge"],
                                                 worlds.bridge_scenario["arenas"][0]["environment"]["reward_weights"])
@@ -1880,7 +2064,14 @@ def run(options, checkpoint=None):
                     or saved.get("max_ticks_override") != options.max_ticks):
                 raise ValueError("Research checkpoint architecture, reward semantics or rollout settings differ")
             model.load_state_dict(checkpoint["model"], strict=True)
-            optimizer.load_state_dict(checkpoint["optimizer"])
+            if plugin:
+                trainer.load_state_dict(checkpoint["trainer"])
+                states = deepcopy(checkpoint["actor_rngs"])
+                for state in states:
+                    state["state"] = state["state"].cpu()
+                actor_streams.load_state_dict(states)
+            else:
+                optimizer.load_state_dict(checkpoint["optimizer"])
             pool.load_state_dict(saved["pool"])
             torch.set_rng_state(checkpoint["rng_state"].cpu())
             if device.type == "cuda" and checkpoint["cuda_rng_state"] is not None:
@@ -1921,6 +2112,7 @@ def run(options, checkpoint=None):
                 worlds.restore_bridge_reset_episodes(saved["bridge_episodes"])
             observations = worlds.observe()
             pool.reset(np.ones(options.envs, dtype=bool))
+            episode_start = np.ones(options.envs, dtype=bool)
             if worlds.bridge_scenario is None and worlds.step_reward_totals(pool.learner_slots) is None:
                 print("Reward breakdown unavailable: rebuild minecraft_sim_training and restart/resume training "
                       "to record learner-only per-type rewards. Total rewards are still recorded.")
@@ -1934,7 +2126,7 @@ def run(options, checkpoint=None):
         if reason is not None:
             config["rollout_fallback_reason"] = reason
         config["dashboard_replay_requests"] = True
-        config["dashboard_analytics_requests"] = True
+        config["dashboard_analytics_requests"] = not plugin
         run_metadata = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"])
         if "model" in plan:
             run_metadata["model"] = deepcopy(architecture)
@@ -1965,7 +2157,8 @@ def run(options, checkpoint=None):
             directory = output / "snapshots"
             directory.mkdir(exist_ok=True)
             temporary = directory / f"{rule['name']}.tmp"
-            torch.save({"format": "minecraft_sim_ppo", "version": 1, "metadata": manifest,
+            torch.save({"format": "minecraft_sim_agent_policy" if plugin else "minecraft_sim_ppo",
+                        "version": 1, "metadata": manifest,
                         "model": model.state_dict(), "update": snapshot_update, "samples": samples,
                         "completed_rounds": rounds}, temporary)
             destination = directory / f"{rule['name']}.pt"
@@ -1987,14 +2180,19 @@ def run(options, checkpoint=None):
             periodic_profile = options.profile_every > 0 and update % options.profile_every == 0
             analytics_request = None
             try:
-                request = read_analytics_request(output)
+                request = None if plugin else read_analytics_request(output)
                 if (request is not None and request["status"] in ("pending", "running")
                         and mark_analytics_request_running(output, request["request_id"], update, stage["name"])):
                     analytics_request = request
             except (OSError, ValueError) as error:
                 print(f"Dashboard analytics request could not be read: {error}")
             try:
-                if resident is None:
+                if plugin:
+                    from simulator.training.agent_runtime import collect_agent
+                    rollout, observations, endings, timeouts, episode_start = collect_agent(
+                        trainer, api_agent, worlds, pool, observations, options.rollout_steps,
+                        fixed, actor_streams, episode_start, device, descriptor)
+                elif resident is None:
                     rollout, observations, endings, timeouts = collect(
                         model, worlds, pool, observations, options.rollout_steps, device, fixed,
                         profile=periodic_profile or analytics_request is not None, learner=plan["learner"],
@@ -2019,9 +2217,26 @@ def run(options, checkpoint=None):
                 print(f"TRACE update={update} phase=optimization_begin", flush=True)
             optimization_start = time.perf_counter()
             optimization_timer = OptimizationTimer(device, enabled=True) if analytics_request is not None else None
-            statistics: dict[str, object] = dict(optimize(model, optimizer, rollout, options.epochs,
-                                                         options.minibatch_size, learner=plan["learner"],
-                                                         timer=optimization_timer))
+            if plugin:
+                from simulator.training.agent_api import validate_agent_parameters
+                with torch.enable_grad():
+                    result = trainer.update(rollout["trajectory"])
+                if not isinstance(result, dict):
+                    result = dict(result)
+                statistics = {}
+                for name, value in result.items():
+                    if isinstance(value, torch.Tensor):
+                        if value.numel() != 1:
+                            raise ValueError(f"Trainer statistic {name!r} must be scalar")
+                        value = value.detach().item()
+                    if type(value) not in (int, float) or not np.isfinite(value):
+                        raise ValueError(f"Trainer statistic {name!r} must be finite")
+                    statistics[name] = value
+                validate_agent_parameters(api_agent)
+            else:
+                statistics = dict(optimize(model, optimizer, rollout, options.epochs,
+                                           options.minibatch_size, learner=plan["learner"],
+                                           timer=optimization_timer))
             if optimization_timer is not None:
                 statistics["optimization_profile"] = optimization_timer.finish()
             optimization_seconds = time.perf_counter() - optimization_start
@@ -2092,11 +2307,15 @@ def run(options, checkpoint=None):
                         scenario = worlds.episode_scenario(0)
                         replay_seed = (update if replay_every_updates or not options.replay_every
                                        else replay_round // options.replay_every)
-                        torch.manual_seed(plan["seed"] + replay_seed)
+                        seed = plan["seed"] + replay_seed
+                        if not plugin:
+                            torch.manual_seed(seed)
                         try:
+                            kwargs = ({"agent": api_agent, "trainer": trainer,
+                                       "replay_seed": seed % 2**64} if plugin else {})
                             replay_path = export_replay(model, plan, stage, options, scenario,
                                 pool.provenance(0), device, replay_round, update,
-                                options.replay_dir or output / "replays", opponent_pool=pool)
+                                options.replay_dir or output / "replays", opponent_pool=pool, **kwargs)
                         except Exception as error:
                             if replay_request is None or replay_round != request_round:
                                 raise
@@ -2158,6 +2377,7 @@ def run(options, checkpoint=None):
                     else:
                         observations = worlds.observe()
                         pool.reset(np.ones(options.envs, dtype=bool))
+                        episode_start = np.ones(options.envs, dtype=bool)
                     progress = {"updates": 0, "episodes": 0, "transitions": 0}
                     evaluations = {}
                     for rule in stage.get("snapshots", []):
@@ -2202,11 +2422,18 @@ def run(options, checkpoint=None):
                 elif worlds.bridge_scenario is not None:
                     research["bridge_episodes"] = worlds.bridge_reset_episodes()
                 temporary = output / "latest.tmp"
-                torch.save({"format": "minecraft_sim_ppo", "version": 1, "metadata": manifest,
-                    "model": model.state_dict(), "optimizer": optimizer.state_dict(), "config": config,
+                record = {"format": "minecraft_sim_agent_training" if plugin else "minecraft_sim_ppo",
+                    "version": 1, "metadata": manifest,
+                    "model": model.state_dict(), "config": config,
                     "update": update, "samples": samples, "completed_rounds": rounds, "research": research,
                     "rng_state": torch.get_rng_state(),
-                    "cuda_rng_state": torch.cuda.get_rng_state() if device.type == "cuda" else None}, temporary)
+                    "cuda_rng_state": torch.cuda.get_rng_state() if device.type == "cuda" else None}
+                if plugin:
+                    record.update(trainer_identity=trainer_identity, trainer=trainer.state_dict(),
+                                  actor_rngs=actor_streams.state_dict())
+                else:
+                    record["optimizer"] = optimizer.state_dict()
+                torch.save(record, temporary)
                 temporary.replace(output / "latest.pt")
                 checkpoint_dir = output / "checkpoints"
                 checkpoint_dir.mkdir(exist_ok=True)

@@ -3,6 +3,8 @@
 #include "minecraft_sim/bridge_building.hpp"
 #include "minecraft_sim/projectiles.hpp"
 
+#include <climits>
+
 namespace minecraft_sim {
 
 enum class BridgeOutcome : std::uint8_t { ongoing, team0, team1, draw };
@@ -14,6 +16,7 @@ struct BridgeKitConfig {
     bool explicit_hotbar = false;
     int slot_count = 0;
     BridgeHotbarItem slots[9]{};
+    WeaponItem pickaxe = WeaponItem::diamond_pickaxe;
 };
 
 struct BridgePlayerKit {
@@ -59,6 +62,7 @@ struct BridgeMatchState {
     int scores[2]{};
     int ticks = 0;
     int cage_remaining = 0;
+    int respawn_age[2]{};
     BridgePlayerKit kits[2]{};
     std::uint64_t episodes = 0;
     BridgeOutcome outcome = BridgeOutcome::ongoing;
@@ -95,6 +99,27 @@ MCSIM_HD inline void resetBridgeKit(BridgeMatchState& state, const BridgeMatchRu
                           initial.ordinary_arrow_count, 0, initial.selected_weapon_slot, {}};
 }
 
+MCSIM_HD inline WeaponItem bridgeReservedWeapon(const BridgeKitConfig& kit, const BridgePlayerKit& inventory, int slot) {
+    if (!kit.explicit_hotbar || slot < 0 || slot >= kit.slot_count) return WeaponItem::unarmed;
+    switch (kit.slots[slot]) {
+    case BridgeHotbarItem::pickaxe: return kit.pickaxe;
+    case BridgeHotbarItem::blocks: return inventory.blocks > 0 ? WeaponItem::bridge_blocks : WeaponItem::unarmed;
+    case BridgeHotbarItem::golden_apple: return inventory.golden_apples > 0 ? WeaponItem::golden_apple : WeaponItem::unarmed;
+    default: return WeaponItem::unarmed;
+    }
+}
+
+MCSIM_HD inline void initializeBridgeHeldItem(PlayerState& player, const BridgeKitConfig& kit,
+                                               const BridgePlayerKit& inventory) {
+    const int slot = player.selected_weapon_slot;
+    if (!kit.explicit_hotbar || slot < 0 || slot >= kit.slot_count
+        || kit.slots[slot] == BridgeHotbarItem::sword || kit.slots[slot] == BridgeHotbarItem::bow) return;
+    player.weapon = bridgeReservedWeapon(kit, inventory, slot);
+    const auto attributes = weaponAttributes(player.weapon);
+    player.attack_damage = attributes.damage;
+    player.attack_speed = attributes.speed;
+}
+
 // Custom refill ordering: docs/bridge_mode_v1.md, Provisional Rules and Reset Matrix.
 MCSIM_HD inline void tickBridgeKit(BridgePlayerKit& kit, PlayerState& player, BowState& bow,
                                    int arrows_before_tick, int refill_ticks) {
@@ -123,6 +148,11 @@ MCSIM_HD inline BridgeTickEvents finishBridgeTick(const BridgeMatchRules& rules,
     if (state.outcome != BridgeOutcome::ongoing || rules.goals_to_win <= 0
         || rules.max_ticks <= 0 || rules.cage_ticks < 0 || rules.arrow_refill_ticks < 0) return events;
     events.advanced = true;
+    if (state.cage_remaining == 0) {
+        for (int player = 0; player < 2; ++player) {
+            if (state.respawn_age[player] < INT_MAX) ++state.respawn_age[player];
+        }
+    }
     for (int player = 0; player < 2; ++player) {
         events.died[player] = !players[player].alive() || players[player].position.y < rules.void_y;
         events.scored[player] = !events.died[player] && players[player].bounds().intersects(rules.goals[1 - player]);
@@ -212,6 +242,7 @@ MCSIM_HD inline void resetBridgeMatch(WorldView world, ProjectileWorldState& pro
     for (int player = 0; player < 2; ++player) {
         restoreBridgePlayer(world, projectiles, initial[player], player);
         resetBridgeKit(state, rules, initial[player], player);
+        initializeBridgeHeldItem(world.player(player).state(), rules.kits[player], state.kits[player]);
         world.player(player).state().random.setSeed(episode_seed + std::uint64_t(player) * 1000003ULL);
     }
     world.blocks().resetPlacedBlocks(TerrainReset::match);
@@ -235,13 +266,19 @@ MCSIM_HD inline BridgeTickEvents finishBridgeWorldTick(WorldView world, Projecti
     }
     if (events.round_reset) {
         resetBridgeRound(world, projectiles, initial, rules.persist_blocks_on_goal);
-        for (int player = 0; player < 2; ++player) resetBridgeKit(state, rules, initial[player], player);
+        for (int player = 0; player < 2; ++player) {
+            state.respawn_age[player] = 0;
+            resetBridgeKit(state, rules, initial[player], player);
+            initializeBridgeHeldItem(world.player(player).state(), rules.kits[player], state.kits[player]);
+        }
     }
     else {
         for (int player = 0; player < 2; ++player) {
             if (events.respawn[player]) {
                 respawnBridgePlayer(world, projectiles, initial[player], player);
+                state.respawn_age[player] = 0;
                 resetBridgeKit(state, rules, initial[player], player);
+                initializeBridgeHeldItem(world.player(player).state(), rules.kits[player], state.kits[player]);
             }
         }
     }
@@ -265,6 +302,8 @@ MCSIM_HD inline ItemTickEvents processItemWorldTick(WorldView world, ProjectileW
     Vec3 locked_positions[2]{};
     int arrows_before_tick[2]{};
     bool placed[2]{}, broken[2]{};
+    int target_overrides[2]{-2, -2};
+    bool block_overrides[2]{}, reset_attack[2]{}, suppress_attacks[2]{};
     TerrainEdit edits[2]{};
     // Bridge action ordering: docs/bridge_mode_v1.md, Tick And Outcome Ordering.
     // Minecraft 26.3: Minecraft.startUseItem/handleKeybinds (1698-1700, 1972-1973).
@@ -300,6 +339,12 @@ MCSIM_HD inline ItemTickEvents processItemWorldTick(WorldView world, ProjectileW
                 controls.use_item = false;
                 cancelBridgeBreaking(building);
             } else if (kit.slots[slot] == BridgeHotbarItem::pickaxe || kit.slots[slot] == BridgeHotbarItem::blocks) {
+                const auto desired = bridgeReservedWeapon(kit, kits[player], slot);
+                if (controls.select_weapon || actor.weapon != desired) {
+                    controls.select_weapon = true;
+                    controls.selected_slot = slot;
+                    controls.weapon = desired;
+                }
                 auto source = world.player(player).state();
                 source.yaw += controls.yaw_delta;
                 source.pitch = static_cast<float>(maximum(-90.0, minimum(90.0, source.pitch + controls.pitch_delta)));
@@ -312,19 +357,37 @@ MCSIM_HD inline ItemTickEvents processItemWorldTick(WorldView world, ProjectileW
                         placed[player] = placeBridgeBlock(world, target, building_rules, player,
                                                           kits[player].blocks, edits[player]);
                     }
-                } else if (building_rules.enabled && controls.attack) {
+                } else if (controls.attack) {
                     const auto target = bridgeInteractionTarget(world, player, source,
                         building_rules.block_range, building_rules.entity_range);
-                    broken[player] = breakBridgeBlock(world, target, building_rules, building, player);
+                    target_overrides[player] = target.kind == BridgeTargetKind::entity ? target.entity : -1;
+                    block_overrides[player] = target.kind == BridgeTargetKind::block;
+                    suppress_attacks[player] = block_overrides[player];
+                    const bool eligible = actor.alive() && actor.attack_miss_time <= 1
+                        && !actor.using_shield && !actor.using_bow && !was_eating;
+                    if (eligible && target.kind == BridgeTargetKind::block) {
+                        broken[player] = breakBridgeBlock(world, target, building_rules, building, player, kit.pickaxe);
+                        reset_attack[player] = true;
+                    } else if (eligible || !actor.alive()) {
+                        cancelBridgeBreaking(building);
+                    }
                     if (broken[player]) edits[player] = {TerrainEditAction::remove,
                         target.block.x, target.block.y, target.block.z};
                 } else {
                     cancelBridgeBreaking(building);
                 }
-                controls.attack = false;
+                if (kit.slots[slot] == BridgeHotbarItem::blocks) controls.attack = false;
                 controls.use_item = false;
             } else {
                 cancelBridgeBreaking(building);
+                if (kit.slots[slot] == BridgeHotbarItem::golden_apple || kit.slots[slot] == BridgeHotbarItem::empty) {
+                    const auto desired = bridgeReservedWeapon(kit, kits[player], slot);
+                    if (controls.select_weapon || actor.weapon != desired) {
+                        controls.select_weapon = true;
+                        controls.selected_slot = slot;
+                        controls.weapon = desired;
+                    }
+                }
                 if (kit.slots[slot] == BridgeHotbarItem::golden_apple) {
                     controls.attack = false;
                     // Minecraft 26.3: Consumable.startConsuming/consumeTicks (61-73, 101-103).
@@ -351,7 +414,8 @@ MCSIM_HD inline ItemTickEvents processItemWorldTick(WorldView world, ProjectileW
             processBowCommand(world, world.math(), player, BowCommand::cancel, projectiles);
         }
     }
-    processWorldTick(world, projectiles, movement_locked);
+    processWorldTick(world, projectiles, movement_locked, target_overrides, block_overrides, reset_attack,
+                     suppress_attacks);
     if (caged) {
         for (int player = 0; player < 2; ++player) {
             world.player(player).state().position = locked_positions[player];
@@ -361,6 +425,12 @@ MCSIM_HD inline ItemTickEvents processItemWorldTick(WorldView world, ProjectileW
     for (int player = 0; player < 2; ++player) {
         if (world.player(player).state().golden_apple_consumed && kits[player].golden_apples > 0) {
             --kits[player].golden_apples;
+        }
+        const int slot = world.player(player).state().selected_weapon_slot;
+        if (configs[player].explicit_hotbar && slot >= 0 && slot < configs[player].slot_count
+            && (configs[player].slots[slot] == BridgeHotbarItem::blocks
+                || configs[player].slots[slot] == BridgeHotbarItem::golden_apple)) {
+            world.player(player).equipWeapon(bridgeReservedWeapon(configs[player], kits[player], slot));
         }
         tickBridgeKit(kits[player], world.player(player).state(), projectiles.bows[player],
                       arrows_before_tick[player], arrow_refill_ticks);

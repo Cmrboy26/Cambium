@@ -1,4 +1,4 @@
-"""Validation for the authored static, host-staged Bridge subset."""
+"""Validation for the authored Bridge subset."""
 
 import math
 import struct
@@ -166,7 +166,9 @@ def validate_bridge(configuration, scene):
     for player in scene["players"]:
         position = player["position"]
         lower, upper = _player_bounds(position)
-        if (position[1] < void_y or upper[1] > origin[1] + size[1]
+        if (position[1] < void_y
+                or any(lo < start or hi > start + extent
+                       for lo, hi, start, extent in zip(lower, upper, origin, size))
                 or not player["on_ground"] or not _solid(scene, (math.floor(position[0]),
                     math.floor(position[1] - 1e-5), math.floor(position[2])))):
             raise ValueError("Bridge spawns must be supported, inside bounds and above the void")
@@ -187,7 +189,12 @@ def validate_bridge(configuration, scene):
                   ("wooden", "stone", "iron", "golden", "diamond", "netherite")}
         allowed = {"empty", "sword", "bow", "pickaxe", "blocks", "golden_apple"}
         for kit, player in zip(kits, scene["players"]):
-            _object(kit, ("slots", "blocks", "golden_apples"), "kit")
+            required = {"slots", "blocks", "golden_apples"}
+            if not isinstance(kit, dict) or not required <= kit.keys() or set(kit) - required - {"pickaxe_material"}:
+                raise ValueError("Bridge kit requires slots, blocks and golden_apples with optional pickaxe_material")
+            if "pickaxe_material" in kit and (not isinstance(kit["pickaxe_material"], str)
+                    or kit["pickaxe_material"] not in {"wooden", "stone", "copper", "golden", "iron", "diamond", "netherite"}):
+                raise ValueError("Unsupported Bridge pickaxe material")
             slots = kit["slots"]
             weapons = player["loadout"]["weapons"]
             if not isinstance(slots, list) or not 1 <= len(slots) <= 9 or len(slots) != len(weapons):
@@ -200,6 +207,8 @@ def validate_bridge(configuration, scene):
                 if not (weapon in swords if item == "sword" else
                         weapon == "minecraft:bow" if item == "bow" else weapon == "minecraft:air"):
                     raise ValueError("Bridge kit slot disagrees with the scene weapon loadout")
+            if "pickaxe_material" in kit and "pickaxe" not in seen:
+                raise ValueError("Bridge pickaxe material requires a pickaxe slot")
             for count, item in (("blocks", "blocks"), ("golden_apples", "golden_apple")):
                 if type(kit[count]) is not int or not 0 <= kit[count] <= 64 or (kit[count] and item not in seen):
                     raise ValueError("Bridge item counts require corresponding slots and must be in 0..64")

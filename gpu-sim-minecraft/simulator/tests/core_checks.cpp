@@ -219,6 +219,24 @@ void checkBridgeMatchFeaturesV2() {
     near(features[0], 123, 0, "invalid bridge features leave output untouched");
 }
 
+void checkBridgeMatchFeaturesV3() {
+    using namespace minecraft_sim;
+    BridgeMatchRules rules;
+    BridgeMatchState state;
+    PlayerState actor;
+    float features[bridge_match_feature_count_v3]{};
+    state.respawn_age[0] = 37;
+    state.respawn_age[1] = 125;
+    require(bridgeMatchFeaturesV3(actor, rules, state, 0, features), "encode own respawn age");
+    near(features[17], 0.37, 1e-7, "first own respawn age");
+    require(bridgeMatchFeaturesV3(actor, rules, state, 1, features), "encode other own respawn age");
+    near(features[17], 1, 0, "respawn age cap");
+    state.respawn_age[0] = -1;
+    features[0] = 123;
+    require(!bridgeMatchFeaturesV3(actor, rules, state, 0, features), "reject invalid respawn age");
+    near(features[0], 123, 0, "invalid age leaves output untouched");
+}
+
 void checkBridgeTerrainGeneration() {
     using namespace minecraft_sim;
     std::array<Block, 7 * 3 * 12> base{};
@@ -2636,11 +2654,14 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Unsupported check mode");
         }
         require(bridge_match_checks::outcomes(), "Bridge match outcome ordering");
+        require(bridge_match_checks::respawnAge(), "Bridge respawn age lifecycle");
         require(bridge_match_checks::lifecycle(), "Bridge match lifecycle resets");
         require(bridge_match_checks::selectedWorldReset(), "Bridge match selective world reset");
         require(bridge_match_checks::tick({testTable().data()}), "Bridge cage and world tick");
         require(bridge_match_checks::completeMatch({testTable().data()}), "Bridge full internal match");
         require(bridge_match_checks::kitsAndRefill({testTable().data()}), "Bridge kit and arrow refill lifecycle");
+        const int pickaxe_check = bridge_match_checks::pickaxeCombat({testTable().data()});
+        if (pickaxe_check != 0) throw std::runtime_error("Bridge pickaxe check " + std::to_string(pickaxe_check));
         require(bridge_match_checks::building({testTable().data()}), "Bridge block targeting, placement and breaking");
         require(bridge_match_checks::simultaneousBuilding({testTable().data()}), "Bridge ordered simultaneous building");
         require(bridge_match_checks::externalCutoff({testTable().data()}), "Bridge external cutoff retains final state");
@@ -2656,6 +2677,7 @@ int main(int argc, char** argv) {
         checkBridgeRewards();
         checkBridgeMatchFeatures();
         checkBridgeMatchFeaturesV2();
+        checkBridgeMatchFeaturesV3();
         checkCompositeWorldConsumers();
         checkPolicyFixtures();
         checkEquipmentObservation();

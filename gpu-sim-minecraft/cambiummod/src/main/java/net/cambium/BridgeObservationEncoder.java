@@ -6,13 +6,13 @@ final class BridgeObservationEncoder {
 	private BridgeObservationEncoder() {}
 
 	record MatchRules(int goalsToWin, int maxTicks, int cageTicks, int arrowRefillTicks) {}
-	record MatchState(int[] scores, int ticks, int cageRemaining) {}
+	record MatchState(int[] scores, int ticks, int cageRemaining, int[] respawnAge) {}
 	record ActorState(int blocks, int goldenApples, int arrows, int refillElapsed, int selectedSlot,
 			int eatingRemaining, double miningProgress, int useCooldown, int miningCooldown,
 			double[] position, float yaw, float pitch) {}
 
 	static float[] features(int version, int actor, MatchRules rules, MatchState match, ActorState state, double[] target) {
-		if (version < 1 || version > 2 || actor < 0 || actor > 1 || rules == null || match == null || state == null
+		if (version < 1 || version > 3 || actor < 0 || actor > 1 || rules == null || match == null || state == null
 				|| rules.goalsToWin() < 1 || rules.maxTicks() < 1 || rules.cageTicks() < 0 || rules.arrowRefillTicks() < 0
 				|| match.scores() == null || match.scores().length != 2 || match.scores()[0] < 0 || match.scores()[1] < 0
 				|| match.scores()[0] > rules.goalsToWin() || match.scores()[1] > rules.goalsToWin()
@@ -23,7 +23,10 @@ final class BridgeObservationEncoder {
 				|| state.refillElapsed() > rules.arrowRefillTicks() || state.selectedSlot() < 0 || state.selectedSlot() > 8) {
 			throw new IllegalArgumentException("Invalid Bridge match or kit state");
 		}
-		float[] result = new float[version == 1 ? 10 : 17];
+		if (version == 3 && (match.respawnAge() == null || match.respawnAge().length != 2 || match.respawnAge()[actor] < 0)) {
+			throw new IllegalArgumentException("Invalid Bridge respawn age");
+		}
+		float[] result = new float[version == 1 ? 10 : version == 2 ? 17 : 18];
 		result[0] = (float) match.scores()[actor] / rules.goalsToWin();
 		result[1] = (float) match.scores()[1 - actor] / rules.goalsToWin();
 		result[2] = (float) (rules.maxTicks() - match.ticks()) / rules.maxTicks();
@@ -63,6 +66,7 @@ final class BridgeObservationEncoder {
 		result[14] = (float) Math.min(distance / 50, 1);
 		result[15] = state.useCooldown() / 4.0F;
 		result[16] = state.miningCooldown() / 5.0F;
+		if (version == 3) result[17] = Math.min(match.respawnAge()[actor], 100) / 100.0F;
 		return result;
 	}
 

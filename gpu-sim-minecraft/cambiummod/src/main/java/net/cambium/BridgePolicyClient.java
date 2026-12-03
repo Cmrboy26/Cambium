@@ -25,12 +25,14 @@ final class BridgePolicyClient implements AutoCloseable {
 	private static final Set<String> LIVE_FEATURES = Set.of(
 			"self.health_fraction", "self.yaw_fraction", "self.pitch_fraction", "self.velocity.x", "self.velocity.y", "self.velocity.z",
 			"self.on_ground", "self.weapon_slot", "self.arrow_count_fraction", "self.bow_using", "self.bow_power_fraction",
+			"self.attack_charge", "self.weapon_damage_fraction", "opponent.weapon_damage_fraction",
+			"self.weapon_speed_fraction", "opponent.weapon_speed_fraction",
 			"opponent.alive", "opponent.health_fraction", "opponent.on_ground", "relative.x", "relative.y", "relative.z",
 			"relative.velocity.x", "relative.velocity.y", "relative.velocity.z", "target.distance_fraction", "target.aim_dot",
 			"target.yaw_error", "target.pitch_error", "arena.ray_world_0", "arena.ray_world_45", "arena.ray_world_90",
 			"arena.ray_world_135", "arena.ray_world_180", "arena.ray_world_225", "arena.ray_world_270", "arena.ray_world_315");
 	private static final Set<String> LIVE_ACTIONS = Set.of("movement", "jump", "sprint", "sneak", "attack", "yaw", "pitch", "weapon", "use_item");
-	private static final Map<Integer, Integer> LIVE_ENCODERS = Map.of(1, 1, 2, 2, 3, 2);
+	private static final Map<Integer, Integer> LIVE_ENCODERS = Map.of(1, 1, 2, 2, 3, 2, 4, 3);
 	private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 	private final URI base;
 	private SimulationContract contract;

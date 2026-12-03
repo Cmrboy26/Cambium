@@ -19,6 +19,7 @@ final class BridgeMatch {
 	private final int maxTicks;
 	private final int cageTicks;
 	private final int[] scores = new int[2];
+	private final int[] respawnAge = new int[2];
 	private int ticks;
 	private int cageRemaining;
 	private Outcome outcome = Outcome.ONGOING;
@@ -91,6 +92,7 @@ final class BridgeMatch {
 	int score(int actor) { return scores[actor]; }
 	int ticks() { return ticks; }
 	int cageRemaining() { return cageRemaining; }
+	int respawnAge(int actor) { return respawnAge[actor]; }
 	Outcome outcome() { return outcome; }
 
 	ReplayTrace.Controls controls(ReplayTrace.Controls input) {
@@ -100,6 +102,10 @@ final class BridgeMatch {
 	}
 
 	Events advance(Player[] players) {
+		return advance(players, false);
+	}
+
+	Events advance(Player[] players, boolean preserveFinalState) {
 		if (players == null || players.length != 2) throw new IllegalArgumentException("Bridge requires two players");
 		for (Player player : players) {
 			if (player == null || !Double.isFinite(player.feetY()) || player.bounds() == null) {
@@ -110,6 +116,11 @@ final class BridgeMatch {
 		boolean[] scored = new boolean[2];
 		boolean[] respawn = new boolean[2];
 		if (outcome != Outcome.ONGOING) return new Events(false, died, scored, respawn, false, outcome);
+		if (cageRemaining == 0) {
+			for (int actor = 0; actor < 2; actor++) {
+				if (respawnAge[actor] < Integer.MAX_VALUE) respawnAge[actor]++;
+			}
+		}
 		for (int actor = 0; actor < 2; actor++) {
 			died[actor] = !players[actor].alive() || players[actor].feetY() < voidY;
 			scored[actor] = !died[actor] && players[actor].bounds().intersects(goals[1 - actor]);
@@ -125,8 +136,14 @@ final class BridgeMatch {
 		else if (ticks >= maxTicks) outcome = scores[0] == scores[1] ? Outcome.DRAW : scores[0] > scores[1] ? Outcome.TEAM0 : Outcome.TEAM1;
 		if (outcome != Outcome.ONGOING) return new Events(true, died, scored, respawn, false, outcome);
 		boolean reset = scored[0] || scored[1];
-		if (reset) cageRemaining = cageTicks;
-		else System.arraycopy(died, 0, respawn, 0, 2);
+		if (preserveFinalState) return new Events(true, died, scored, respawn, false, outcome);
+		if (reset) {
+			cageRemaining = cageTicks;
+			java.util.Arrays.fill(respawnAge, 0);
+		} else {
+			System.arraycopy(died, 0, respawn, 0, 2);
+			for (int actor = 0; actor < 2; actor++) if (respawn[actor]) respawnAge[actor] = 0;
+		}
 		return new Events(true, died, scored, respawn, reset, outcome);
 	}
 

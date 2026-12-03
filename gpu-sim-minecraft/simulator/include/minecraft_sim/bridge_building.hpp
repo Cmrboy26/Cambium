@@ -31,6 +31,7 @@ struct BridgeBuildState {
     int target_y = 0;
     int target_z = 0;
     float break_progress = 0.0F;
+    WeaponItem destroying_item = WeaponItem::unarmed;
 };
 
 MCSIM_HD inline bool validBridgeBuildRules(const BridgeBuildRules& rules) {
@@ -140,7 +141,8 @@ MCSIM_HD inline void cancelBridgeBreaking(BridgeBuildState& state) {
 // Minecraft 26.3: MultiPlayerGameMode.startDestroyBlock/continueDestroyBlock (153-285),
 // BlockBehaviour.getDestroyProgress (344-351), Player.getDestroySpeed (583-608).
 MCSIM_HD inline bool breakBridgeBlock(WorldView world, const BridgeInteractionTarget& target,
-                                       const BridgeBuildRules& rules, BridgeBuildState& state, int player) {
+                                       const BridgeBuildRules& rules, BridgeBuildState& state, int player,
+                                       WeaponItem item) {
     if (!rules.enabled || target.kind != BridgeTargetKind::block || !target.block.hit
         || player < 0 || player >= world.playerCount()) {
         cancelBridgeBreaking(state);
@@ -163,12 +165,14 @@ MCSIM_HD inline bool breakBridgeBlock(WorldView world, const BridgeInteractionTa
     if (!world.player(player).state().on_ground) speed /= 5.0F;
     const float increment = speed / rules.hardness / (rules.correct_tool ? 30.0F : 100.0F);
     const bool same = state.breaking && state.target_x == target.block.x
-        && state.target_y == target.block.y && state.target_z == target.block.z;
+        && state.target_y == target.block.y && state.target_z == target.block.z
+        && state.destroying_item == item;
     if (!same) {
         state.breaking = true;
         state.target_x = target.block.x;
         state.target_y = target.block.y;
         state.target_z = target.block.z;
+        state.destroying_item = item;
         state.break_progress = 0.0F;
         if (increment < 1.0F) return false;
     } else {
