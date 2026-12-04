@@ -142,6 +142,22 @@ class AgentEventChecks(unittest.TestCase):
                     patch.object(worlds, "step_behavior_events", side_effect=AssertionError("unused duel events")):
                 self.assertEqual(dict(self.collect(worlds, {}).events), {})
 
+    def test_resident_bridge_events_require_the_new_native_capability(self):
+        from simulator.training.research import resident_requirements_unsupported
+
+        worlds = EventWorlds(True)
+        worlds.build_info = {}
+        basic = CollectionRequirements(events=frozenset({"bridge_scored", "bridge_opponent_scored"}))
+        extended = CollectionRequirements(events=frozenset({"bridge_died", "bridge_round_reset"}))
+        self.assertIsNone(resident_requirements_unsupported(basic, worlds, SCALAR))
+        self.assertIn("lacks resident Bridge events", resident_requirements_unsupported(extended, worlds, SCALAR))
+        worlds.build_info["cuda_resident_bridge_events_version"] = 1
+        self.assertIn("lacks resident Bridge events", resident_requirements_unsupported(extended, worlds, SCALAR))
+        worlds.groups[0][1].native.mcsim_register_cuda_bridge_events = object()
+        self.assertIsNone(resident_requirements_unsupported(extended, worlds, SCALAR))
+        wrong_world = CollectionRequirements(events=frozenset({"duel_on_ground"}))
+        self.assertIn("cannot provide events", resident_requirements_unsupported(wrong_world, worlds, SCALAR))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -659,16 +659,21 @@ class Environment:
         with torch.cuda.device(self._cuda_action_device):
             self._check(function(self._handle))
 
-    def register_cuda_resident(self, bridge_descriptor=None, behavior_events=False):
+    def register_cuda_resident(self, bridge_descriptor=None, behavior_events=False, bridge_events=False):
         """Register fixed-reset CUDA step outputs; host-state operations become unavailable."""
         self._require_open()
-        if self._cuda_resident_buffers is not None and (behavior_events or self._cuda_behavior_events):
+        if self._cuda_resident_buffers is not None and (behavior_events or bridge_events or self._cuda_behavior_events):
             raise RuntimeError("CUDA resident behavior buffers already registered; recreate the environment")
         if behavior_events and self.bridge is not None:
             raise ValueError("Resident behavior events require a duel environment")
         if behavior_events and (self.build_info.get("cuda_resident_behavior_version") != 1
                                 or getattr(self.native, "mcsim_register_cuda_behavior_events", None) is None):
             raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident behavior events")
+        if bridge_events and self.bridge is None:
+            raise ValueError("Resident Bridge events require a Bridge environment")
+        if bridge_events and (self.build_info.get("cuda_resident_bridge_events_version") != 1
+                              or getattr(self.native, "mcsim_register_cuda_bridge_events", None) is None):
+            raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident Bridge events")
         if self.bridge is not None:
             if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] not in (3, 4):
                 raise ValueError("CUDA resident Bridge requires a portable observation descriptor")
@@ -707,6 +712,8 @@ class Environment:
             })
         if behavior_events:
             buffers["behavior_events"] = torch.empty((self.count, 2, 3), dtype=torch.float32, device=device)
+        if bridge_events:
+            buffers["bridge_events"] = torch.empty((self.count, 2, 5), dtype=torch.uint8, device=device)
         self._cuda_resident_buffers = buffers
         self._cuda_resident_pointers = {name: output.data_ptr() for name, output in buffers.items()}
         self._cuda_resident_ready = False
@@ -739,6 +746,12 @@ class Environment:
                 self._check(register_behavior(self._handle, buffers["behavior_events"].data_ptr(),
                                               buffers["behavior_events"].numel()))
                 self._cuda_behavior_events = True
+            if bridge_events:
+                register_events = self.native.mcsim_register_cuda_bridge_events
+                register_events.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+                register_events.restype = ctypes.c_int
+                self._check(register_events(self._handle, buffers["bridge_events"].data_ptr(),
+                                             buffers["bridge_events"].numel()))
             self._check(reset(self._handle, buffers["reset_mask"].data_ptr(), self.count))
         self._cuda_resident_ready = True
         if bridge_descriptor is not None:
@@ -767,6 +780,9 @@ class Environment:
                            "bridge_scored": (self.count, 2), "bridge_reward_terms": (self.count, 2, 4)})
             dtypes.update({"bridge_match": torch.float32, "bridge_voxels": torch.uint8,
                            "bridge_scored": torch.uint8, "bridge_reward_terms": torch.float64})
+            if "bridge_events" in self._cuda_resident_pointers:
+                shapes["bridge_events"] = (self.count, 2, 5)
+                dtypes["bridge_events"] = torch.uint8
             structured = self._cuda_bridge_observations
             if (set(structured) != {"scalar", "match", "voxels"}
                     or structured["scalar"] is not self._cuda_observations

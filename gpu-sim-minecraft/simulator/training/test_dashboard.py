@@ -204,12 +204,17 @@ const experiment = {format:'minecraft_sim_experiment',version:1,name:'<img src=x
             advance:{all:[{episodes:10},{any:[{updates:4},{transitions:128}]}]}}
     ]};
 const config = {options:{device:'cpu',updates:1000,seed:0},metadata:{environment:scene('deployment'),
-    learner:'opponent_pool',reward_weights:{doing_damage:1}},experiment};
+    learner:'opponent_pool',reward_weights:{doing_damage:1},
+    model:{name:'deep_voxel',model_version:1,options:{channels:8,hidden_dim:128,hidden_layers:4,label:'<test>'}},
+    model_parameters:82481,trainer:{name:'ppo',version:1,options:{lr:0.02,epochs:4,minibatch_size:32}},
+    rollout_backend:'cuda-resident'},experiment};
 context.fixture=config;
 vm.runInContext('records=[]; renderConfig(fixture); renderCurriculum();',context);
 assert.match(text('curriculum-status'),/Initial stage: aim/);
 assert.equal(text('run-title'),experiment.name,'Run identity must be literal text');
-assert.match(text('run-identity'),/Seed 17.*Compute cpu.*Learning rate 0.01.*PPO epochs 3.*Minibatch 16/);
+assert.match(text('run-identity'),/Seed 17.*Compute cpu.*Learning rate 0.02.*PPO epochs 4.*Minibatch 32/);
+assert.match(text('model-summary'),/Architecture deep_voxel v1.*Parameters 82,481.*Trainer ppo v1.*Rollout backend cuda-resident/);
+assert.match(text('model-summary'),/Model option: channels 8.*Model option: hidden_dim 128.*Model option: hidden_layers 4.*Model option: label <test>/);
 assert.match(text('run-context'),/Aim environment.*target.*100%.*attack=false/);
 assert.equal(text('run-stage-status'),text('curriculum-status'));
 assert.equal(hidden('milestone-browser'),false);
@@ -320,6 +325,8 @@ assert.match(text('milestone-state'),/Completed/);
 assert.equal(hidden('upcoming-stage'),true,'Complete wins over stale next stage');
 assert.match(text('stage-timeline'),/3–4 fight.*Curriculum complete/);
 vm.runInContext(`records=[{update:1}]; renderConfig({options:{seed:5},metadata:{environment:{name:'Historical'}}}); renderCurriculum();`,context);
+assert.match(text('model-summary'),/Architecture Not recorded.*Parameters Not recorded.*Trainer Not recorded.*Rollout backend Not recorded/);
+assert.doesNotMatch(text('model-summary'),/deep_voxel|hidden_layers/);
 assert.equal(hidden('curriculum'),true);
 assert.equal(hidden('milestone-browser'),true);
 assert.equal(hidden('milestone-metrics'),true);

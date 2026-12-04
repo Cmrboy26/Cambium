@@ -15,7 +15,7 @@ def flatten_observations(obs):
 def require_trajectory(batch, agent, device, requirements):
     requirements.validate(batch)
     if (batch.observations.spec != agent.observation_spec
-            or batch.next_observations.spec != agent.observation_spec
+            or (batch.version == 1 and batch.next_observations.spec != agent.observation_spec)
             or batch.actions.spec != agent.action_spec
             or batch.observations.device != device):
         raise ValueError("Trajectory specs or device differ from the trainer")

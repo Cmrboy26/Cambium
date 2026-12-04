@@ -297,16 +297,10 @@ fi
 read -r UPDATES_DEFAULT HIDDEN_DEFAULT EPOCHS_DEFAULT MINIBATCH_DEFAULT LR_DEFAULT GAMMA GAE_LAMBDA CLIP_EPS VF_COEF ENT_COEF MAX_GRAD_NORM REPLAY_DEFAULT <<< "$DEFAULTS"
 if [[ -n "$HIDDEN_OVERRIDE" ]]; then HIDDEN_DEFAULT="$HIDDEN_OVERRIDE"; fi
 
-MODEL_TRUST_ARGS=()
-for ((index=0; index<${#TRUST_ARGS[@]}; index+=2)); do
-    if [[ "${TRUST_ARGS[index]}" == --trusted-model-module ]]; then
-        MODEL_TRUST_ARGS+=("${TRUST_ARGS[index]}" "${TRUST_ARGS[index+1]}")
-    fi
-done
-if ! MODEL_KIND="$("$PYTHON" -B -m simulator.training.submit_form --plan "$PLAN" --model-kind "${MODEL_TRUST_ARGS[@]}")"; then
+if ! MODEL_KIND="$("$PYTHON" -B -m simulator.training.submit_form --plan "$PLAN" --model-kind "${TRUST_ARGS[@]}")"; then
     exit 1
 fi
-if ! PLAN_ALGORITHM="$("$PYTHON" -B -m simulator.training.submit_form --plan "$PLAN" --algorithm-present "${MODEL_TRUST_ARGS[@]}")"; then
+if ! PLAN_ALGORITHM="$("$PYTHON" -B -m simulator.training.submit_form --plan "$PLAN" --algorithm-present "${TRUST_ARGS[@]}")"; then
     exit 1
 fi
 if "$SHARED_GPU" && { [[ "$MODEL_KIND" != legacy || "$MODEL_OPTIONS_JSON" != '{}' || "$PLAN_ALGORITHM" == true ]] || (( ${#TRUST_ARGS[@]} || ${#TRAINER_ARGS[@]} )); }; then
@@ -354,14 +348,40 @@ elif (( ${#LEARNER_OVERRIDES[@]} )); then
 fi
 
 if ! "$FORM_USED" && [[ "$ROLLOUT_BACKEND" != host ]]; then
-    if ! "$PYTHON" - "$PLAN" "$ROLLOUT_BACKEND" "$REGISTERED_TRAINER" <<'PY'
-import sys
+    if ! "$PYTHON" - "$PLAN" "$ROLLOUT_BACKEND" "$REGISTERED_TRAINER" "$RESUME" \
+        "${TRUST_ARGS[@]}" "${TRAINER_ARGS[@]}" "${LEARNER_OVERRIDES[@]}" <<'PY'
+import argparse
+import json
 from simulator.training.plans import load_plan
-from simulator.training.submit_form import backend_status, resident_reason
+from simulator.training.submit_form import (
+    backend_status, parse_values, plan_with_learner_settings, resident_reason, resume_trainer_identity,
+)
 
-reason = resident_reason(load_plan(sys.argv[1]), sys.argv[3] == "true")
-print(backend_status(sys.argv[2], reason))
-if sys.argv[2] == "cuda-resident" and reason:
+parser = argparse.ArgumentParser()
+parser.add_argument("plan")
+parser.add_argument("backend")
+parser.add_argument("registered")
+parser.add_argument("resume")
+parser.add_argument("--trusted-model-module", action="append", default=[])
+parser.add_argument("--trusted-trainer-module", action="append", default=[])
+parser.add_argument("--trainer")
+parser.add_argument("--trainer-version", type=int)
+parser.add_argument("--trainer-options", type=json.loads)
+parser.add_argument("--override", action="append", nargs=2, default=[])
+options = parser.parse_args()
+try:
+    settings, _ = parse_values(dict(options.override))
+    plan = plan_with_learner_settings(load_plan(options.plan), settings)
+    reason = resident_reason(
+        plan, options.registered == "true", modules=options.trusted_model_module,
+        trainer_modules=options.trusted_trainer_module, trainer_name=options.trainer,
+        trainer_version=options.trainer_version, trainer_options=options.trainer_options,
+        saved_identity=resume_trainer_identity(options.resume),
+    )
+except (ValueError, OSError, ImportError) as error:
+    raise SystemExit(f"{error}\nNothing submitted.")
+print(backend_status(options.backend, reason))
+if options.backend == "cuda-resident" and reason:
     raise SystemExit("Selected rollout backend is incompatible; nothing submitted.")
 PY
     then exit 1; fi
@@ -482,9 +502,8 @@ prompt DEPENDENCY 'Wait for job IDs (colon-separated), or none' none '^(none|[1-
 fi
 fi
 
-if "$REGISTERED_TRAINER" &&
-   { [[ "$PROFILE_EVERY" != 0 || "$ROLLOUT_BACKEND" == cuda-resident || -n "$INITIALIZE" ]]; }; then
-    printf 'Registered trainers require host or auto collection, profiling disabled, and no initialization checkpoint.\n' >&2
+if "$REGISTERED_TRAINER" && [[ "$PROFILE_EVERY" != 0 ]]; then
+    printf 'Registered trainers require profiling disabled.\n' >&2
     exit 1
 fi
 

@@ -1,4 +1,4 @@
-"""Focused tests of the standalone version-1 agent/trainer contracts."""
+"""Focused tests of the standalone agent/trainer contracts."""
 
 from dataclasses import dataclass
 from io import BytesIO
@@ -15,6 +15,7 @@ from simulator.training.agent_api import (
     create_agent, create_trainer, register_agent, register_trainer, validate_actions,
     validate_agent_parameters,
 )
+from simulator.training.trainer_support import require_trajectory
 
 
 OBS_SPEC = ObservationSpec((
@@ -103,6 +104,18 @@ class ObservationTests(unittest.TestCase):
             ObservationBatch(bounded, {"sensor": torch.tensor([1.5])})
         with self.assertRaisesRegex(ValueError, "version"):
             ObservationSpec(OBS_SPEC.fields, version=2)
+
+    def test_contiguous_and_sparse_categories_validate_exact_membership(self):
+        for categories in ((2, -1, 0, 1), (-2, 0, 2)):
+            spec = ObservationSpec((ObservationFieldSpec("sensor", (), torch.int8, categories=categories),))
+            for value in range(-3, 4):
+                with self.subTest(categories=categories, value=value):
+                    fields = {"sensor": torch.tensor([value], dtype=torch.int8)}
+                    if value in categories:
+                        ObservationBatch(spec, fields)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "invalid category"):
+                            ObservationBatch(spec, fields)
 
 
 class ActionTests(unittest.TestCase):
@@ -336,6 +349,69 @@ class TrajectoryTests(unittest.TestCase):
             _ = batch.next_observations["voxels"]
         with self.assertRaisesRegex(ValueError, "missing"):
             CollectionRequirements(next_observation_fields=frozenset({"voxels"})).validate(batch)
+
+    def test_v2_next_observations_and_post_step_requirements(self):
+        data = self.make_batch()
+        outputs = {"next_value": torch.ones(2, 3)}
+        requirements = CollectionRequirements(
+            version=2, observation_fields=frozenset({"scalar"}),
+            extras=frozenset({"features"}), post_step_extras=frozenset({"next_value"}))
+        batch = TrajectoryBatch(**{**data, "version": 2, "next_observations": None,
+                                    "extras": {**data["extras"], **outputs}})
+        requirements.validate(batch)
+        agent = CategoricalAgent()
+        require_trajectory(batch, agent, torch.device("cpu"), requirements)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            requirements.validate(TrajectoryBatch(**{**data, "version": 2, "next_observations": None}))
+        with self.assertRaisesRegex(ValueError, "missing"):
+            CollectionRequirements(version=2, next_observation_fields=frozenset({"scalar"})).validate(batch)
+        for request in (
+            {"events": frozenset({"damage"})}, {"extras": frozenset({"missing"})},
+            {"observation_fields": frozenset({"missing"})},
+        ):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, "missing"):
+                CollectionRequirements(version=2, **request).validate(batch)
+
+        scalar_spec = ObservationSpec((OBS_SPEC.fields[0],))
+        scalar = ObservationBatch(scalar_spec, {"scalar": data["next_observations"].scalar}, batch_ndim=2)
+        partial = TrajectoryBatch(**{**data, "version": 2, "next_observations": scalar,
+                                      "extras": {**data["extras"], **outputs}})
+        require_trajectory(partial, agent, torch.device("cpu"), CollectionRequirements(
+            version=2, next_observation_fields=frozenset({"scalar"})))
+        with self.assertRaisesRegex(ValueError, "missing"):
+            CollectionRequirements(version=2, next_observation_fields=frozenset({"voxels"})).validate(partial)
+        reversed_spec = ObservationSpec(tuple(reversed(OBS_SPEC.fields)))
+        reversed_next = ObservationBatch(reversed_spec, dict(data["next_observations"].fields), batch_ndim=2)
+        with self.assertRaisesRegex(ValueError, "ordered subset"):
+            TrajectoryBatch(**{**data, "version": 2, "next_observations": reversed_next})
+
+        with self.assertRaisesRegex(ValueError, "version"):
+            CollectionRequirements().validate(batch)
+        with self.assertRaisesRegex(ValueError, "version"):
+            requirements.validate(TrajectoryBatch(**data))
+        with self.assertRaisesRegex(ValueError, "pre-reset"):
+            TrajectoryBatch(**{**data, "next_observations": None})
+        with self.assertRaisesRegex(ValueError, "differ"):
+            require_trajectory(TrajectoryBatch(**{**data, "next_observations": scalar}),
+                               agent, torch.device("cpu"), CollectionRequirements())
+
+    def test_version_validation_and_default_post_step(self):
+        data = self.make_batch()
+        for version in (0, 3, True, 1.0):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(ValueError, "version"):
+                    TrajectoryBatch(**data, version=version)
+                with self.assertRaisesRegex(ValueError, "version"):
+                    CollectionRequirements(version=version)
+        with self.assertRaises(ValueError):
+            CollectionRequirements(post_step_extras=frozenset({"next_value"}))
+        with self.assertRaises(ValueError):
+            CollectionRequirements(version=2, post_step_extras={"next_value"})
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            CollectionRequirements(version=2, extras=frozenset({"value"}),
+                                   post_step_extras=frozenset({"value"}))
+        with self.assertRaisesRegex(NotImplementedError, "post_step"):
+            SimpleTrainer(CategoricalAgent()).post_step(observations(), actions=None, fixed={})
 
     def test_terminal_and_cutoff_can_coincide(self):
         data = self.make_batch()

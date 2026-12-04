@@ -707,6 +707,7 @@ bool checkResidentBridge(int version, bool patterned = false, bool draw = false)
     DeviceArray<std::int32_t> actions(actor_count);
     DeviceArray<std::uint8_t> mask(environments), terminated(environments), truncated(environments), losses(actor_count);
     DeviceArray<std::uint8_t> scored(actor_count), voxels(actor_count * bridge_local_voxel_count);
+    DeviceArray<std::uint8_t> behavior(actor_count * 5);
     DeviceArray<float> scalar(actor_count), rewards(actor_count), match(actor_count * features);
     DeviceArray<double> contributions(actor_count * 18), task_terms(actor_count * 4);
     CudaBatch device(host);
@@ -732,6 +733,7 @@ bool checkResidentBridge(int version, bool patterned = false, bool draw = false)
     device.registerRewardBuffers(rewards.data, terminated.data, truncated.data, losses.data, contributions.data, environments);
     device.registerBridgeBuffers(match.data, actor_count * features, voxels.data, actor_count * bridge_local_voxel_count,
                                  scored.data, actor_count, task_terms.data, actor_count * 4, version);
+    device.registerBridgeEventBuffer(behavior.data, actor_count * 5);
     device.registerResetMask(mask.data, environments);
     std::array<BridgeTickEvents, environments> expected_events{};
     std::array<app::BridgeRewardStep, environments> expected_rewards{};
@@ -747,6 +749,7 @@ bool checkResidentBridge(int version, bool patterned = false, bool draw = false)
     std::array<float, actor_count> actual_rewards{};
     std::array<std::uint8_t, environments> actual_terminated{}, actual_truncated{};
     std::array<std::uint8_t, actor_count> actual_scored{}, actual_losses{};
+    std::array<std::uint8_t, actor_count * 5> actual_behavior{};
     std::vector<float> actual_match(actor_count * features);
     std::vector<std::uint8_t> actual_voxels(actor_count * bridge_local_voxel_count);
     std::array<double, actor_count * 4> actual_terms{};
@@ -755,6 +758,7 @@ bool checkResidentBridge(int version, bool patterned = false, bool draw = false)
         || cudaMemcpy(actual_truncated.data(), truncated.data, sizeof(actual_truncated), cudaMemcpyDeviceToHost) != cudaSuccess
         || cudaMemcpy(actual_losses.data(), losses.data, sizeof(actual_losses), cudaMemcpyDeviceToHost) != cudaSuccess
         || cudaMemcpy(actual_scored.data(), scored.data, sizeof(actual_scored), cudaMemcpyDeviceToHost) != cudaSuccess
+        || cudaMemcpy(actual_behavior.data(), behavior.data, sizeof(actual_behavior), cudaMemcpyDeviceToHost) != cudaSuccess
         || cudaMemcpy(actual_match.data(), match.data, actual_match.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
         || cudaMemcpy(actual_voxels.data(), voxels.data, actual_voxels.size(), cudaMemcpyDeviceToHost) != cudaSuccess
         || cudaMemcpy(actual_terms.data(), task_terms.data, sizeof(actual_terms), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
@@ -774,6 +778,11 @@ bool checkResidentBridge(int version, bool patterned = false, bool draw = false)
             result = result && valid_match && bridgeLocalVoxels(terrain.view(environment), players[actor].position,
                 players[actor].yaw, player, expected_voxels.data())
                 && actual_scored[actor] == expected_events[environment].scored[player]
+                && actual_behavior[actor * 5] == expected_events[environment].died[player]
+                && actual_behavior[actor * 5 + 1] == expected_events[environment].respawn[player]
+                && actual_behavior[actor * 5 + 2] == expected_events[environment].placed[player]
+                && actual_behavior[actor * 5 + 3] == expected_events[environment].broke[player]
+                && actual_behavior[actor * 5 + 4] == expected_events[environment].round_reset
                 && actual_losses[actor] == expected_rewards[environment].shared.lost[player]
                 && std::abs(actual_rewards[actor] - expected_rewards[environment].rewards[player]) < 1e-5F;
             for (int feature = 0; feature < features; ++feature) {

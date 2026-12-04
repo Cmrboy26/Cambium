@@ -951,13 +951,415 @@ class NativeAgentIntegrationChecks(unittest.TestCase):
                  "--trainer", "one_step_actor_critic", *self.common]
         with self.assertRaisesRegex(ValueError, "Registered trainers do not yet support profiling"):
             self.launch([*flags, "--output", str(self.root / "profile"), "--profile-every", "1"])
-        with self.assertRaisesRegex(ValueError, "Registered trainer collection only supports the host"):
+        with self.assertRaisesRegex(ValueError, "CUDA resident collection requires --device cuda"):
             self.launch([*flags, "--output", str(self.root / "strict"), "--rollout-backend", "cuda-resident"])
         self.assertEqual(self.launch([*flags, "--output", str(self.root / "auto"),
                                       "--rollout-backend", "auto"]), 0)
         config = json.loads((self.root / "auto" / "config.json").read_text())
         self.assertEqual(config["options"]["effective_rollout_backend"], "host")
-        self.assertIn("only supports the host", config["options"]["rollout_fallback_reason"])
+        self.assertIn("requires --device cuda", config["options"]["rollout_fallback_reason"])
+
+    def test_resident_capabilities_and_ppo_sampling_are_explicit(self):
+        from simulator.training.models import MODEL_REGISTRY
+        from simulator.training.ppo_adapter import PPOOptions
+        from simulator.training.research import resident_plugin_unsupported
+
+        self.register_replay_fixtures()
+        algorithm = {"name": "replay_fixture", "algorithm_version": 1}
+        custom = {"name": "replay_act_fixture", "model_version": 1}
+        legacy = {"name": "bridge_voxel", "model_version": 1}
+        self.assertIn("agent", resident_plugin_unsupported(custom, algorithm, ReplayFixtureOptions()))
+        self.assertIn("trainer", resident_plugin_unsupported(legacy, algorithm, ReplayFixtureOptions()))
+        ppo = {"name": "ppo", "algorithm_version": 1}
+        self.assertIn("sample_style", resident_plugin_unsupported(legacy, ppo, PPOOptions()))
+        self.assertIsNone(resident_plugin_unsupported(legacy, ppo, PPOOptions(sample_style="resident")))
+        with patch.dict(MODEL_REGISTRY, {("custom_legacy", 1): object()}):
+            self.assertIn("does not declare resident capabilities", resident_plugin_unsupported(
+                {"name": "custom_legacy", "model_version": 1}, ppo, PPOOptions(sample_style="resident")))
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_missing_event_rejects_or_reports_host_fallback(self):
+        from simulator.training.example_actor_critic import OneStepActorCriticTrainer
+        from simulator.training.research import SampledWorlds
+
+        self.plan["bridge_observation"] = bridge_observation_descriptor(4)
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--plan", str(self.plan_path), "--device", "cuda", "--threads", "1",
+                 "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "1",
+                 "--envs", "2", "--rollout-steps", "2", "--trainer", "one_step_actor_critic",
+                 "--trusted-model-module", "simulator.training.example_actor_critic"]
+        original_init = OneStepActorCriticTrainer.__init__
+        original_worlds_init = SampledWorlds.__init__
+
+        def request_event(trainer, **kwargs):
+            original_init(trainer, **kwargs)
+            trainer.requirements = replace(trainer.requirements, events=frozenset({"bridge_died"}))
+
+        def old_native(worlds, *args, **kwargs):
+            original_worlds_init(worlds, *args, **kwargs)
+            worlds.build_info = {**worlds.build_info, "cuda_resident_bridge_events_version": 0}
+
+        with patch.object(OneStepActorCriticTrainer, "__init__", new=request_event), \
+             patch.object(SampledWorlds, "__init__", new=old_native):
+            with self.assertRaisesRegex(ValueError, "lacks resident Bridge events"):
+                self.launch([*flags, "--output", str(self.root / "strict"), "--rollout-backend", "cuda-resident"])
+            self.assertEqual(self.launch([*flags, "--output", str(self.root / "auto"), "--rollout-backend", "auto"]), 0)
+        config = json.loads((self.root / "auto" / "config.json").read_text())
+        self.assertEqual(config["options"]["effective_rollout_backend"], "host")
+        self.assertIn("lacks resident Bridge events", config["options"]["rollout_fallback_reason"])
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_custom_trainer_collects_prereset_observations_and_resumes(self):
+        from simulator.training import research
+        from simulator.training.environment import Environment
+        from simulator.training.example_actor_critic import OneStepActorCriticTrainer
+
+        self.plan["bridge_observation"] = bridge_observation_descriptor(4)
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", "cuda", "--rollout-backend", "cuda-resident", "--threads", "1",
+                 "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "1",
+                 "--trusted-model-module", "simulator.training.example_actor_critic"]
+        captured, native_events = [], []
+        original = research.ResidentCollector.collect
+        original_init = OneStepActorCriticTrainer.__init__
+        original_step = Environment.step_cuda_resident_async
+
+        def request_events(trainer, **kwargs):
+            original_init(trainer, **kwargs)
+            trainer.requirements = replace(trainer.requirements,
+                                           events=agent_runtime.BRIDGE_EVENTS)
+
+        def capture(collector, *args, **kwargs):
+            result = original(collector, *args, **kwargs)
+            captured.append(result[0]["trajectory"])
+            return result
+
+        def capture_step(environment):
+            observations, outputs = original_step(environment)
+            if "bridge_events" in outputs:
+                native_events.append({name: outputs[name].clone() for name in ("bridge_scored", "bridge_events")})
+            return observations, outputs
+
+        with patch.object(OneStepActorCriticTrainer, "__init__", new=request_events), \
+                patch.object(research.ResidentCollector, "collect", new=capture), \
+                patch.object(Environment, "step_cuda_resident_async", new=capture_step):
+            self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                          "--envs", "2", "--rollout-steps", "4", "--max-ticks", "2",
+                                          "--trainer", "one_step_actor_critic", *flags]), 0)
+        batch = captured[0]
+        self.assertEqual(batch.version, 1)
+        self.assertIsNotNone(batch.next_observations)
+        self.assertEqual(set(batch.events), agent_runtime.BRIDGE_EVENTS)
+        self.assertEqual(batch.events["bridge_scored"].dtype, torch.bool)
+        indices = torch.arange(2, device=batch.seat_ids.device)
+        columns = {"died": 0, "respawn": 1, "placed": 2, "broke": 3}
+        for tick, raw in enumerate(native_events[:4]):
+            slots = batch.seat_ids[tick]
+            for name, (field, opponent) in agent_runtime.BRIDGE_SEAT_EVENTS.items():
+                seats = 1 - slots if opponent else slots
+                expected = (raw["bridge_scored"][indices, seats] if field == "scored" else
+                            raw["bridge_events"][indices, seats, columns[field]])
+                self.assertTrue(torch.equal(batch.events[name][tick], expected.bool()), name)
+            self.assertTrue(torch.equal(batch.events["bridge_round_reset"][tick],
+                                        raw["bridge_events"][indices, slots, 4].bool()))
+        done = batch.terminated[:-1] | batch.truncated[:-1]
+        self.assertTrue(done.any())
+        self.assertTrue(torch.equal(batch.episode_start[1:], done))
+        self.assertTrue(torch.any(batch.next_observations.match[:-1, :, 2][done]
+                                  != batch.observations.match[1:, :, 2][done]))
+        checkpoint = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(checkpoint["actor_rng_mode"], "resident-batched-v1")
+        self.assertEqual(checkpoint["research"]["rollout_backend"], "cuda-resident")
+        self.assertEqual(checkpoint["trainer"]["updates"], 1)
+        self.assertTrue(checkpoint["trainer"]["optimizer"]["state"])
+        self.assertEqual(self.launch(["--resume", str(self.output / "latest.pt"), *flags]), 0)
+        resumed = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(resumed["trainer"]["updates"], 2)
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_registered_custom_agent_reuses_ppo(self):
+        self.plan["bridge_observation"] = bridge_observation_descriptor(4)
+        self.plan.pop("evaluations")
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", "cuda", "--rollout-backend", "cuda-resident", "--threads", "1",
+                 "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "1",
+                 "--trainer", "ppo", "--trainer-options", '{"sample_style":"resident"}',
+                 "--trusted-model-module", "simulator.training.agents.example_actor_critic"]
+        self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                      "--envs", "2", "--rollout-steps", "4", "--max-ticks", "2", *flags]), 0)
+        checkpoint = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(checkpoint["trainer_identity"]["name"], "ppo")
+        self.assertEqual(checkpoint["trainer"]["updates"], 1)
+        self.assertTrue(checkpoint["trainer"]["optimizer"]["state"])
+        self.assertEqual(checkpoint["actor_rng_mode"], "resident-batched-v1")
+        self.assertEqual(self.launch(["--resume", str(self.output / "latest.pt"), *flags]), 0)
+        resumed = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(resumed["trainer"]["updates"], 2)
+
+    def check_deep_voxel_ppo_training(self, device, library):
+        self.plan["bridge_observation"] = bridge_observation_descriptor(4)
+        self.plan["model"] = {"format": "minecraft_sim_model", "version": 1, "name": "deep_voxel",
+                              "model_version": 1, "options": {"channels": 3, "hidden_dim": 12,
+                                                               "hidden_layers": 3}}
+        self.plan["mixtures"]["target"] = [{"id": "target", "weight": 1}]
+        self.plan["stages"][0]["opponents"] = "target"
+        self.plan.pop("evaluations")
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", device, "--threads", "1", "--library", library, "--updates", "1",
+                 "--trainer", "ppo", "--trusted-model-module", "simulator.training.agents.deep_voxel_agent"]
+        if device == "cuda":
+            flags.extend(["--rollout-backend", "cuda-resident",
+                          "--trainer-options", '{"sample_style":"resident"}'])
+        self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                      "--envs", "2", "--rollout-steps", "4", "--max-ticks", "2", *flags]), 0)
+        initial = torch.load(self.output / "snapshots/initial.pt", weights_only=True)
+        checkpoint = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(checkpoint["metadata"]["model"]["name"], "deep_voxel")
+        self.assertEqual(checkpoint["metadata"]["model"]["options"]["hidden_layers"], 3)
+        self.assertEqual(checkpoint["trainer_identity"]["name"], "ppo")
+        config = json.loads((self.output / "config.json").read_text())
+        self.assertEqual(config["metadata"]["model"], checkpoint["metadata"]["model"])
+        self.assertEqual(config["metadata"]["trainer"], checkpoint["trainer_identity"])
+        self.assertEqual(config["metadata"]["model_parameters"],
+                         sum(tensor.numel() for tensor in checkpoint["model"].values()))
+        self.assertEqual(checkpoint["trainer"]["updates"], 1)
+        self.assertTrue(checkpoint["trainer"]["optimizer"]["state"])
+        self.assertTrue(any("hidden.4.weight" in key for key in checkpoint["model"]))
+        self.assertTrue(any(not torch.equal(value, initial["model"][key])
+                            for key, value in checkpoint["model"].items()))
+        expected_backend = "cuda-resident" if device == "cuda" else "host"
+        self.assertEqual(checkpoint["research"]["rollout_backend"], expected_backend)
+        self.assertEqual(self.launch(["--resume", str(self.output / "latest.pt"), *flags]), 0)
+        resumed = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(resumed["trainer"]["updates"], 2)
+        self.assertEqual(resumed["metadata"]["model"], checkpoint["metadata"]["model"])
+        from simulator.training.serve import BridgePolicy
+        service = BridgePolicy(self.output / "latest.pt", deterministic=True)
+        request = {"protocol": 2, "session": "deep-voxel", "tick": 0, "players": [0, 1],
+                   "contract_hash": service.info["contract_hash"],
+                   "bridge_observation_hash": service.info["bridge_observation_hash"],
+                   "observations": {
+                       "scalar": [[0] * service.controller.contract["observation_dim"] for _ in range(2)],
+                       "match": [[0] * len(service.info["bridge_observation"]["match_features"]) for _ in range(2)],
+                       "voxels": [[[[0] * 9 for _ in range(9)] for _ in range(5)] for _ in range(2)]}}
+        actions = service.act(request)["actions"]
+        self.assertEqual(len(actions), 2)
+        self.assertTrue(all(len(row) == len(service.controller.contract["actions"]) for row in actions))
+
+    def test_deep_voxel_ppo_host_training_and_resume(self):
+        self.check_deep_voxel_ppo_training("cpu", self.library)
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_deep_voxel_ppo_resident_training_and_resume(self):
+        self.check_deep_voxel_ppo_training("cuda", os.environ["MCSIM_TEST_CUDA_LIBRARY"])
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_bridge_events_survive_curriculum_recreation(self):
+        from simulator.training import research
+        from simulator.training.example_actor_critic import OneStepActorCriticTrainer
+
+        self.plan["bridge_observation"] = bridge_observation_descriptor(4)
+        first = self.plan["stages"][0]
+        first["advance"] = {"updates": 1}
+        second = deepcopy(first)
+        second["name"] = "next"
+        second["advance"] = {"updates": 4}
+        self.plan["stages"].append(second)
+        self.plan.pop("evaluations")
+        self.plan.pop("snapshots")
+        self.plan_path.write_text(json.dumps(self.plan))
+        captured = []
+        original_init = OneStepActorCriticTrainer.__init__
+        original_collect = research.ResidentCollector.collect
+
+        def request_events(trainer, **kwargs):
+            original_init(trainer, **kwargs)
+            trainer.requirements = replace(trainer.requirements, events=frozenset({"bridge_died"}))
+
+        def capture(collector, *args, **kwargs):
+            result = original_collect(collector, *args, **kwargs)
+            captured.append(result[0]["trajectory"])
+            return result
+
+        flags = ["--device", "cuda", "--rollout-backend", "cuda-resident", "--threads", "1",
+                 "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "2",
+                 "--trainer", "one_step_actor_critic", "--trusted-model-module",
+                 "simulator.training.example_actor_critic"]
+        with patch.object(OneStepActorCriticTrainer, "__init__", new=request_events), \
+             patch.object(research.ResidentCollector, "collect", new=capture):
+            self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                          "--envs", "2", "--rollout-steps", "2", *flags]), 0)
+        self.assertEqual(len(captured), 2)
+        self.assertEqual([set(batch.events) for batch in captured], [{"bridge_died"}, {"bridge_died"}])
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_registered_bridge_resident_decisions_have_no_host_transfers_or_waits(self):
+        from simulator.training import research
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        self.plan["bridge_observation"] = bridge_observation_descriptor(4)
+        self.plan.pop("model")
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", "cuda", "--rollout-backend", "cuda-resident", "--threads", "1",
+                 "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "1",
+                 "--trainer", "ppo", "--trainer-options", '{"sample_style":"resident"}']
+        self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                      "--envs", "2", "--rollout-steps", "4", "--max-ticks", "2", *flags]), 0)
+        original_collect = research.ResidentCollector.collect
+        scopes = []
+        scalar_fills = []
+
+        class ScalarTrace(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if scopes and func == torch.ops.aten.fill_.Tensor:
+                    scalar_fills.append(args[1].device.type)
+                if scopes and func == torch.ops.aten._local_scalar_dense.default and args[0].is_cuda:
+                    raise AssertionError("Resident decision read a CUDA scalar")
+                return func(*args, **(kwargs or {}))
+
+        scopes.append(None)
+        try:
+            with ScalarTrace(), self.assertRaisesRegex(AssertionError, "read a CUDA scalar"):
+                torch.ones((), device="cuda").item()
+        finally:
+            scopes.pop()
+
+        def collect(collector, *args, **kwargs):
+            original_act, original_reset = collector.pool.act, collector.pool.reset
+
+            def act(*args, **kwargs):
+                scope = torch.profiler.record_function("mcsim_registered_bridge_decision")
+                scope.__enter__()
+                scopes.append(scope)
+                return original_act(*args, **kwargs)
+
+            def reset(*args, **kwargs):
+                result = original_reset(*args, **kwargs)
+                scopes.pop().__exit__(None, None, None)
+                return result
+
+            with patch.object(collector.pool, "act", side_effect=act), \
+                    patch.object(collector.pool, "reset", side_effect=reset):
+                return original_collect(collector, *args, **kwargs)
+
+        with patch.object(research.ResidentCollector, "collect", new=collect), \
+                ScalarTrace(), \
+                torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                   torch.profiler.ProfilerActivity.CUDA]) as profiler:
+            self.assertEqual(self.launch(["--resume", str(self.output / "latest.pt"), *flags]), 0)
+        names, prohibited, cpu_scalar_items = [], [], 0
+        for event in profiler.events():
+            parent = event.cpu_parent
+            ancestry = []
+            while parent is not None:
+                ancestry.append(parent.name)
+                if parent.name == "mcsim_registered_bridge_decision":
+                    names.append(event.name)
+                    if event.name in ("aten::item", "aten::_local_scalar_dense") and "aten::fill_" in ancestry:
+                        cpu_scalar_items += event.name == "aten::item"
+                    elif event.name.startswith(("cudaDeviceSynchronize", "cudaStreamSynchronize",
+                                                "cudaEventSynchronize", "aten::item", "aten::_local_scalar_dense")):
+                        prohibited.append((event.name, tuple(ancestry)))
+                    if event.name.startswith("cudaMemcpy"):
+                        kernels = event.cpu_parent.kernels
+                        if not kernels or any(not kernel.name.startswith("Memcpy DtoD") for kernel in kernels):
+                            prohibited.append((event.name, tuple(ancestry)))
+                    break
+                parent = parent.cpu_parent
+        self.assertFalse(scopes)
+        self.assertIn("cudaLaunchKernel", names)
+        self.assertFalse(prohibited, prohibited)
+        self.assertEqual(len(scalar_fills), cpu_scalar_items)
+        self.assertTrue(all(device == "cpu" for device in scalar_fills), scalar_fills)
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_legacy_ppo_migration_matches_original_resume(self):
+        from simulator.training import research
+
+        self.plan["bridge_observation"] = bridge_observation_descriptor(4)
+        self.plan.pop("model")
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", "cuda", "--rollout-backend", "cuda-resident", "--threads", "1",
+                 "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "1"]
+        self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                      "--envs", "2", "--rollout-steps", "4", "--max-ticks", "2", *flags]), 0)
+        source = self.output / "latest.pt"
+        original_bytes = source.read_bytes()
+        reference_dir, migrated_dir = self.root / "reference", self.root / "migrated"
+        self.assertEqual(self.launch(["--resume", str(source), "--output", str(reference_dir), *flags]), 0)
+        captured = []
+        original_collect = research.ResidentCollector.collect
+
+        def capture(collector, *args, **kwargs):
+            result = original_collect(collector, *args, **kwargs)
+            captured.append(result[0]["trajectory"])
+            return result
+
+        with patch.object(research.ResidentCollector, "collect", new=capture):
+            self.assertEqual(self.launch(["--resume", str(source), "--output", str(migrated_dir),
+                                          "--migrate-legacy-ppo", "--trainer", "ppo",
+                                          "--trainer-options", '{"sample_style":"resident"}',
+                                          "--replay-every-updates", "1", *flags]), 0)
+        self.assertEqual(source.read_bytes(), original_bytes)
+        batch = captured[0]
+        self.assertEqual(batch.version, 2)
+        self.assertIsNone(batch.next_observations)
+        self.assertIn("ppo_next_value", batch.extras)
+        reference = torch.load(reference_dir / "latest.pt", weights_only=True)
+        migrated = torch.load(migrated_dir / "latest.pt", weights_only=True)
+        self.assertEqual(migrated["trainer"]["updates"], 2)
+        self.assertEqual(migrated["actor_rng_mode"], "resident-batched-v1")
+        self.assertEqual(migrated["research"]["migration"]["source_format"], "minecraft_sim_ppo")
+        self.assertEqual(reference["model"].keys(), migrated["model"].keys())
+        for name in reference["model"]:
+            torch.testing.assert_close(migrated["model"][name], reference["model"][name], rtol=2e-5, atol=2e-6)
+        reference_optimizer, migrated_optimizer = reference["optimizer"], migrated["trainer"]["optimizer"]
+        self.assertEqual(reference_optimizer["param_groups"], migrated_optimizer["param_groups"])
+        self.assertEqual(reference_optimizer["state"].keys(), migrated_optimizer["state"].keys())
+        for parameter, state in reference_optimizer["state"].items():
+            self.assertEqual(state.keys(), migrated_optimizer["state"][parameter].keys())
+            for name, value in state.items():
+                torch.testing.assert_close(migrated_optimizer["state"][parameter][name], value,
+                                           rtol=2e-5, atol=2e-6)
+        torch.testing.assert_close(migrated["research"]["resident_rng"]["learner_rng"],
+                                   reference["research"]["resident_rng"]["learner_rng"])
+        self.assertEqual(self.launch(["--resume", str(migrated_dir / "latest.pt"), *flags]), 0)
+        resumed = torch.load(migrated_dir / "latest.pt", weights_only=True)
+        self.assertEqual(resumed["trainer"]["updates"], 3)
+        self.assertEqual(resumed["research"]["migration"], migrated["research"]["migration"])
+
+        replay, = (migrated_dir / "replays").glob("*.jsonl")
+        self.assertEqual(self.replay_contents(replay)[0]["training"]["replay_actor"], "agent")
+        from simulator.training.serve import BridgePolicy
+        service = BridgePolicy(migrated_dir / "latest.pt", deterministic=True)
+        contract = service.controller.contract
+        request = {"protocol": 2, "session": "resident", "tick": 0, "players": [0, 1],
+                   "contract_hash": service.info["contract_hash"],
+                   "bridge_observation_hash": service.info["bridge_observation_hash"],
+                   "observations": {"scalar": [[0] * contract["observation_dim"] for _ in range(2)],
+                                    "match": [[0] * len(service.info["bridge_observation"]["match_features"])
+                                              for _ in range(2)],
+                                    "voxels": [[[[0] * 9 for _ in range(9)] for _ in range(5)]
+                                               for _ in range(2)]}}
+        self.assertEqual(len(service.act(request)["actions"]), 2)
+
+        checkpoint_plan = deepcopy(self.plan)
+        checkpoint_plan["opponents"] = {"saved": {"type": "checkpoint",
+                                                    "path": str(migrated_dir / "latest.pt")}}
+        checkpoint_plan["mixtures"] = {"mixed": [{"id": "saved", "weight": 1}]}
+        checkpoint_path = self.root / "resident-checkpoint-plan.json"
+        checkpoint_path.write_text(json.dumps(checkpoint_plan))
+        self.assertEqual(self.launch(["--plan", str(checkpoint_path), "--output", str(self.root / "opponent"),
+                                      "--envs", "2", "--rollout-steps", "4", "--max-ticks", "2",
+                                      "--trainer", "ppo", "--trainer-options", '{"sample_style":"resident"}',
+                                      *flags]), 0)
 
 
 if __name__ == "__main__":

@@ -1293,10 +1293,12 @@ MCSIM_EXPORT const char* mcsim_build_info() {
         {"reward_totals", {{"base", 13}, {"shaping", 5}}},
 #if defined(MCSIM_HAS_CUDA)
     {"cuda_resident_bridge_version", 1},
+        {"cuda_resident_bridge_events_version", 1},
         {"cuda_resident_behavior_version", 1},
         {"cuda_compiled", true}
 #else
     {"cuda_resident_bridge_version", 0},
+        {"cuda_resident_bridge_events_version", 0},
         {"cuda_resident_behavior_version", 0},
         {"cuda_compiled", false}
 #endif
@@ -1808,6 +1810,22 @@ MCSIM_EXPORT int mcsim_register_cuda_behavior_events(void* handle, float* events
         static_cast<void>(events);
         static_cast<void>(count);
         throw std::invalid_argument("CUDA resident behavior events require a CUDA-enabled library");
+#endif
+    });
+}
+MCSIM_EXPORT int mcsim_register_cuda_bridge_events(void* handle, std::uint8_t* events, std::size_t count) {
+    return protect([&] {
+        if (!handle) throw std::invalid_argument("Null resident Bridge event handle");
+#if defined(MCSIM_HAS_CUDA)
+        auto& batch = *static_cast<TrainingBatch*>(handle);
+        if (!batch.bridge_enabled || !batch.gpu || !batch.gpu_resident_configured) {
+            throw std::invalid_argument("Prepare CUDA resident Bridge stepping first");
+        }
+        batch.gpu->registerBridgeEventBuffer(events, count);
+#else
+        static_cast<void>(events);
+        static_cast<void>(count);
+        throw std::invalid_argument("CUDA resident Bridge events require a CUDA-enabled library");
 #endif
     });
 }

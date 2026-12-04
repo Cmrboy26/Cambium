@@ -3,6 +3,7 @@
 from copy import deepcopy
 from io import BytesIO
 import unittest
+from unittest import mock
 
 import torch
 
@@ -10,6 +11,7 @@ from backend.fast_rl_model import ActorCritic, BridgeActorCritic
 from simulator.training.agent_api import (
     ActionBatch, ActionSpec, ActorRng, Agent, CategoricalActionSpec, ModelOutput, ObservationBatch,
     ObservationFieldSpec, ObservationSpec, TrajectoryBatch, categorical_actions, create_agent, create_trainer,
+    trainer_registration,
 )
 from simulator.training.example_actor_critic import (
     ActorCriticOptions, OneStepActorCriticTrainer, VoxelOptions,
@@ -76,7 +78,7 @@ def trajectory(trainer, obs_steps, next_steps, terminal, truncated, fixed, rng):
 def copy_trajectory(batch, **changes):
     fields = {name: getattr(batch, name) for name in (
         "observations", "next_observations", "actions", "rewards", "terminated",
-        "truncated", "episode_start", "actor_ids", "seat_ids", "events", "extras")}
+        "truncated", "episode_start", "actor_ids", "seat_ids", "events", "extras", "version")}
     fields.update(changes)
     return TrajectoryBatch(**fields)
 
@@ -173,6 +175,19 @@ class AdapterChecks(unittest.TestCase):
         adapted = trainer.act(obs, fixed={"jump": 1}, rng=ActorRng("cpu", 41))
         self.assertTrue(torch.equal(expected, adapted.indices))
         self.assertFalse(torch.equal(legacy_after, torch.get_rng_state()))
+
+    def test_ppo_and_legacy_act_reject_malformed_overridden_outputs(self):
+        agent = legacy()
+        obs = scalar_observation([[1, 2, 3]], "cpu")
+        trainer = PPOTrainer(agent=agent, observation_spec=SCALAR, action_spec=ACTIONS,
+                             device="cpu", options=PPOOptions(epochs=1))
+        invalid = ModelOutput({"movement": torch.tensor([[float("nan"), 0, 0]]),
+                               "jump": torch.zeros(1, 2)}, torch.zeros(1))
+        with mock.patch.object(agent, "forward", return_value=invalid):
+            with self.assertRaisesRegex(ValueError, "finite"):
+                agent.act(obs, deterministic=False, fixed={}, rng=ActorRng("cpu", 41))
+            with self.assertRaisesRegex(ValueError, "finite"):
+                trainer.act(obs, fixed={}, rng=ActorRng("cpu", 41))
 
     def test_default_agent_sampler_is_not_the_legacy_host_rng_sequence(self):
         spec = ActionSpec((CategoricalActionSpec("movement", (0, 1, 2)),))
@@ -341,6 +356,143 @@ class AdapterChecks(unittest.TestCase):
                 for left, right in zip(reference.parameters(), legacy_resumed.parameters()):
                     torch.testing.assert_close(left, right)
 
+    def test_ppo_resident_v2_matches_v1_values_gae_fixed_and_updates(self):
+        registration = trainer_registration("ppo", 1)
+        self.assertTrue(registration.capabilities.host)
+        self.assertTrue(registration.capabilities.resident)
+        for device in self.devices():
+            with self.subTest(device=device):
+                torch.manual_seed(13)
+                host_agent = legacy(device)
+                resident_agent = deepcopy(host_agent)
+                options = PPOOptions(epochs=2, minibatch_size=4, gamma=0.8, gae_lambda=0.7,
+                                     sample_style="resident")
+                host = PPOTrainer(agent=host_agent, observation_spec=SCALAR, action_spec=ACTIONS,
+                                  device=device, options=options)
+                resident = create_trainer("ppo", 1, agent=resident_agent, observation_spec=SCALAR,
+                                          action_spec=ACTIONS, device=device, options=options,
+                                          backend="resident")
+                self.assertEqual(resident.requirements.version, 1)
+                self.assertEqual(resident.resident_requirements.version, 2)
+                self.assertEqual(resident.resident_requirements.extras, resident.requirements.extras)
+                self.assertEqual(resident.resident_requirements.observation_fields,
+                                 resident.requirements.observation_fields)
+                self.assertEqual(resident.resident_requirements.next_observation_fields, frozenset())
+                self.assertEqual(resident.resident_requirements.post_step_extras, frozenset({"ppo_next_value"}))
+                current = [scalar_observation(v, device) for v in (
+                    [[1, 0, 0], [0, 1, 0]], [[2, 0, 0], [0, 2, 0]], [[3, 0, 0], [0, 3, 0]])]
+                following = [scalar_observation(v, device) for v in (
+                    [[2, 0, 0], [0, 2, 0]], [[10, 0, 0], [0, 10, 0]], [[4, 0, 0], [0, 4, 0]])]
+                fixed = {"jump": 1}
+                batch = trajectory(host, current, following,
+                                   [[False, False], [True, False], [False, True]],
+                                   [[False, False], [False, True], [False, True]],
+                                   fixed, ActorRng(device, 11))
+                values = []
+                with mock.patch.object(torch.Tensor, "item", side_effect=AssertionError("host extraction")), \
+                     mock.patch.object(torch.Tensor, "cpu", side_effect=AssertionError("host transfer")), \
+                     mock.patch.object(torch.Tensor, "numpy", side_effect=AssertionError("host transfer")), \
+                     mock.patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host synchronization")):
+                    resident.act(current[0], fixed=fixed, rng=ActorRng(device, 11))
+                    for step, next_obs in enumerate(following):
+                        action = ActionBatch(ACTIONS, batch.actions.indices[step], fixed=fixed)
+                        output = resident.post_step(next_obs, actions=action, fixed=fixed)
+                        self.assertEqual(set(output), {"ppo_next_value"})
+                        self.assertFalse(output["ppo_next_value"].requires_grad)
+                        values.append(output["ppo_next_value"].clone())
+                next_values = torch.stack(values)
+                with torch.no_grad():
+                    _, reference_values = host_agent.legacy(batch.next_observations.scalar.flatten(0, 1))
+                torch.testing.assert_close(next_values, reference_values.reshape(3, 2))
+                v2 = copy_trajectory(batch, version=2, next_observations=None,
+                                     extras={**batch.extras, "ppo_next_value": next_values})
+                rollouts = []
+                gaes = []
+                for trainer, rollout_batch in ((host, batch), (resident, v2)):
+                    torch.manual_seed(99)
+                    if device == "cuda":
+                        torch.cuda.manual_seed(99)
+                    with mock.patch("simulator.training.ppo_adapter.compute_gae", wraps=compute_gae) as gae, \
+                         mock.patch("simulator.training.ppo_adapter.optimize", wraps=optimize) as opt:
+                        stats = trainer.update(rollout_batch)
+                    gaes.append(gae.call_args.args[2].clone())
+                    rollouts.append((opt.call_args.args[2], stats))
+                torch.testing.assert_close(gaes[0], gaes[1])
+                host_rollout, host_stats = rollouts[0]
+                resident_rollout, resident_stats = rollouts[1]
+                for name in ("values", "advantages", "returns", "actions", "log_probs"):
+                    torch.testing.assert_close(host_rollout[name], resident_rollout[name])
+                self.assertEqual(host_rollout["fixed_actions"], fixed)
+                self.assertEqual(resident_rollout["fixed_actions"], fixed)
+                for key in host_stats:
+                    self.assertAlmostEqual(host_stats[key], resident_stats[key], places=5)
+                for host_param, resident_param in zip(host_agent.parameters(), resident_agent.parameters(), strict=True):
+                    torch.testing.assert_close(host_param, resident_param)
+                    torch.testing.assert_close(host_param.grad, resident_param.grad)
+                self.assertEqual(host.state_dict().keys(), resident.state_dict().keys())
+
+    def test_ppo_host_act_avoids_scalar_extraction(self):
+        for device in self.devices():
+            with self.subTest(device=device):
+                agent = legacy(device)
+                trainer = PPOTrainer(agent=agent, observation_spec=SCALAR, action_spec=ACTIONS,
+                                     device=device, options=PPOOptions(sample_style="host"))
+                obs = scalar_observation([[1, 2, 3], [3, 2, 1]], device)
+                with mock.patch.object(torch.Tensor, "item", side_effect=AssertionError("host extraction")), \
+                     mock.patch.object(torch.Tensor, "cpu", side_effect=AssertionError("host transfer")), \
+                     mock.patch.object(torch.Tensor, "numpy", side_effect=AssertionError("host transfer")), \
+                     mock.patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host synchronization")):
+                    trainer.act(obs, fixed={"jump": 1}, rng=ActorRng(device, 11))
+
+    def test_ppo_v2_rejects_missing_or_invalid_next_values(self):
+        agent = legacy()
+        trainer = PPOTrainer(agent=agent, observation_spec=SCALAR, action_spec=ACTIONS, device="cpu",
+                             options=PPOOptions(epochs=1))
+        obs = [scalar_observation([[1, 0, 0], [0, 1, 0]], "cpu")] * 3
+        batch = trajectory(trainer, obs, obs, [[False] * 2] * 3, [[False] * 2] * 3,
+                           {"jump": 0}, ActorRng("cpu", 2))
+        v2 = copy_trajectory(batch, version=2, next_observations=None)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            trainer.update(v2)
+        for invalid in (torch.zeros(3, 2, dtype=torch.int64), torch.zeros(3, 2, 1)):
+            with self.subTest(invalid=invalid.shape), self.assertRaisesRegex(ValueError, "ppo_next_value"):
+                trainer.update(copy_trajectory(v2, extras={**v2.extras, "ppo_next_value": invalid}))
+        values = torch.zeros(3, 2)
+        valid = copy_trajectory(v2, extras={**v2.extras, "ppo_next_value": values})
+        values[0, 0] = float("nan")
+        with self.assertRaisesRegex(ValueError, "ppo_next_value.*finite"):
+            trainer.update(valid)
+        action = ActionBatch(ACTIONS, batch.actions.indices[0], fixed={"jump": 0})
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            trainer.post_step(obs[0], actions=action, fixed={"jump": 1})
+        with self.assertRaisesRegex(ValueError, "trajectory"):
+            trainer.update(None)
+        # A v1 batch cannot substitute a post-step value for full next observations.
+        with self.assertRaisesRegex(ValueError, "pre-reset"):
+            copy_trajectory(batch, next_observations=None,
+                            extras={**batch.extras, "ppo_next_value": torch.zeros(3, 2)})
+
+    def test_ppo_v2_accepts_partial_structured_next_observations(self):
+        torch.manual_seed(8)
+        agent = create_agent("spatial_voxel", 1, observation_spec=TOY_OBSERVATIONS,
+                             action_spec=TOY_ACTIONS, options=VoxelOptions(channels=2, hidden_dim=8))
+        trainer = create_trainer("ppo", 1, agent=agent, observation_spec=TOY_OBSERVATIONS,
+                                 action_spec=TOY_ACTIONS, device="cpu",
+                                 options=PPOOptions(epochs=1, minibatch_size=8, sample_style="resident"))
+        batch = collect_toy(ToyCounterWorld("cpu"), trainer, ActorRng("cpu", 18), 4)
+        next_values = []
+        for step in range(batch.observations.batch_shape[0]):
+            final = ObservationBatch(TOY_OBSERVATIONS,
+                                     {name: value[step] for name, value in batch.next_observations.fields.items()})
+            action = ActionBatch(TOY_ACTIONS, batch.actions.indices[step], fixed={"jump": 0})
+            next_values.append(trainer.post_step(final, actions=action, fixed={"jump": 0})["ppo_next_value"])
+        partial_spec = ObservationSpec((TOY_OBSERVATIONS.fields[0],))
+        partial = ObservationBatch(partial_spec, {"scalar": batch.next_observations.scalar}, batch_ndim=2)
+        resident = copy_trajectory(batch, version=2, next_observations=partial,
+                                   extras={**batch.extras, "ppo_next_value": torch.stack(next_values)})
+        trainer.update(resident)
+        self.assertEqual(trainer.updates, 1)
+
     def test_one_step_targets_bootstrap_real_truncation_not_termination(self):
         class SimpleAgent(Agent):
             def __init__(self):
@@ -493,6 +645,8 @@ class AdapterChecks(unittest.TestCase):
         partial_next = ObservationBatch(partial_spec, {"scalar": toy.next_observations.scalar}, batch_ndim=2)
         with self.assertRaisesRegex(ValueError, "missing"):
             example_trainer.update(copy_trajectory(toy, next_observations=partial_next))
+        with self.assertRaisesRegex(ValueError, "version"):
+            example_trainer.update(copy_trajectory(toy, version=2))
 
 
 if __name__ == "__main__":

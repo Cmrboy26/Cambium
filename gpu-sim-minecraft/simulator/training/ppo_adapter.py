@@ -1,4 +1,4 @@
-"""Standalone legacy model and PPO trainer adapters for the v1 agent API."""
+"""Standalone legacy model and PPO trainer adapters for the agent API."""
 
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Mapping
@@ -7,8 +7,8 @@ import torch
 from torch import nn
 
 from simulator.training.agent_api import (
-    ActionBatch, ActorRng, Agent, CollectionRequirements, ModelOutput,
-    ObservationBatch, Trainer, register_trainer, validate_agent_parameters,
+    ActionBatch, ActorRng, Agent, Capabilities, CollectionRequirements, ModelOutput,
+    ObservationBatch, Trainer, _finite, register_trainer, validate_actions, validate_agent_parameters,
 )
 from simulator.training.model_options import resolve_options
 from simulator.training.ppo import compute_gae, optimize
@@ -18,10 +18,9 @@ from simulator.training.trainer_support import (
 )
 
 
-def _sample(output, spec, obs, fixed, rng, *, deterministic, style):
+def _sample_validated(output, spec, obs, fixed, rng, *, deterministic, style):
     if not isinstance(rng, ActorRng) or rng.device != obs.device:
         raise ValueError("Actor RNG must match the observation device")
-    output.validate(spec, obs.batch_shape, obs.device, require_logits=True, require_value=True)
     # Validate fixed metadata before drawing any random numbers.
     if not isinstance(fixed, Mapping):
         raise ValueError("Fixed actions must be a mapping")
@@ -37,7 +36,9 @@ def _sample(output, spec, obs, fixed, rng, *, deterministic, style):
         if head.name in controls:
             action = torch.full(obs.batch_shape, controls[head.name], dtype=torch.long, device=obs.device)
         else:
-            distribution = torch.distributions.Categorical(logits=logits)
+            # Logits were already checked; Categorical's Python validation synchronizes CUDA.
+            distribution = (torch.distributions.Categorical(logits=logits, validate_args=False)
+                            if style == "host" else None)
             if deterministic:
                 action = logits.argmax(dim=-1)
             elif style == "host":
@@ -78,8 +79,10 @@ class LegacyAgent(Agent):
     def act(self, obs, *, deterministic, fixed, rng):
         if type(deterministic) is not bool:
             raise ValueError("deterministic must be a boolean")
-        return _sample(self(obs), self.action_spec, obs, fixed, rng,
-                       deterministic=deterministic, style=self.sample_style)[0]
+        output = self(obs)
+        output.validate(self.action_spec, obs.batch_shape, obs.device, require_logits=True, require_value=True)
+        return _sample_validated(output, self.action_spec, obs, fixed, rng,
+                                 deterministic=deterministic, style=self.sample_style)[0]
 
     def state_dict(self, *args, **kwargs):
         return self.legacy.state_dict(*args, **kwargs)
@@ -121,7 +124,13 @@ class _OptimizeModel(nn.Module):
 
 
 class PPOTrainer(Trainer):
-    """PPO over shared transitions; collector supplies acting extras and real next observations."""
+    """PPO over shared transitions using host v1 or resident v2 collection.
+
+    Resident collection is opt-in and uses one batched ActorRng stream: actors
+    are not isolated and changing batch order changes their random draws. Host
+    collection retains its existing per-actor streams. A resident runtime must
+    require explicit ``PPOOptions(sample_style="resident")``.
+    """
 
     def __init__(self, *, agent, observation_spec, action_spec, device, options):
         if not isinstance(options, PPOOptions):
@@ -141,28 +150,46 @@ class PPOTrainer(Trainer):
             extras=frozenset(("ppo_log_prob", "ppo_value", "ppo_fixed")),
             observation_fields=frozenset(field.name for field in observation_spec.fields),
             next_observation_fields=frozenset(field.name for field in observation_spec.fields))
+        self.resident_requirements = CollectionRequirements(
+            extras=self.requirements.extras, observation_fields=self.requirements.observation_fields,
+            version=2, post_step_extras=frozenset(("ppo_next_value",)))
 
     @torch.no_grad()
     def act(self, obs, *, fixed, rng):
         if obs.spec != self.agent.observation_spec or obs.device != self.device or len(obs.batch_shape) != 1:
             raise ValueError("PPO acting observations are incompatible")
         output = checked_output(self.agent, obs)
-        actions, log_prob = _sample(output, self.agent.action_spec, obs, fixed, rng,
-                                    deterministic=False, style=self.options.sample_style)
+        actions, log_prob = _sample_validated(output, self.agent.action_spec, obs, fixed, rng,
+                                              deterministic=False, style=self.options.sample_style)
         return action_with_extras(actions, {"ppo_log_prob": log_prob, "ppo_value": output.value,
                                            "ppo_fixed": fixed_mask(actions, fixed)}, fixed)
 
+    @torch.no_grad()
+    def post_step(self, obs, *, actions, fixed):
+        if (not isinstance(obs, ObservationBatch) or obs.spec != self.agent.observation_spec
+                or obs.device != self.device or len(obs.batch_shape) != 1):
+            raise ValueError("PPO post-step observations are incompatible")
+        validate_actions(actions, obs, self.agent.action_spec, fixed=fixed)
+        return {"ppo_next_value": checked_output(self.agent, obs).value}
+
     def update(self, batch):
-        require_trajectory(batch, self.agent, self.device, self.requirements)
+        requirements = self.resident_requirements if getattr(batch, "version", None) == 2 else self.requirements
+        require_trajectory(batch, self.agent, self.device, requirements)
         shape = batch.observations.batch_shape
-        for name in ("ppo_log_prob", "ppo_value"):
+        names = ("ppo_log_prob", "ppo_value", "ppo_next_value") if batch.version == 2 else (
+            "ppo_log_prob", "ppo_value")
+        for name in names:
             tensor = batch.extras[name]
             if tensor.shape != shape or not tensor.is_floating_point():
                 raise ValueError(f"{name} must be a floating [T,B] tensor")
+            _finite(tensor, name)
         controls = fixed_controls(batch, "ppo_fixed")
         with torch.no_grad():
-            next_output = checked_output(self.agent, flatten_observations(batch.next_observations))
-            next_values = next_output.value.reshape(shape)
+            if batch.version == 1:
+                next_output = checked_output(self.agent, flatten_observations(batch.next_observations))
+                next_values = next_output.value.reshape(shape)
+            else:
+                next_values = batch.extras["ppo_next_value"].detach()
             old_values = batch.extras["ppo_value"].detach()
             advantages, returns = compute_gae(
                 batch.rewards, old_values, next_values, batch.terminated, batch.truncated,
@@ -200,4 +227,5 @@ class PPOTrainer(Trainer):
         validate_agent_parameters(self.agent)
 
 
-register_trainer("ppo", 1, PPOTrainer, options_type=PPOOptions)
+register_trainer("ppo", 1, PPOTrainer, options_type=PPOOptions,
+                 capabilities=Capabilities(host=True, resident=True))

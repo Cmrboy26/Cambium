@@ -34,6 +34,250 @@ class SubmissionFormTests(unittest.TestCase):
                 "START_STAGE": "", "DEPENDENCY": "none",
                 **{key: str(LEARNER_DEFAULTS[name]) for key, name in LEARNER_FIELDS.items()}}
 
+    def test_resident_eligibility_uses_resolved_trusted_plugin_options(self):
+        from dataclasses import asdict, replace
+        from simulator.training import agent_api, models, ppo_adapter, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import backend_status, normalize, resident_reason
+
+        @dataclass
+        class Options:
+            pass
+
+        @dataclass
+        class TrainerOptions:
+            rate: float = 1.0
+
+        def plugin_reason(architecture, algorithm, options):
+            name, version = architecture["name"], architecture["model_version"]
+            if (name, version) in models.MODEL_REGISTRY and (name, version) not in (
+                    ("bridge_voxel", 1), ("scalar_mlp", 1)):
+                return f"Legacy model {name!r} does not declare resident capabilities"
+            if name not in ("scalar_mlp", "bridge_voxel"):
+                if not agent_api.agent_registration(name, version).capabilities.resident:
+                    return "agent does not support resident"
+            if not agent_api.trainer_registration(algorithm["name"], algorithm["algorithm_version"]).capabilities.resident:
+                return "trainer does not support resident"
+            if algorithm["name"] == "ppo" and options.sample_style != "resident":
+                return "sample_style must be resident"
+            return None
+
+        capable = agent_api.Capabilities(resident=True)
+        ppo = agent_api.trainer_registration("ppo", 1)
+        with patch.dict(agent_api._AGENTS), patch.dict(agent_api._TRAINERS), patch.dict(models.MODEL_REGISTRY), \
+                patch.object(research, "resident_unsupported", return_value=None) as native, \
+                patch.object(research, "resident_plugin_unsupported", side_effect=plugin_reason, create=True) as plugin:
+            agent_api._TRAINERS[("ppo", 1)] = replace(ppo, capabilities=capable)
+            agent_api.register_agent("rosie_resident_agent", 1, lambda **kwargs: None,
+                                     options_type=Options, capabilities=capable)
+            agent_api.register_agent("rosie_host_agent", 1, lambda **kwargs: None, options_type=Options)
+            agent_api.register_trainer("rosie_resident_trainer", 1, lambda **kwargs: None,
+                                       options_type=TrainerOptions, capabilities=capable)
+            agent_api.register_trainer("rosie_host_trainer", 1, lambda **kwargs: None,
+                                       options_type=TrainerOptions)
+            model = {"format": "minecraft_sim_model", "version": 1, "name": "rosie_resident_agent",
+                     "model_version": 1, "options": {}}
+            plan = {"learner": dict(LEARNER_DEFAULTS), "model": model}
+
+            self.assertIsNone(resident_reason(plan, modules=(), trainer_name="rosie_resident_trainer"))
+            self.assertEqual(plugin.call_args.args[0], model)
+            self.assertIsInstance(plugin.call_args.args[2], TrainerOptions)
+            host_model = {**plan, "model": {**model, "name": "rosie_host_agent"}}
+            self.assertIn("agent", resident_reason(host_model, modules=(), trainer_name="rosie_resident_trainer"))
+            self.assertIn("trainer", resident_reason(plan, modules=(), trainer_name="rosie_host_trainer"))
+            self.assertIn("trainer", resident_reason(plan, trainer_name="rosie_host_trainer"))
+
+            reason = resident_reason(plan, modules=())
+            self.assertIn("sample_style", reason)
+            self.assertIn("Auto will use host", backend_status("auto", reason))
+            with self.assertRaisesRegex(ValueError, "sample_style"):
+                normalize({**self.values(), "ROLLOUT_BACKEND": "cuda-resident"}, unsupported=reason)
+            self.assertEqual(normalize({**self.values(), "ROLLOUT_BACKEND": "host"}, unsupported=reason)[0]
+                             ["ROLLOUT_BACKEND"], "host")
+            self.assertIsNone(resident_reason(plan, modules=(), trainer_options={"sample_style": "resident"}))
+            algorithm = {"format": "minecraft_sim_algorithm", "version": 1, "name": "ppo",
+                         "algorithm_version": 1, "options": {"sample_style": "resident"}}
+            authored = {**plan, "algorithm": algorithm}
+            self.assertIsNone(resident_reason(authored, modules=()))
+            self.assertIn("sample_style", resident_reason(authored, modules=(), trainer_options={"sample_style": "host"}))
+            saved = {"name": "ppo", "version": 1,
+                     "options": asdict(ppo_adapter.PPOOptions(sample_style="resident"))}
+            self.assertIsNone(resident_reason(plan, modules=(), saved_identity=saved))
+            with self.assertRaisesRegex(ValueError, "differ from checkpoint"):
+                resident_reason(plan, modules=(), saved_identity=saved, trainer_options={"sample_style": "host"})
+
+            legacy = {"learner": dict(LEARNER_DEFAULTS)}
+            self.assertIsNone(resident_reason(legacy, modules=(), trainer_name="rosie_resident_trainer"))
+            bridge_legacy = {**legacy, "model": {**model, "name": "bridge_voxel"}}
+            self.assertIsNone(resident_reason(bridge_legacy, modules=(), trainer_name="rosie_resident_trainer"))
+            models.register_model("rosie_legacy_custom", 1, lambda **kwargs: None)
+            custom_legacy = {**legacy, "model": {**model, "name": "rosie_legacy_custom"}}
+            self.assertIn("does not declare resident capabilities",
+                          resident_reason(custom_legacy, modules=(), trainer_name="rosie_resident_trainer"))
+            plugin.reset_mock()
+            self.assertIsNone(resident_reason(legacy, modules=()))
+            plugin.assert_not_called()
+            native.return_value = "multiple arenas"
+            self.assertEqual(resident_reason(plan, modules=(), trainer_name="rosie_resident_trainer"), "multiple arenas")
+            self.assertIn("multiple arenas", backend_status("auto", "multiple arenas"))
+
+    def test_resident_eligibility_requires_trusted_registration(self):
+        from simulator.training import agent_api, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import resident_reason
+
+        legacy = {"learner": dict(LEARNER_DEFAULTS)}
+        model = {"format": "minecraft_sim_model", "version": 1, "name": "rosie_missing_agent",
+                 "model_version": 1, "options": {}}
+        with patch.object(research, "resident_unsupported", return_value=None), \
+                patch("simulator.training.models.importlib.import_module") as importer:
+            with self.assertRaisesRegex(ValueError, "explicitly trust"):
+                resident_reason({**legacy, "model": model}, modules=())
+            with self.assertRaisesRegex(ValueError, "Not registered"):
+                resident_reason(legacy, modules=(), trainer_name="rosie_missing_trainer")
+            with self.assertRaisesRegex(ValueError, "identity and options"):
+                resident_reason(legacy, True, modules=())
+            importer.assert_not_called()
+            self.assertIsNone(resident_reason(legacy))
+            self.assertIn("identity and options are required", resident_reason(legacy, True))
+
+    def test_resident_eligibility_loads_only_explicitly_trusted_modules(self):
+        from simulator.training import agent_api, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import resident_reason
+
+        @dataclass
+        class Options:
+            pass
+
+        model = {"format": "minecraft_sim_model", "version": 1, "name": "rosie_trusted_agent",
+                 "model_version": 1, "options": {}}
+        plan = {"learner": dict(LEARNER_DEFAULTS), "model": model}
+
+        def import_plugin(name):
+            capabilities = agent_api.Capabilities(resident=True)
+            if name == "trusted.rosie_agent":
+                agent_api.register_agent("rosie_trusted_agent", 1, lambda **kwargs: None,
+                                         options_type=Options, capabilities=capabilities)
+            elif name == "trusted.rosie_trainer":
+                agent_api.register_trainer("rosie_trusted_trainer", 1, lambda **kwargs: None,
+                                           options_type=Options, capabilities=capabilities)
+            elif name == "trusted.rosie_joint":
+                agent_api.register_agent("rosie_joint_agent", 1, lambda **kwargs: None,
+                                         options_type=Options, capabilities=capabilities)
+                agent_api.register_trainer("rosie_joint_trainer", 1, lambda **kwargs: None,
+                                           options_type=Options, capabilities=capabilities)
+            else:
+                raise AssertionError(name)
+
+        with patch.dict(agent_api._AGENTS), patch.dict(agent_api._TRAINERS), \
+                patch.object(research, "resident_unsupported", return_value=None), \
+                patch.object(research, "resident_plugin_unsupported", return_value=None, create=True), \
+                patch("simulator.training.models.importlib.import_module", side_effect=import_plugin) as importer:
+            with self.assertRaisesRegex(ValueError, "explicitly trust"):
+                resident_reason(plan, modules=(), trainer_name="rosie_trusted_trainer")
+            importer.assert_not_called()
+            self.assertIsNone(resident_reason(
+                plan, modules=("trusted.rosie_agent",), trainer_modules=("trusted.rosie_trainer",),
+                trainer_name="rosie_trusted_trainer"))
+            self.assertEqual([call.args[0] for call in importer.call_args_list],
+                             ["trusted.rosie_trainer", "trusted.rosie_agent"])
+            joint = {**plan, "model": {**model, "name": "rosie_joint_agent"}}
+            self.assertIsNone(resident_reason(
+                joint, modules=(), trainer_modules=("trusted.rosie_joint",), trainer_name="rosie_joint_trainer"))
+
+    def test_form_main_resolves_cli_and_saved_trainer_identity(self):
+        from dataclasses import asdict, replace
+        from simulator.training import agent_api, ppo_adapter, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import main
+
+        plan = {"stages": [{"advance": {"updates": 1}, "scenario": {}}],
+                "learner": dict(LEARNER_DEFAULTS)}
+        saved = {"name": "ppo", "version": 1,
+                 "options": asdict(ppo_adapter.PPOOptions(sample_style="resident"))}
+        ppo = agent_api.trainer_registration("ppo", 1)
+        with patch.dict(agent_api._TRAINERS), \
+                patch.object(research, "resident_unsupported", return_value=None), \
+                patch.object(research, "resident_plugin_unsupported", return_value=None, create=True) as plugin, \
+                patch("simulator.training.models.load_trusted_models") as loader, \
+                patch("simulator.training.submit_form.load_plan", return_value=plan), \
+                patch("simulator.training.submit_form.resume_trainer_identity", return_value=saved), \
+                patch("simulator.training.submit_form.resume_details", return_value=(
+                    {"world_count": 16, "rollout_steps": 128, "rollout_backend": "cuda-resident"}, {})), \
+                patch("simulator.training.submit_form.SubmissionForm") as form, \
+                contextlib.redirect_stdout(io.StringIO()):
+            agent_api._TRAINERS[("ppo", 1)] = replace(ppo, capabilities=agent_api.Capabilities(resident=True))
+            form.return_value.run.return_value = (self.values(), {})
+            self.assertEqual(main(["--plan", "plan.json", "--recommend-backend", "--resume-default", "resume.pt",
+                                   "--registered-trainer",
+                                   "--trusted-trainer-module", "trusted.trainer", "--trainer", "ppo",
+                                   "--trainer-options", '{"sample_style":"resident"}']), 0)
+            self.assertEqual(form.call_args.args[0]["ROLLOUT_BACKEND"], "cuda-resident")
+            self.assertEqual(form.call_args.args[0]["REPLAY"], "0")
+            self.assertIsNone(form.call_args.kwargs["unsupported"])
+            self.assertFalse(form.call_args.kwargs["registered_trainer"])
+            self.assertEqual(plugin.call_args.args[2].sample_style, "resident")
+            loader.assert_any_call(["trusted.trainer"])
+
+    def test_form_refreshes_eligibility_for_edited_resume_identity(self):
+        from dataclasses import asdict, replace
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training import agent_api, ppo_adapter, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import SubmissionForm, backend_status, model_configuration
+
+        @dataclass
+        class Options:
+            pass
+
+        def reason(_architecture, _algorithm, options):
+            return None if options.sample_style == "resident" else "sample_style must be resident"
+
+        ppo = agent_api.trainer_registration("ppo", 1)
+        with patch.dict(agent_api._AGENTS), patch.dict(agent_api._TRAINERS), \
+                patch.object(research, "resident_unsupported", return_value=None), \
+                patch.object(research, "resident_plugin_unsupported", side_effect=reason, create=True), \
+                patch("simulator.training.submit_form.check_model_resume"), \
+                patch("simulator.training.submit_form.validate_checkpoints"), \
+                patch("simulator.training.submit_form.resume_trainer_identity") as identity:
+            agent_api._TRAINERS[("ppo", 1)] = replace(ppo, capabilities=agent_api.Capabilities(resident=True))
+            agent_api.register_agent("rosie_resume_agent", 1, lambda **kwargs: None, options_type=Options,
+                                     capabilities=agent_api.Capabilities(resident=True))
+            plan = {"learner": dict(LEARNER_DEFAULTS), "model": {
+                "format": "minecraft_sim_model", "version": 1, "name": "rosie_resume_agent",
+                "model_version": 1, "options": {}}}
+            _, schema = model_configuration(plan)
+            identity.side_effect = lambda path: {"name": "ppo", "version": 1, "options": asdict(
+                ppo_adapter.PPOOptions(sample_style="resident" if path == "resident.pt" else "host"))} if path else None
+            form = SubmissionForm({**self.values(), "ROLLOUT_BACKEND": "cuda-resident"}, output=DummyOutput(),
+                                  plan=plan, model_schema=schema, modules=(), algorithm_kwargs={})
+            form.application.exit = unittest.mock.Mock()
+            form.fields["RESUME"].buffer.text = "host.pt"
+            self.assertIn("sample_style", form.unsupported)
+            self.assertIn("Auto will use host", backend_status("auto", form.unsupported))
+            form.submit.handler()
+            self.assertIn("sample_style", form.error.text)
+            form.application.exit.assert_not_called()
+            form.fields["RESUME"].buffer.text = "resident.pt"
+            self.assertIsNone(form.unsupported)
+            loads = identity.call_count
+            form.fields["GAMMA"].buffer.text = "0.95"
+            self.assertEqual(identity.call_count, loads)
+            saved_identity = identity.side_effect
+            identity.side_effect = lambda path: saved_identity("host.pt")
+            form.submit.handler()
+            self.assertIn("sample_style", form.error.text)
+            form.application.exit.assert_not_called()
+            identity.side_effect = saved_identity
+            form.fields["PROFILE_EVERY"].buffer.text = "1"
+            form.submit.handler()
+            self.assertIn("profiling disabled", form.error.text)
+            form.application.exit.assert_not_called()
+            form.fields["PROFILE_EVERY"].buffer.text = "0"
+            form.submit.handler()
+            form.application.exit.assert_called_once()
+
     def test_plan_picker_filters_paths_and_selects_with_keys(self):
         from prompt_toolkit.input.defaults import create_pipe_input
         from prompt_toolkit.output import DummyOutput
@@ -981,7 +1225,7 @@ register_trainer("custom", 1, lambda **kwargs: None, options_type=TrainerOptions
         self.assertIn("profiling disabled", refused.stderr)
         resident = self.launch(extra_arguments=(*flags, "--rollout-backend", "cuda-resident"))
         self.assertNotEqual(resident.returncode, 0)
-        self.assertIn("registered trainers currently require host", resident.stdout + resident.stderr)
+        self.assertIn("does not support resident", resident.stdout + resident.stderr)
         shared = self.launch(extra_arguments=flags, shared_gpu=True)
         self.assertNotEqual(shared.returncode, 0)
         self.assertIn("does not yet support", shared.stderr)
@@ -1050,6 +1294,22 @@ register_trainer("setup_trainer", 1, lambda **kwargs: None, options_type=Options
         self.assertIn("Auto will use host", result.stdout)
         self.assertIn("SIM_REPLAY_EVERY=0", result.stdout)
 
+    def test_registered_resident_resume_uses_saved_trainer_options(self):
+        import torch
+        from dataclasses import asdict
+        from simulator.training.ppo_adapter import PPOOptions
+
+        checkpoint = self.root / "resident-trainer.pt"
+        torch.save({"format": "minecraft_sim_agent_training", "version": 1,
+                    "research": {"world_count": 16, "rollout_steps": 128, "rollout_backend": "cuda-resident"},
+                    "metadata": {"hidden_dim": 512},
+                    "trainer_identity": {"name": "ppo", "version": 1,
+                                         "options": asdict(PPOOptions(sample_style="resident"))}}, checkpoint)
+        result = self.launch(resume=checkpoint, extra_arguments=("--rollout-backend", "cuda-resident"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SIM_ROLLOUT_BACKEND=cuda-resident", result.stdout)
+        self.assertIn('"sample_style": "resident"', result.stdout)
+
     def test_explicit_legacy_hidden_width_overrides_plan(self):
         result = self.launch(extra_arguments=("--hidden-dim", "384"))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1090,6 +1350,32 @@ register_trainer("setup_trainer", 1, lambda **kwargs: None, options_type=Options
         self.assertIn("Auto will use host", automatic.stdout)
         self.assertIn("SIM_ROLLOUT_BACKEND=auto", automatic.stdout)
 
+    def test_registered_ppo_resident_submission_and_fallback(self):
+        resident = ("--trainer", "ppo", "--trainer-options", '{"sample_style":"resident"}')
+        for local in (False, True):
+            with self.subTest(local=local):
+                result = self.launch(local=local, extra_arguments=(*resident, "--rollout-backend", "cuda-resident"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("SIM_ROLLOUT_BACKEND=cuda-resident", result.stdout)
+                self.assertIn("--trainer-options", result.stdout)
+        incompatible = ("--trainer", "ppo")
+        forced = self.launch(extra_arguments=(*incompatible, "--rollout-backend", "cuda-resident"))
+        self.assertNotEqual(forced.returncode, 0)
+        self.assertIn("sample_style", forced.stdout + forced.stderr)
+        automatic = self.launch(extra_arguments=(*incompatible, "--rollout-backend", "auto"))
+        self.assertEqual(automatic.returncode, 0, automatic.stderr)
+        self.assertIn("Auto will use host", automatic.stdout)
+
+    def test_registered_trainer_accepts_initialization_checkpoint(self):
+        checkpoint = self.root / "prior.pt"
+        checkpoint.write_bytes(b"snapshot")
+        result = self.launch(initialize=checkpoint, extra_arguments=("--trainer", "ppo"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = next(shlex.split(line) for line in result.stdout.splitlines()
+                       if line.lstrip().startswith("sbatch --parsable"))
+        export = next(arg for arg in command if arg.startswith("--export="))
+        self.assertIn(f"SIM_INITIALIZE={checkpoint}", export)
+
     def test_local_dry_run_exports_stage_checkpoint_and_cadence(self):
         checkpoint = self.root / "prior-run" / "snapshots" / "aim-1.pt"
         checkpoint.parent.mkdir(parents=True)
@@ -1106,9 +1392,12 @@ register_trainer("setup_trainer", 1, lambda **kwargs: None, options_type=Options
         self.assertEqual(settings["SIM_PROFILE_EVERY"], "10")
 
     def test_resume_checkpoint_reaches_rosie_and_local_launchers(self):
+        import torch
+
         checkpoint = self.root / "prior-run" / "latest.pt"
         checkpoint.parent.mkdir(parents=True)
-        checkpoint.write_bytes(b"checkpoint")
+        torch.save({"format": "minecraft_sim_ppo", "version": 1,
+                    "metadata": {"hidden_dim": 512}}, checkpoint)
         rosie = self.launch(resume=checkpoint, profile_every=25)
         self.assertEqual(rosie.returncode, 0, rosie.stderr)
         command = next(shlex.split(line) for line in rosie.stdout.splitlines()

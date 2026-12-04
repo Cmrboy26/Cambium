@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from collections import deque
+from collections.abc import Mapping
 from copy import Error as CopyError, deepcopy
 from datetime import datetime
 import hashlib
@@ -160,13 +161,43 @@ def resident_unsupported(plan, device):
                 return f"Stage {stage['name']!r} has per-episode {component} sampling"
         for entry in stage["opponents"]:
             definition = plan["opponents"][entry["id"]]
-            supported = (definition["type"] == "self_play" or
+            supported = (definition["type"] in ("self_play", "checkpoint", "frozen_self_play") or
                          definition["type"] == "scripted" and definition.get("controller") == "stationary_target")
             if bridge:
-                supported = (supported or definition["type"] in ("checkpoint", "frozen_self_play") or
-                             definition["type"] == "scripted" and definition.get("controller") == "bridge_fixed_lane")
+                supported = (supported or definition["type"] == "scripted"
+                             and definition.get("controller") == "bridge_fixed_lane")
             if not supported:
                 return f"Stage {stage['name']!r} has unsupported opponent {entry['id']!r}"
+    return None
+
+
+def resident_plugin_unsupported(architecture, algorithm, trainer_options):
+    from simulator.training.agent_api import agent_registration, trainer_registration
+    from simulator.training.models import MODEL_REGISTRY
+
+    identity = (architecture["name"], architecture["model_version"])
+    if identity in MODEL_REGISTRY and identity not in (("bridge_voxel", 1), ("scalar_mlp", 1)):
+        return f"Legacy model {identity[0]!r} does not declare resident capabilities"
+    if identity not in MODEL_REGISTRY and not agent_registration(*identity).capabilities.resident:
+        return f"Registered agent {identity[0]!r} does not support resident collection"
+    if not trainer_registration(algorithm["name"], algorithm["algorithm_version"]).capabilities.resident:
+        return f"Registered trainer {algorithm['name']!r} does not support resident collection"
+    if algorithm["name"] == "ppo" and algorithm["algorithm_version"] == 1 and trainer_options.sample_style != "resident":
+        return "Resident PPO requires trainer option sample_style='resident'"
+    return None
+
+
+def resident_opponent_unsupported(pool, stages):
+    from simulator.training.agent_api import agent_registration
+
+    names = {entry["id"] for stage in stages for entry in stage["opponents"]}
+    for name in sorted(names):
+        controller = pool.controllers[name]
+        if not isinstance(controller, CheckpointController) or not isinstance(controller.model, AgentModelAdapter):
+            continue
+        descriptor = model_identity(controller.model)
+        if not agent_registration(descriptor["name"], descriptor["model_version"]).capabilities.resident:
+            return f"Checkpoint opponent {name!r} does not support resident collection"
     return None
 
 
@@ -693,6 +724,9 @@ class ResidentOpponentPool:
     def __init__(self, pool, device, seed):
         if not pool.mixture:
             raise ValueError("Configure the opponent mixture before enabling resident opponents")
+        reason = resident_opponent_unsupported(pool, [{"opponents": pool.mixture}])
+        if reason is not None:
+            raise ValueError(reason)
         self.pool = pool
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
@@ -731,6 +765,12 @@ class ResidentOpponentPool:
         self.seed = seed % 2**63
         self.episodes = torch.zeros(self.count, dtype=torch.long, device=self.device)
         self.learner_rng = torch.Generator(device=self.device).manual_seed((seed + 2) % 2**63)
+        from simulator.training.models import actor_rng_for_generator
+        self.learner_actor_rng = actor_rng_for_generator(self.learner_rng)
+        self.opponent_actor_rngs = {
+            index: actor_rng_for_generator(controller._generator)
+            for index, controller, neutral in self.controllers if neutral is None
+        }
 
     def _uniform(self, stream):
         value = self.indices * 6364136223846793005 + self.episodes * 1442695040888963407
@@ -765,7 +805,14 @@ class ResidentOpponentPool:
                 controller._prune()
                 frozen["snapshots"] = dict(controller.snapshots)
 
-    def act(self, model, observations, action_names, fixed):
+    def _model_actions(self, model, inputs, action_names, fixed, generator, rng, deterministic=False):
+        if not isinstance(model, AgentModelAdapter):
+            return resident_policy_actions(model, inputs, action_names, fixed, generator, deterministic)
+        actions = model.act(inputs, deterministic=deterministic, fixed=fixed, rng=rng)
+        zeros = torch.zeros(actions.shape[0], dtype=torch.float32, device=self.device)
+        return actions, zeros, zeros, torch.ones_like(zeros, dtype=torch.bool)
+
+    def act(self, model, observations, action_names, fixed, *, trainer=None, agent=None):
         slots = self.learner_slots
         if isinstance(observations, dict):
             safe, input_valid = _resident_bridge_observations(model, observations, self.count, self.device)
@@ -777,8 +824,24 @@ class ResidentOpponentPool:
             other = observations[self.indices, 1 - slots]
             other_scalar = other
             input_valid = torch.isfinite(observations).all(dim=(1, 2))
-        learner, log_probs, values, valid = resident_policy_actions(
-            model, current, action_names, fixed, self.learner_rng)
+        action_batch = None
+        if trainer is None:
+            learner, log_probs, values, valid = self._model_actions(
+                model, current, action_names, fixed, self.learner_rng, self.learner_actor_rng)
+        else:
+            from simulator.training.agent_api import ObservationBatch, validate_actions
+            fields = current if isinstance(current, dict) else {"scalar": current}
+            current_batch = ObservationBatch(agent.observation_spec, fields)
+            action_batch = trainer.act(current_batch, fixed=fixed, rng=self.learner_actor_rng)
+            validate_actions(action_batch, current_batch, agent.action_spec, fixed=fixed)
+            learner = action_batch.indices
+            log_probs = action_batch.extras.get("ppo_log_prob")
+            values = action_batch.extras.get("ppo_value")
+            if log_probs is None:
+                log_probs = torch.zeros(self.count, device=self.device)
+            if values is None:
+                values = torch.zeros(self.count, device=self.device)
+            valid = torch.ones(self.count, dtype=torch.bool, device=self.device)
         valid = valid & input_valid
         opponent = torch.zeros_like(learner)
         for index, controller, neutral in self.controllers:
@@ -793,22 +856,25 @@ class ResidentOpponentPool:
                 for update, (snapshot, snapshot_fixed) in frozen["snapshots"].items():
                     assigned = selected & (frozen["updates"] == update)
                     matched |= assigned
-                    snapshot_actions, _, _, opponent_valid = resident_policy_actions(
-                        snapshot, other, action_names, snapshot_fixed, controller._generator, controller.deterministic)
+                    snapshot_actions, _, _, opponent_valid = self._model_actions(
+                        snapshot, other, action_names, snapshot_fixed, controller._generator,
+                        self.opponent_actor_rngs[index], controller.deterministic)
                     actions = torch.where(assigned.unsqueeze(-1), snapshot_actions, actions)
                     valid = valid & (~assigned | opponent_valid)
                 valid = valid & (~selected | matched)
             elif neutral is None:
-                actions, _, _, opponent_valid = resident_policy_actions(
+                actions, _, _, opponent_valid = self._model_actions(
                     controller.model if type(controller) is CheckpointController else model,
-                    other, action_names, controller._fixed, controller._generator, controller.deterministic)
+                    other, action_names, controller._fixed, controller._generator,
+                    self.opponent_actor_rngs[index], controller.deterministic)
                 valid = valid & (~selected | opponent_valid)
             else:
                 actions = neutral.expand_as(learner)
             opponent = torch.where(selected.unsqueeze(-1), actions, opponent)
         first = torch.where((slots == 0).unsqueeze(-1), learner, opponent)
         second = torch.where((slots == 1).unsqueeze(-1), learner, opponent)
-        return current, learner, log_probs, values, torch.stack((first, second), dim=1), valid
+        result = current, learner, log_probs, values, torch.stack((first, second), dim=1), valid
+        return result if action_batch is None else (*result, action_batch)
 
     def state_dict(self):
         return {"episodes": self.episodes.cpu().clone(), "learner_rng": self.learner_rng.get_state()}
@@ -826,8 +892,35 @@ class ResidentOpponentPool:
             raise ValueError("Invalid resident opponent RNG state") from error
 
 
+def resident_requirements_unsupported(requirements, worlds, observation_spec):
+    from simulator.training.agent_api import CollectionRequirements
+    from simulator.training.agent_runtime import BRIDGE_EVENTS, DUEL_EVENTS
+
+    if not isinstance(requirements, CollectionRequirements):
+        raise ValueError("Trainer collection requirements must be CollectionRequirements")
+    available = {field.name for field in observation_spec.fields}
+    missing = (requirements.observation_fields | requirements.next_observation_fields) - available
+    if missing:
+        return f"Resident observations do not provide: {', '.join(sorted(missing))}"
+    if worlds.bridge_scenario is not None:
+        supported = BRIDGE_EVENTS
+        extended = requirements.events & (BRIDGE_EVENTS - {"bridge_scored", "bridge_opponent_scored"})
+        if extended and (worlds.build_info.get("cuda_resident_bridge_events_version") != 1
+                         or any(getattr(environment.native, "mcsim_register_cuda_bridge_events", None) is None
+                                for _, environment in worlds.groups)):
+            return "Native library lacks resident Bridge events"
+    else:
+        supported = DUEL_EVENTS.keys()
+        if requirements.events and worlds.build_info.get("cuda_resident_behavior_version") != 1:
+            return "Native library lacks resident duel behavior events"
+    unsupported = requirements.events - supported
+    if unsupported:
+        return f"Resident collector cannot provide events: {', '.join(sorted(unsupported))}"
+    return None
+
+
 class ResidentCollector:
-    def __init__(self, worlds, pool, seed, bridge_descriptor=None, behavior_events=False):
+    def __init__(self, worlds, pool, seed, bridge_descriptor=None, behavior_events=False, bridge_events=False):
         if worlds.device != "cuda" or len(worlds.groups) != 1 or len(worlds.sampler.scenario["arenas"]) != 1:
             raise ValueError("Resident rollout requires one CUDA arena batch")
         if worlds.sampled_bridge:
@@ -846,24 +939,38 @@ class ResidentCollector:
         self.lengths = torch.zeros(worlds.count, dtype=torch.int64, device=self.device)
         environment.register_cuda_observations()
         self.actions = environment.register_cuda_actions()
-        self.buffers = (environment.register_cuda_resident(bridge_descriptor) if bridge_descriptor is not None
+        self.buffers = (environment.register_cuda_resident(bridge_descriptor, bridge_events=bridge_events)
+            if bridge_descriptor is not None and bridge_events
+            else environment.register_cuda_resident(bridge_descriptor) if bridge_descriptor is not None
             else environment.register_cuda_resident(behavior_events=True) if behavior_events
             else environment.register_cuda_resident())
         self.observations = environment.observe_cuda_async()
         self.pool.reset(torch.ones(worlds.count, dtype=torch.bool, device=self.device))
+        self.episode_start = torch.ones(worlds.count, dtype=torch.bool, device=self.device)
 
     @torch.no_grad()
-    def collect(self, model, steps, fixed, learner=None, profile=False):
+    def collect(self, model, steps, fixed, learner=None, profile=False, *, trainer=None, agent=None):
         learner = LEARNER_DEFAULTS if learner is None else learner
         worlds, pool = self.worlds, self.pool
+        requirements = None
+        if trainer is not None:
+            from simulator.training.agent_api import Agent, CollectionRequirements
+            if not isinstance(agent, Agent):
+                raise ValueError("Resident trainer collection requires an agent")
+            requirements = getattr(trainer, "resident_requirements",
+                                   getattr(trainer, "requirements", CollectionRequirements()))
+            reason = resident_requirements_unsupported(requirements, worlds, agent.observation_spec)
+            if reason is not None:
+                raise ValueError(reason)
         timer = CollectionTimer(self.device, profile)
         timer.count("worlds", worlds.count)
         timer.count("steps", steps)
         worlds.episode_metrics.begin_rollout()
         shape = (steps, worlds.count)
+        fields = (("log_probs", "values", "next_values") if trainer is None else ()) + (
+            "rewards", "terminated", "truncated")
         rollout = {name: torch.empty(shape, dtype=torch.bool if name in ("terminated", "truncated")
-                                    else torch.float32, device=self.device)
-                   for name in ("log_probs", "values", "next_values", "rewards", "terminated", "truncated")}
+                                    else torch.float32, device=self.device) for name in fields}
         if isinstance(self.observations, dict):
             rollout["observations"] = {
                 name: value.new_empty((*shape, *value.shape[2:])) for name, value in self.observations.items()}
@@ -871,6 +978,21 @@ class ResidentCollector:
             rollout["observations"] = torch.empty((*shape, worlds.observation_dim), device=self.device)
         rollout["actions"] = torch.empty((*shape, worlds.action_count), dtype=torch.long, device=self.device)
         rollout["fixed_actions"] = fixed.copy()
+        if trainer is not None:
+            from simulator.training.agent_api import ObservationSpec
+            next_names = ({item.name for item in agent.observation_spec.fields} if requirements.version == 1
+                          else requirements.next_observation_fields)
+            next_fields = tuple(item for item in agent.observation_spec.fields if item.name in next_names)
+            next_spec = ObservationSpec(next_fields, version=agent.observation_spec.version) if next_fields else None
+            next_observations = ({name: value.new_empty((*shape, *value.shape[2:]))
+                                  for name, value in self.observations.items() if name in next_names}
+                                 if isinstance(self.observations, dict) else
+                                 {"scalar": self.observations.new_empty((*shape, worlds.observation_dim))}
+                                 if "scalar" in next_names else {})
+            episode_starts = torch.empty(shape, dtype=torch.bool, device=self.device)
+            actor_ids = torch.empty(shape, dtype=torch.int64, device=self.device)
+            seat_ids = torch.empty(shape, dtype=torch.int64, device=self.device)
+            trajectory_extras, trajectory_events = {}, {}
         event_returns = torch.empty(shape, dtype=torch.float64, device=self.device)
         event_lengths = torch.empty(shape, dtype=torch.int64, device=self.device)
         event_losses = torch.empty((*shape, 2), dtype=torch.uint8, device=self.device)
@@ -885,8 +1007,11 @@ class ResidentCollector:
         valid = torch.ones((), dtype=torch.bool, device=self.device)
         for step in range(steps):
             with timer.phase("learner_opponent_inference", cuda=True):
-                current, actions, log_probs, values, combined, finite = pool.act(
-                    model, self.observations, worlds.action_names, fixed)
+                result = (pool.act(model, self.observations, worlds.action_names, fixed) if trainer is None else
+                          pool.act(model, self.observations, worlds.action_names, fixed, trainer=trainer, agent=agent))
+                current, actions, log_probs, values, combined, finite = result[:6]
+                if trainer is not None:
+                    action_batch = result[6]
                 valid &= finite.all() & torch.isfinite(log_probs).all()
                 if isinstance(current, dict):
                     for name, value in current.items():
@@ -894,8 +1019,25 @@ class ResidentCollector:
                 else:
                     rollout["observations"][step].copy_(current)
                 rollout["actions"][step].copy_(actions)
-                rollout["log_probs"][step].copy_(log_probs)
-                rollout["values"][step].copy_(values)
+                if trainer is None:
+                    rollout["log_probs"][step].copy_(log_probs)
+                    rollout["values"][step].copy_(values)
+                else:
+                    if step and set(action_batch.extras) != acting_extra_names:
+                        raise ValueError("Resident actor extras differ across trajectory steps")
+                    acting_extra_names = set(action_batch.extras)
+                    if not requirements.extras <= acting_extra_names:
+                        raise ValueError("Resident actor did not provide its requested extras")
+                    for name, value in action_batch.extras.items():
+                        if name not in trajectory_extras:
+                            trajectory_extras[name] = value.new_empty((steps, *value.shape))
+                        if (trajectory_extras[name].shape[1:] != value.shape
+                                or trajectory_extras[name].dtype != value.dtype):
+                            raise ValueError(f"Resident actor extra {name!r} changed shape or dtype")
+                        trajectory_extras[name][step].copy_(value)
+                    episode_starts[step].copy_(self.episode_start)
+                    actor_ids[step].copy_(pool.indices * 2 + pool.learner_slots)
+                    seat_ids[step].copy_(pool.learner_slots)
                 self.actions.copy_(combined)
             with timer.phase("environment_step", cuda=True):
                 final, outputs = self.environment.step_cuda_resident_async()
@@ -911,11 +1053,55 @@ class ResidentCollector:
                 else:
                     valid &= torch.isfinite(final).all()
                     next_inputs = final[pool.indices, slots]
-                _, next_values = model(next_inputs)
-                next_finite = torch.isfinite(next_values)
-                valid &= (next_finite.all() & torch.isfinite(rewards).all()
-                          & torch.isfinite(outputs["contributions"]).all())
-                rollout["next_values"][step].copy_(torch.where(next_finite, next_values, 0))
+                if trainer is None:
+                    _, next_values = model(next_inputs)
+                    next_finite = torch.isfinite(next_values)
+                    valid &= next_finite.all()
+                    rollout["next_values"][step].copy_(torch.where(next_finite, next_values, 0))
+                else:
+                    from simulator.training.agent_api import ObservationBatch
+                    next_input_fields = next_inputs if isinstance(next_inputs, dict) else {"scalar": next_inputs}
+                    for name, storage in next_observations.items():
+                        storage[step].copy_(next_input_fields[name])
+                    if requirements.post_step_extras:
+                        next_batch = ObservationBatch(agent.observation_spec, next_input_fields)
+                        post_step = trainer.post_step(next_batch, actions=action_batch, fixed=fixed)
+                        if not isinstance(post_step, Mapping) or set(post_step) != requirements.post_step_extras:
+                            raise ValueError("Resident trainer post-step extras differ from its requirements")
+                        for name, value in post_step.items():
+                            if name in acting_extra_names or not isinstance(value, torch.Tensor):
+                                raise ValueError(f"Invalid resident post-step extra {name!r}")
+                            if value.device != self.device or value.shape[:1] != (worlds.count,):
+                                raise ValueError(f"Resident post-step extra {name!r} has incompatible shape or device")
+                            if name not in trajectory_extras:
+                                trajectory_extras[name] = value.new_empty((steps, *value.shape))
+                            if (trajectory_extras[name].shape[1:] != value.shape
+                                    or trajectory_extras[name].dtype != value.dtype):
+                                raise ValueError(f"Resident post-step extra {name!r} changed shape or dtype")
+                            trajectory_extras[name][step].copy_(value)
+                    for name in requirements.events:
+                        if name.startswith("bridge_"):
+                            from simulator.training.agent_runtime import BRIDGE_SEAT_EVENTS
+                            if name == "bridge_round_reset":
+                                event = outputs["bridge_events"][pool.indices, slots, 4].bool()
+                            else:
+                                field, opponent = BRIDGE_SEAT_EVENTS[name]
+                                seat = 1 - slots if opponent else slots
+                                if field == "scored":
+                                    event = outputs["bridge_scored"][pool.indices, seat].bool()
+                                else:
+                                    column = {"died": 0, "respawn": 1, "placed": 2, "broke": 3}[field]
+                                    event = outputs["bridge_events"][pool.indices, seat, column].bool()
+                        else:
+                            column = {"duel_wind_self_launch": 0, "duel_mace_smash": 1,
+                                      "duel_on_ground": 2}[name]
+                            event = outputs["behavior_events"][pool.indices, slots, column]
+                            if name != "duel_wind_self_launch":
+                                event = event != 0
+                        if name not in trajectory_events:
+                            trajectory_events[name] = event.new_empty((steps, *event.shape))
+                        trajectory_events[name][step].copy_(event)
+                valid &= torch.isfinite(rewards).all() & torch.isfinite(outputs["contributions"]).all()
                 rollout["rewards"][step].copy_(rewards)
                 rollout["terminated"][step].copy_(terminated)
                 rollout["truncated"][step].copy_(truncated)
@@ -948,14 +1134,32 @@ class ResidentCollector:
                 outputs["reset_mask"].copy_(done)
                 self.observations = self.environment.reset_cuda_resident_async()
                 pool.reset(done)
-        with timer.phase("gae", cuda=True):
-            rollout["advantages"], rollout["returns"] = compute_gae(
-                rollout["rewards"], rollout["values"], rollout["next_values"], rollout["terminated"],
-                rollout["truncated"], learner["gamma"], learner["gae_lambda"])
-            valid &= torch.isfinite(rollout["advantages"]).all() & torch.isfinite(rollout["returns"]).all()
+                self.episode_start = done
+        if trainer is None:
+            with timer.phase("gae", cuda=True):
+                rollout["advantages"], rollout["returns"] = compute_gae(
+                    rollout["rewards"], rollout["values"], rollout["next_values"], rollout["terminated"],
+                    rollout["truncated"], learner["gamma"], learner["gae_lambda"])
+                valid &= torch.isfinite(rollout["advantages"]).all() & torch.isfinite(rollout["returns"]).all()
         self.environment.wait_cuda_actions()
         if not valid.item():
             raise ValueError("Resident rollout encountered invalid observations, rewards or nonfinite policy outputs")
+        if trainer is not None:
+            from simulator.training.agent_api import ActionBatch, ObservationBatch, TrajectoryBatch
+            observations = rollout["observations"] if isinstance(rollout["observations"], dict) else {
+                "scalar": rollout["observations"]}
+            trajectory = TrajectoryBatch(
+                observations=ObservationBatch(agent.observation_spec, observations, batch_ndim=2,
+                                              ownership="owned", lifetime="trajectory"),
+                next_observations=(ObservationBatch(next_spec, next_observations, batch_ndim=2,
+                                                   ownership="owned", lifetime="trajectory")
+                                   if next_spec is not None else None),
+                actions=ActionBatch(agent.action_spec, rollout["actions"], batch_ndim=2),
+                rewards=rollout["rewards"], terminated=rollout["terminated"], truncated=rollout["truncated"],
+                episode_start=episode_starts, actor_ids=actor_ids, seat_ids=seat_ids,
+                events=trajectory_events, extras=trajectory_extras, version=requirements.version)
+            requirements.validate(trajectory)
+            rollout["trajectory"] = trajectory
         terminated = rollout["terminated"].cpu().numpy()
         truncated = rollout["truncated"].cpu().numpy()
         returns, lengths = event_returns.cpu().numpy(), event_lengths.cpu().numpy()
@@ -1560,7 +1764,7 @@ def _resident_duel_evaluation_loop(model, collector, episodes, fixed, poll_steps
 
 
 @torch.no_grad()
-def _evaluate_duel_resident(model, plan, suite, options):
+def _evaluate_duel_resident(model, plan, suite, options, opponent_pool=None):
     count = min(suite.get("worlds", 16), suite["episodes"])
     fixed = fixed_indices(plan["policy"], suite["controls"])
     worlds = SampledWorlds(suite["scenario"], plan["policy"], count, options.device,
@@ -1570,6 +1774,8 @@ def _evaluate_duel_resident(model, plan, suite, options):
     try:
         pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"], learner=model)
         pool.configure(suite["opponents"], suite["controls"])
+        if opponent_pool is not None:
+            pool.copy_snapshots(opponent_pool)
         collector = ResidentCollector(worlds, pool, suite["seed"], behavior_events=True)
         return _resident_duel_evaluation_loop(model, collector, suite["episodes"], fixed)
     finally:
@@ -1917,7 +2123,10 @@ def run(options, checkpoint=None):
     if checkpoint is None and options.resume:
         checkpoint = torch.load(options.resume, map_location=device, weights_only=True)
     plugin_checkpoint = checkpoint is not None and checkpoint.get("format") == "minecraft_sim_agent_training"
-    plugin = plugin_checkpoint or getattr(options, "trainer", None) is not None
+    migrate_legacy = getattr(options, "migrate_legacy_ppo", False)
+    if migrate_legacy and (checkpoint is None or checkpoint.get("format") != "minecraft_sim_ppo"):
+        raise ValueError("Legacy PPO migration requires a minecraft_sim_ppo training checkpoint")
+    plugin = plugin_checkpoint or migrate_legacy or getattr(options, "trainer", None) is not None
     if options.plan:
         raw = json.loads(Path(options.plan).read_text(encoding="utf-8"))
     elif checkpoint is not None and "research" in checkpoint:
@@ -1941,7 +2150,7 @@ def run(options, checkpoint=None):
     if "algorithm" in plan or (
             checkpoint is None and (architecture["name"], architecture["model_version"]) not in MODEL_REGISTRY):
         plugin = True
-    if checkpoint is not None and plugin and not plugin_checkpoint:
+    if checkpoint is not None and plugin and not plugin_checkpoint and not migrate_legacy:
         raise ValueError("A legacy PPO checkpoint cannot be resumed as a registered trainer")
     from simulator.training.algorithm import resolve_algorithm
     saved_identity = checkpoint.get("trainer_identity") if plugin_checkpoint else None
@@ -1954,10 +2163,17 @@ def run(options, checkpoint=None):
         raise ValueError("Resolved algorithm differs from the submission snapshot")
     trainer_identity = ({"name": algorithm["name"], "version": algorithm["algorithm_version"],
                          "options": algorithm["options"]} if algorithm is not None else None)
-    if plugin and options.initialize:
-        raise ValueError("Registered trainer initialization from another checkpoint is not supported")
+    if migrate_legacy:
+        if (algorithm["name"], algorithm["algorithm_version"]) != ("ppo", 1):
+            raise ValueError("Legacy PPO migration requires the built-in PPO trainer")
+        if (architecture["name"], architecture["model_version"]) not in (("bridge_voxel", 1), ("scalar_mlp", 1)):
+            raise ValueError("Legacy PPO migration only supports the built-in Bridge and scalar models")
+        if any(algorithm["options"][name] != value for name, value in plan["learner"].items()
+               if name != "hidden_dim"):
+            raise ValueError("Legacy PPO migration requires the original learner settings")
     if plugin and options.profile_every:
         raise ValueError("Registered trainers do not yet support profiling")
+    original_plan = deepcopy(plan)
     if plugin:
         architecture = resolve_model_descriptor(architecture)
         plan["model"] = deepcopy(architecture)
@@ -1965,8 +2181,9 @@ def run(options, checkpoint=None):
         _validate_checkpoint_model(checkpoint.get("metadata"), descriptor, architecture)
     saved = {} if checkpoint is None else checkpoint.get("research", {})
     requested_backend = getattr(options, "rollout_backend", "host")
-    reason = ("Registered trainer collection only supports the host backend" if plugin and requested_backend != "host"
-              else resident_unsupported(plan, options.device) if requested_backend != "host" else None)
+    reason = resident_unsupported(plan, options.device) if requested_backend != "host" else None
+    if plugin and requested_backend != "host" and reason is None:
+        reason = resident_plugin_unsupported(architecture, algorithm, trainer_options)
     if requested_backend == "cuda-resident" and reason is not None:
         raise ValueError(f"CUDA resident rollout unavailable: {reason}")
     rollout_backend = "host" if requested_backend == "host" or reason is not None else "cuda-resident"
@@ -1977,10 +2194,11 @@ def run(options, checkpoint=None):
     if checkpoint is not None and options.max_ticks is None:
         options.max_ticks = saved.get("max_ticks_override")
     if checkpoint is not None:
-        if checkpoint.get("research", {}).get("plan_hash") != plan_hash(plan):
+        expected_plan = original_plan if migrate_legacy else plan
+        if checkpoint.get("research", {}).get("plan_hash") != plan_hash(expected_plan):
             original = checkpoint.get("research", {}).get("plan")
             if (original is None or plan_hash(original) != checkpoint["research"].get("plan_hash")
-                    or plan_hash(resolve_plan(original)) != plan_hash(plan)):
+                    or plan_hash(resolve_plan(original)) != plan_hash(expected_plan)):
                 raise ValueError("Training plan differs from checkpoint; use --initialize for a new experiment")
         if checkpoint["research"]["world_count"] != options.envs:
             raise ValueError("Research resume requires the original world count")
@@ -1992,8 +2210,16 @@ def run(options, checkpoint=None):
     torch.manual_seed(plan["seed"])
     output = (Path(options.output) if options.output else Path(options.resume).resolve().parent if options.resume else
               ROOT / "simulator/training/runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-    if output.exists() and any(output.iterdir()) and checkpoint is None:
+    if output.exists() and any(output.iterdir()) and (checkpoint is None or migrate_legacy):
         raise ValueError("Output directory is not empty; choose another output or use --resume")
+    migration = deepcopy(saved.get("migration"))
+    if migrate_legacy:
+        digest = hashlib.sha256()
+        with open(options.resume, "rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        migration = {"source_format": "minecraft_sim_ppo", "source_sha256": digest.hexdigest(),
+                     "source_plan_hash": saved["plan_hash"]}
     if options.start_stage:
         if checkpoint is not None:
             raise ValueError("--start-stage cannot be combined with --resume; use --initialize for a new run")
@@ -2020,10 +2246,6 @@ def run(options, checkpoint=None):
             if requested_backend == "cuda-resident":
                 raise ValueError(f"CUDA resident rollout unavailable: {reason}")
             rollout_backend = "host"
-        if checkpoint is not None and saved.get("rollout_backend", "host") != rollout_backend:
-            raise ValueError("Checkpoint rollout backend differs; use --initialize for a new experiment")
-        if requested_backend == "auto" and reason is not None:
-            print(f"CUDA resident rollout unavailable; using host collection: {reason}")
         action_sizes = dict(zip(worlds.action_names, plan["policy"]["action_sizes"]))
         model = create_model(architecture, worlds.observation_dim, descriptor,
                      options.hidden_dim, action_sizes, policy=plan["policy"],
@@ -2032,28 +2254,71 @@ def run(options, checkpoint=None):
         if plugin:
             from simulator.training.agent_api import CollectionRequirements, create_trainer
             from simulator.training.agent_runtime import ActorStreams, validate_event_requirements
+            from simulator.training.ppo_adapter import LegacyAgent
             if isinstance(model, AgentModelAdapter):
                 api_agent = model.agent
             else:
                 from simulator.training.models import _specs
-                from simulator.training.ppo_adapter import LegacyAgent
                 observation_spec, action_spec = _specs(plan["policy"], worlds.observation_dim, descriptor, action_sizes)
-                api_agent = LegacyAgent(model, observation_spec, action_spec)
+                api_agent = LegacyAgent(model, observation_spec, action_spec,
+                                        sample_style="resident" if rollout_backend == "cuda-resident" else "host")
             architecture = model_identity(model)
             validate_checkpoint_identity(model, architecture)
             trainer = create_trainer(algorithm["name"], algorithm["algorithm_version"], agent=api_agent,
                                      observation_spec=api_agent.observation_spec,
                                      action_spec=api_agent.action_spec, device=device,
-                                     options=trainer_options, backend="host")
-            validate_event_requirements(getattr(trainer, "requirements", CollectionRequirements()), worlds)
-            actor_streams = ActorStreams(options.envs * 2, device, plan["seed"])
+                                     options=trainer_options,
+                                     backend="resident" if rollout_backend == "cuda-resident" else "host")
+            if rollout_backend == "cuda-resident":
+                requirements = getattr(trainer, "resident_requirements",
+                                       getattr(trainer, "requirements", CollectionRequirements()))
+                reason = resident_requirements_unsupported(requirements, worlds, api_agent.observation_spec)
+                if reason is not None:
+                    if requested_backend == "cuda-resident":
+                        raise ValueError(f"CUDA resident rollout unavailable: {reason}")
+                    from simulator.training.agent_api import agent_registration, trainer_registration
+                    from simulator.training.models import MODEL_REGISTRY
+                    identity = (architecture["name"], architecture["model_version"])
+                    if identity not in MODEL_REGISTRY:
+                        agent_registration(*identity).capabilities.require("host")
+                    trainer_registration(algorithm["name"], algorithm["algorithm_version"]).capabilities.require("host")
+                    rollout_backend = "host"
+                    if isinstance(api_agent, LegacyAgent):
+                        api_agent.sample_style = "host"
+            if rollout_backend == "host":
+                validate_event_requirements(getattr(trainer, "requirements", CollectionRequirements()), worlds)
+                actor_streams = ActorStreams(options.envs * 2, device, plan["seed"])
             optimizer = None
         else:
             optimizer = torch.optim.Adam(model.parameters(), lr=options.lr, eps=1e-5)
         pool = OpponentPool(plan["opponents"], plan["policy"], options.envs, options.device, plan["seed"], learner=model)
         pool.configure(stage["opponents"], stage["controls"])
+        if rollout_backend == "cuda-resident":
+            opponent_reason = resident_opponent_unsupported(pool, plan["stages"])
+            if opponent_reason is not None:
+                if requested_backend == "cuda-resident":
+                    raise ValueError(f"CUDA resident rollout unavailable: {opponent_reason}")
+                reason, rollout_backend = opponent_reason, "host"
+                if plugin:
+                    from simulator.training.agent_api import agent_registration, trainer_registration
+                    from simulator.training.models import MODEL_REGISTRY
+                    identity = (architecture["name"], architecture["model_version"])
+                    if identity not in MODEL_REGISTRY:
+                        agent_registration(*identity).capabilities.require("host")
+                    trainer_registration(algorithm["name"], algorithm["algorithm_version"]).capabilities.require("host")
+                    validate_event_requirements(getattr(trainer, "requirements", CollectionRequirements()), worlds)
+                    actor_streams = ActorStreams(options.envs * 2, device, plan["seed"])
+                    if isinstance(api_agent, LegacyAgent):
+                        api_agent.sample_style = "host"
+        if checkpoint is not None and saved.get("rollout_backend", "host") != rollout_backend:
+            raise ValueError("Checkpoint rollout backend differs; use --initialize for a new experiment")
+        if migrate_legacy and rollout_backend != "cuda-resident":
+            raise ValueError("Legacy PPO migration requires a resident checkpoint and resident backend; "
+                             "use --initialize for a weights-only experiment")
+        if requested_backend == "auto" and reason is not None:
+            print(f"CUDA resident rollout unavailable; using host collection: {reason}")
         if checkpoint is not None:
-            expected_format = "minecraft_sim_agent_training" if plugin else "minecraft_sim_ppo"
+            expected_format = "minecraft_sim_agent_training" if plugin and not migrate_legacy else "minecraft_sim_ppo"
             if (checkpoint.get("format") != expected_format or checkpoint.get("version") != 1
                     or checkpoint["metadata"].get("reward_semantics") != (
                         bridge_reward_semantics(worlds.bridge_scenario["bridge"],
@@ -2065,11 +2330,23 @@ def run(options, checkpoint=None):
                 raise ValueError("Research checkpoint architecture, reward semantics or rollout settings differ")
             model.load_state_dict(checkpoint["model"], strict=True)
             if plugin:
-                trainer.load_state_dict(checkpoint["trainer"])
-                states = deepcopy(checkpoint["actor_rngs"])
-                for state in states:
-                    state["state"] = state["state"].cpu()
-                actor_streams.load_state_dict(states)
+                if migrate_legacy:
+                    trainer.load_legacy_optimizer(checkpoint["optimizer"], updates=checkpoint["update"])
+                    for parameter, state in trainer.optimizer.state.items():
+                        for name, value in state.items():
+                            if isinstance(value, torch.Tensor) and value.ndim and value.shape != parameter.shape:
+                                raise ValueError(f"Legacy PPO optimizer state {name!r} has incompatible shape")
+                            if isinstance(value, torch.Tensor) and not torch.isfinite(value).all():
+                                raise ValueError(f"Legacy PPO optimizer state {name!r} is nonfinite")
+                else:
+                    trainer.load_state_dict(checkpoint["trainer"])
+                if rollout_backend == "host":
+                    states = deepcopy(checkpoint["actor_rngs"])
+                    for state in states:
+                        state["state"] = state["state"].cpu()
+                    actor_streams.load_state_dict(states)
+                elif not migrate_legacy and checkpoint.get("actor_rng_mode") != "resident-batched-v1":
+                    raise ValueError("Resident trainer checkpoint has incompatible actor RNG semantics")
             else:
                 optimizer.load_state_dict(checkpoint["optimizer"])
             pool.load_state_dict(saved["pool"])
@@ -2095,7 +2372,12 @@ def run(options, checkpoint=None):
         worlds.episode_metrics = EpisodeMetrics(options.envs, saved.get("episode_history", ()))
         resident = None
         if rollout_backend == "cuda-resident":
-            resident = ResidentCollector(worlds, pool, plan["seed"] + stage_index, descriptor)
+            behavior_events = bool(plugin and requirements.events and worlds.bridge_scenario is None)
+            from simulator.training.agent_runtime import BRIDGE_EVENTS
+            bridge_events = bool(plugin and worlds.bridge_scenario is not None and
+                                 requirements.events & (BRIDGE_EVENTS - {"bridge_scored", "bridge_opponent_scored"}))
+            resident = ResidentCollector(worlds, pool, plan["seed"] + stage_index, descriptor,
+                                         behavior_events, bridge_events)
             if checkpoint is not None:
                 if "resident_rng" not in saved or "resident_episodes" not in saved:
                     raise ValueError("Resident checkpoint is missing sampler or native episode state")
@@ -2123,13 +2405,17 @@ def run(options, checkpoint=None):
         evaluations = saved.get("evaluations", {})
         config = vars(options).copy()
         config["effective_rollout_backend"] = rollout_backend
+        if plugin:
+            config["actor_rng_mode"] = ("resident-batched-v1" if resident is not None else "per-actor-v1")
         if reason is not None:
             config["rollout_fallback_reason"] = reason
         config["dashboard_replay_requests"] = True
         config["dashboard_analytics_requests"] = not plugin
         run_metadata = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"])
-        if "model" in plan:
-            run_metadata["model"] = deepcopy(architecture)
+        run_metadata["model"] = deepcopy(architecture)
+        run_metadata["model_parameters"] = sum(parameter.numel() for parameter in model.parameters())
+        if trainer_identity is not None:
+            run_metadata["trainer"] = deepcopy(trainer_identity)
         if descriptor is not None:
             run_metadata["bridge_observation"] = deepcopy(descriptor)
         run_metadata.update(learner="opponent_pool", controls=stage["controls"], rollout_backend=rollout_backend,
@@ -2187,7 +2473,10 @@ def run(options, checkpoint=None):
             except (OSError, ValueError) as error:
                 print(f"Dashboard analytics request could not be read: {error}")
             try:
-                if plugin:
+                if plugin and resident is not None:
+                    rollout, observations, endings, timeouts = resident.collect(
+                        model, options.rollout_steps, fixed, trainer=trainer, agent=api_agent)
+                elif plugin:
                     from simulator.training.agent_runtime import collect_agent
                     rollout, observations, endings, timeouts, episode_start = collect_agent(
                         trainer, api_agent, worlds, pool, observations, options.rollout_steps,
@@ -2268,10 +2557,12 @@ def run(options, checkpoint=None):
                             reason = (resident_evaluation_unsupported(plan, suite, options.device, worlds.build_info)
                                       if rollout_backend == "cuda-resident" else None)
                             if rollout_backend == "cuda-resident" and reason is None:
+                                reason = resident_opponent_unsupported(pool, [suite])
+                            if rollout_backend == "cuda-resident" and reason is None:
                                 with torch.no_grad():
                                     result = (_evaluate_bridge_resident(model, plan, suite, options, pool)
                                               if suite["scenario"].get("bridge") is not None
-                                              else _evaluate_duel_resident(model, plan, suite, options))
+                                              else _evaluate_duel_resident(model, plan, suite, options, pool))
                                 result["backend"] = "cuda-resident"
                             else:
                                 result = evaluate(model, plan, suite, options, device, fixed, opponent_pool=pool)
@@ -2372,7 +2663,12 @@ def run(options, checkpoint=None):
                     stage = next_stage
                     pool.configure(stage["opponents"], stage["controls"])
                     if resident is not None:
-                        resident = ResidentCollector(worlds, pool, plan["seed"] + stage_index, descriptor)
+                        behavior_events = bool(plugin and requirements.events and worlds.bridge_scenario is None)
+                        bridge_events = bool(plugin and worlds.bridge_scenario is not None and
+                                             requirements.events & (BRIDGE_EVENTS - {
+                                                 "bridge_scored", "bridge_opponent_scored"}))
+                        resident = ResidentCollector(worlds, pool, plan["seed"] + stage_index, descriptor,
+                                                     behavior_events, bridge_events)
                         observations = resident.observations
                     else:
                         observations = worlds.observe()
@@ -2416,6 +2712,8 @@ def run(options, checkpoint=None):
                             "rollout_backend": rollout_backend,
                             "episode_history": list(worlds.episode_metrics.history),
                             "elapsed_seconds": saved.get("elapsed_seconds", 0.0) + time.perf_counter() - run_started}
+                if migration is not None:
+                    research["migration"] = deepcopy(migration)
                 if resident is not None:
                     research["resident_rng"] = resident.pool.state_dict()
                     research["resident_episodes"] = resident.environment.cuda_reset_episodes()
@@ -2429,8 +2727,11 @@ def run(options, checkpoint=None):
                     "rng_state": torch.get_rng_state(),
                     "cuda_rng_state": torch.cuda.get_rng_state() if device.type == "cuda" else None}
                 if plugin:
-                    record.update(trainer_identity=trainer_identity, trainer=trainer.state_dict(),
-                                  actor_rngs=actor_streams.state_dict())
+                    record.update(trainer_identity=trainer_identity, trainer=trainer.state_dict())
+                    if actor_streams is not None:
+                        record["actor_rngs"] = actor_streams.state_dict()
+                    else:
+                        record["actor_rng_mode"] = "resident-batched-v1"
                 else:
                     record["optimizer"] = optimizer.state_dict()
                 torch.save(record, temporary)

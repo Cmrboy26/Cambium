@@ -177,6 +177,12 @@ rewards `[worlds,2]`, uint8 terminated and truncated `[worlds]`, uint8 losses
 `[worlds,2]`, and float64 contributions `[worlds,2,18]`; the uint8 reset mask is
 `[worlds]`. `mcsim_step_cuda_resident_async` enqueues validation, one tick,
 reward/endings computation and configured observations on the supplied stream.
+Bridge callers may additionally register a uint8 `[worlds,2,5]` buffer with
+`mcsim_register_cuda_bridge_events` when `cuda_resident_bridge_events_version`
+is 1. Its columns are death, respawn, placement, break and round reset; the
+whole-world round-reset flag is duplicated in both seats. These are completed
+step events and must be copied before the caller reuses the buffer. Registration
+requires the existing Bridge buffers and follows their stream and lifetime rules.
 For duel batches, `mcsim_register_cuda_behavior_events` optionally registers a
 float32 `[worlds,2,3]` buffer for the same raw wind impulse, mace-smash and
 grounded events as `mcsim_step_behavior_events`. Build info advertises

@@ -102,6 +102,9 @@ button:disabled { opacity: 0.5; cursor: default; }
 .run-stage p { margin: 0; color: var(--green); font-size: 13px; overflow-wrap: anywhere; }
 .run-stage > span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .run-identity { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 18px 0; margin: 18px 0 0; border-top: 1px solid var(--line); }
+.model-summary { padding: 16px; margin: 0 0 18px; border: 1px solid var(--line); background: var(--paper); }
+.model-summary h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.model-summary dl { margin-top: 12px; }
 .run-context { padding: 16px 0; margin: 0; border-top: 1px solid var(--line); }
 .run-identity dd { font-variant-numeric: tabular-nums; }
 .run-context dd { line-height: 1.5; }

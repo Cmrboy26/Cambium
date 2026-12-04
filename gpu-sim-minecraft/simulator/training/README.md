@@ -51,8 +51,8 @@ The [shield/axe curriculum](../setups/curricula/shield-axe-curriculum.json) trai
 attack timing, pursuit and equipment combat for 150/250/350/750 updates.
 Set `-Updates 1500` to allow the entire four-stage schedule to run.
 
-Registered agents and trainers can use the native host collector, including a
-non-PPO actor-critic example. See [trainer runtime](TRAINER_ADAPTER_WIRING.md)
+Registered agents and trainers can use the host or compatible CUDA-resident
+collector. See [creating an agent](agents/README.md) and [trainer runtime](TRAINER_ADAPTER_WIRING.md)
 for trust flags, checkpoint formats, examples and current limitations.
 
 For direct combat with guaranteed sword/axe/shield, use

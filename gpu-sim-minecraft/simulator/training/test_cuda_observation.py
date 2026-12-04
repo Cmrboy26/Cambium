@@ -622,7 +622,7 @@ class CUDAObservationChecks(unittest.TestCase):
         bridge = {"mode": {"name": "bridge", "version": 1},
                   "goals": [{"min": [0, 1, -2.9], "max": [1, 3, -2.4]},
                             {"min": [0, 1, 2.4], "max": [1, 3, 2.9]}],
-                  "void_y": -2, "match": {"goals_to_win": 1, "max_ticks": 100, "cage_ticks": 0,
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
                                            "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
                   "task_rewards": {"score": 2, "win": 5, "loss": -3,
                                    "opponent_score": -1, "toward": 0.25, "away": 0.1}}
@@ -639,7 +639,7 @@ class CUDAObservationChecks(unittest.TestCase):
              Environment(2, device="cuda", library=os.environ["MCSIM_TEST_CUDA_LIBRARY"], **options) as cuda:
             cuda.register_cuda_observations()
             actions = cuda.register_cuda_actions()
-            outputs = cuda.register_cuda_resident(descriptor)
+            outputs = cuda.register_cuda_resident(descriptor, bridge_events=True)
             stream = torch.cuda.Stream()
 
             def compare(actual, scalar):
@@ -651,9 +651,11 @@ class CUDAObservationChecks(unittest.TestCase):
             host_actions = np.zeros((2, 2, 1), dtype=np.int32)
             host_actions[0, 0, 0] = 1
             saw_termination = False
+            saw_round_reset = False
             for _ in range(20):
                 expected, rewards, terminated, truncated = cpu.step(host_actions)
                 states = cpu.bridge_state()
+                saw_round_reset |= any(state["round_reset"] for state in states)
                 terms = cpu.bridge_reward_terms()
                 losses = cpu.losses(np.ones(2, dtype=bool))
                 with torch.cuda.stream(stream):
@@ -670,6 +672,11 @@ class CUDAObservationChecks(unittest.TestCase):
                 np.testing.assert_array_equal(captured["losses"].cpu().numpy(), losses)
                 np.testing.assert_array_equal(captured["bridge_scored"].cpu().numpy(),
                                               [state["scored"] for state in states])
+                for column, field in enumerate(("died", "respawn", "placed", "broke")):
+                    np.testing.assert_array_equal(captured["bridge_events"][:, :, column].cpu().numpy(),
+                                                  [state[field] for state in states])
+                np.testing.assert_array_equal(captured["bridge_events"][:, :, 4].cpu().numpy(),
+                                              [[state["round_reset"]] * 2 for state in states])
                 np.testing.assert_allclose(captured["bridge_reward_terms"].cpu().numpy(), terms, rtol=0, atol=1e-6)
                 done = terminated | truncated
                 if done.any():
@@ -682,6 +689,7 @@ class CUDAObservationChecks(unittest.TestCase):
                     cuda.wait_cuda_actions()
                     compare(reset, reset_expected)
             self.assertTrue(saw_termination)
+            self.assertTrue(saw_round_reset)
             observations = cuda.observe_cuda_async()
             observations["match"] = torch.empty_like(observations["match"])
             with self.assertRaisesRegex(RuntimeError, "Bridge observations changed"):
@@ -727,7 +735,7 @@ class CUDAObservationChecks(unittest.TestCase):
                 descriptor = bridge_observation_descriptor(3)
                 cuda.register_cuda_observations()
                 actions = cuda.register_cuda_actions()
-                outputs = cuda.register_cuda_resident(descriptor)
+                outputs = cuda.register_cuda_resident(descriptor, bridge_events=True)
                 host_actions = np.zeros((2, 2, 3), dtype=np.int32)
 
                 def compare(actual, scalar):
@@ -743,7 +751,12 @@ class CUDAObservationChecks(unittest.TestCase):
                     compare(actual, scalar)
                     np.testing.assert_allclose(step_outputs["rewards"].cpu().numpy(), rewards, rtol=0, atol=1e-6)
                     self.assertFalse(terminated.any() or truncated.any())
-                    return cpu.bridge_state()
+                    states = cpu.bridge_state()
+                    events = step_outputs["bridge_events"].cpu().numpy()
+                    for column, field in enumerate(("died", "respawn", "placed", "broke")):
+                        np.testing.assert_array_equal(events[:, :, column], [state[field] for state in states])
+                    np.testing.assert_array_equal(events[:, :, 4], [[state["round_reset"]] * 2 for state in states])
+                    return states
 
                 host_actions[0, 0] = [1, 1, 0]
                 self.assertTrue(step()[0]["placed"][0])
@@ -763,6 +776,48 @@ class CUDAObservationChecks(unittest.TestCase):
                 scalar = cpu.reset(mask)
                 outputs["reset_mask"].copy_(torch.as_tensor(mask, device=actions.device, dtype=torch.uint8))
                 compare(cuda.reset_cuda_resident_async(), scalar)
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CPU_LIBRARY")
+                         and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA, MCSIM_TEST_CPU_LIBRARY and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_bridge_death_events_match_cpu_before_reset(self):
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "attack", "values": [False, True]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [-2.5, 1, -2.5], "max": [-2, 3, -2]},
+                            {"min": [-2.5, 1, 2], "max": [-2, 3, 2.5]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "resident-death.json"
+            for target in (0, 1):
+                scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text())
+                scene["players"][0]["position"][2] = -0.5
+                scene["players"][target]["health"] = 1
+                path.write_text(json.dumps(scene))
+                options = {"environment": path, "contract": contract, "max_ticks": 100,
+                           "seed": 7, "bridge": bridge}
+                with self.subTest(target=target), \
+                     Environment(2, device="cpu", library=os.environ["MCSIM_TEST_CPU_LIBRARY"], **options) as cpu, \
+                     Environment(2, device="cuda", library=os.environ["MCSIM_TEST_CUDA_LIBRARY"], **options) as cuda:
+                    cuda.register_cuda_observations()
+                    actions = cuda.register_cuda_actions()
+                    cuda.register_cuda_resident(bridge_observation_descriptor(3), bridge_events=True)
+                    host_actions = np.zeros((2, 2, 1), dtype=np.int32)
+                    saw_death = False
+                    for tick in range(5):
+                        host_actions[0, 1 - target, 0] = int(tick == 1)
+                        cpu.step(host_actions)
+                        states = cpu.bridge_state()
+                        actions.copy_(torch.as_tensor(host_actions, device=actions.device))
+                        _, outputs = cuda.step_cuda_resident_async()
+                        events = outputs["bridge_events"].cpu().numpy()
+                        for column, field in enumerate(("died", "respawn", "placed", "broke")):
+                            np.testing.assert_array_equal(events[:, :, column], [state[field] for state in states])
+                        saw_death |= states[0]["died"][target]
+                    self.assertTrue(saw_death)
 
     @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
                          "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
@@ -1687,6 +1742,77 @@ class CUDAResidentChecks(unittest.TestCase):
                     parent = parent.cpu_parent
             self.assertIn("cudaLaunchKernel", names, "Profiler must capture native CUDA calls")
             self.assertFalse(operations, operations)
+        finally:
+            worlds.close()
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_registered_ppo_resident_decisions_have_no_host_transfers_or_waits(self):
+        from backend.fast_rl_model import ActorCritic
+        from simulator.training._test_plans import example_plan
+        from simulator.training.models import _specs
+        from simulator.training.plans import resolve_plan
+        from simulator.training.ppo_adapter import LegacyAgent, PPOOptions, PPOTrainer
+        from simulator.training.research import OpponentPool, ResidentCollector, SampledWorlds
+
+        plan = resolve_plan(example_plan())
+        stage = plan["stages"][0]
+        stage["scenario"].pop("spawns", None)
+        stage["scenario"].pop("equipment", None)
+        definitions = {"target": {"type": "scripted", "controller": "stationary_target"},
+                       "self": {"type": "self_play"}}
+        stage["opponents"] = [{"id": "target", "weight": 1}, {"id": "self", "weight": 1}]
+        worlds = SampledWorlds(stage["scenario"], plan["policy"], 4, "cuda",
+                               os.environ["MCSIM_TEST_CUDA_LIBRARY"], 2, 42)
+        try:
+            worlds.configure(stage)
+            sizes = dict(zip(worlds.action_names, plan["policy"]["action_sizes"]))
+            model = ActorCritic(worlds.observation_dim, 16, action_sizes=sizes).cuda()
+            observations, actions = _specs(plan["policy"], worlds.observation_dim, None, sizes)
+            agent = LegacyAgent(model, observations, actions, sample_style="resident")
+            trainer = PPOTrainer(agent=agent, observation_spec=observations, action_spec=actions,
+                                 device=torch.device("cuda"), options=PPOOptions(sample_style="resident"))
+            pool = OpponentPool(definitions, plan["policy"], 4, "cuda", 42, learner=model)
+            pool.configure(stage["opponents"], {"fixed": {}})
+            resident = ResidentCollector(worlds, pool, 42)
+            resident.collect(model, 2, {}, trainer=trainer, agent=agent)
+            original_act, original_reset = resident.pool.act, resident.pool.reset
+            scopes = []
+
+            def start_scope(*args, **kwargs):
+                scope = torch.profiler.record_function("mcsim_registered_resident_decision")
+                scope.__enter__()
+                scopes.append(scope)
+                return original_act(*args, **kwargs)
+
+            def end_scope(*args, **kwargs):
+                result = original_reset(*args, **kwargs)
+                scopes.pop().__exit__(None, None, None)
+                return result
+
+            with mock.patch.object(resident.pool, "act", side_effect=start_scope), \
+                    mock.patch.object(resident.pool, "reset", side_effect=end_scope), \
+                    torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                       torch.profiler.ProfilerActivity.CUDA]) as profiler:
+                resident.collect(model, 2, {}, trainer=trainer, agent=agent)
+            names, prohibited = [], []
+            for event in profiler.events():
+                parent = event.cpu_parent
+                while parent is not None:
+                    if parent.name == "mcsim_registered_resident_decision":
+                        names.append(event.name)
+                        if event.name.startswith(("cudaDeviceSynchronize", "cudaStreamSynchronize",
+                                                  "cudaEventSynchronize", "aten::item",
+                                                  "aten::_local_scalar_dense")):
+                            prohibited.append(event.name)
+                        if event.name.startswith("cudaMemcpy"):
+                            kernels = event.cpu_parent.kernels
+                            if not kernels or any(not kernel.name.startswith("Memcpy DtoD") for kernel in kernels):
+                                prohibited.append(event.name)
+                        break
+                    parent = parent.cpu_parent
+            self.assertIn("cudaLaunchKernel", names)
+            self.assertFalse(prohibited, prohibited)
         finally:
             worlds.close()
 

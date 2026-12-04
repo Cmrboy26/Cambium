@@ -172,12 +172,12 @@ inside Slurm's comma-delimited export. Existing shared-GPU sweeps retain their
 frozen trial plans and do not yet support model options, plugin flags or these
 snapshots.
 
-Schema-bearing agent and trainer submissions can launch on the registered
-host-staged path. Training revalidates the snapshot and passes the semantic
-policy to the adapter; explicit model/trainer trust flags remain required.
-Periodic and dashboard replays are supported. Shared-GPU plugin trials,
-strict CUDA-resident collection, profiling and initialization from another
-checkpoint remain unsupported. See [training handoff](#model-options-training-handoff).
+Schema-bearing agent and trainer submissions can use the registered host path
+or an eligible CUDA-resident path. Training revalidates the snapshot and
+passes the semantic policy to the adapter; explicit model/trainer trust flags
+remain required. Periodic and dashboard replays are supported. Shared-GPU
+plugin trials and registered-trainer profiling remain unsupported. See
+[training handoff](#model-options-training-handoff).
 The form scrolls on shorter terminals and keeps Submit visible. `--dry-run` uses
 the same form but only previews commands, submitting/writing nothing. Install the
 updated training requirements for `prompt-toolkit` (or rerun `rosie/setup.sh`).
@@ -417,8 +417,9 @@ do not pass historical concrete scenario files directly to the trainer.
 Windows DLL paths and `%APPDATA%`/`$env:APPDATA` do not exist on Rosie. With
 `SIM_REPLAY_EVERY=50000`, files go to
 `simulator/training/runs/rosie-<JOB_ID>/replays` unless `SIM_REPLAY_DIR` is set.
-Replay cadence counts completed duels, not optimizer updates. CUDA training
-still stages observations and rewards through the CPU.
+Replay cadence counts completed duels, not optimizer updates. The default host
+collector stages CUDA observations and rewards through the CPU; the opt-in
+resident collector avoids that staging for supported plans.
 The hidden size is part of checkpoint compatibility; changing it starts a new
 model rather than resuming a checkpoint with a different hidden dimension.
 
@@ -441,12 +442,14 @@ trusted schema before constructing the model, and persists the separately
 resolved trainer identity/options. CLI trainer identity and options override
 the setup algorithm; resume rejects incompatible identities.
 
-Registered trainer collection currently requires host or auto, profiling
-disabled and no initialization checkpoint. Periodic and dashboard replays
-are supported. Shared-GPU plugin trials remain unsupported. Explicit trust
-flags must accompany every process that imports plugins. Serving, evaluation
-and checkpoint opponents support the new agent training/policy formats without
-instantiating the trainer.
+Registered trainers may use `host`, eligible `cuda-resident`, or `auto` with
+reported fallback. Resident PPO requires trainer option
+`{"sample_style":"resident"}`; custom resident agents and trainers must declare
+that capability. Registered-trainer profiling and shared-GPU plugin trials
+remain unsupported. Compatible checkpoints may initialize weights. Explicit
+trust flags must accompany every process that imports plugins. Serving,
+evaluation and checkpoint opponents support the new agent training/policy
+formats without instantiating the trainer.
 See [trainer runtime](../simulator/training/TRAINER_ADAPTER_WIRING.md).
 
 ## SSH Key Setup

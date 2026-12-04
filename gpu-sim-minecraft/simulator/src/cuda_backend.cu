@@ -329,13 +329,20 @@ __global__ void exportDuelBehavior(BatchView batch, const int* action_status, fl
 
 __global__ void exportBridgeRewards(BatchView batch, const BridgeTickEvents* events,
                                     const app::BridgeTaskRewardTerms* task_results, const int* action_status,
-                                    std::uint8_t* scored, double* task_terms) {
+                                    std::uint8_t* scored, double* task_terms, std::uint8_t* behavior) {
     const auto index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= static_cast<unsigned int>(batch.environment_count) || *action_status != 0) return;
     for (int player = 0; player < 2; ++player) {
         const auto actor = std::size_t(index) * 2 + player;
         scored[actor] = events[index].scored[player];
         for (int term = 0; term < 4; ++term) task_terms[actor * 4 + term] = task_results[actor].values[term];
+        if (behavior) {
+            behavior[actor * 5] = events[index].died[player];
+            behavior[actor * 5 + 1] = events[index].respawn[player];
+            behavior[actor * 5 + 2] = events[index].placed[player];
+            behavior[actor * 5 + 3] = events[index].broke[player];
+            behavior[actor * 5 + 4] = events[index].round_reset;
+        }
     }
 }
 
@@ -522,6 +529,7 @@ struct CudaBatch::Storage {
     std::uint8_t* registered_bridge_voxels = nullptr;
     std::uint8_t* registered_bridge_scored = nullptr;
     double* registered_bridge_task_terms = nullptr;
+    std::uint8_t* registered_bridge_events = nullptr;
     int registered_bridge_match_version = 0;
     const std::uint8_t* registered_reset_mask = nullptr;
 
@@ -1119,6 +1127,17 @@ void CudaBatch::registerBridgeBuffers(float* match, std::size_t match_count, std
     storage_->registered_bridge_match_version = match_version;
 }
 
+void CudaBatch::registerBridgeEventBuffer(std::uint8_t* events, std::size_t count) {
+    if (!events || !storage_->bridge_rules.data || !storage_->registered_bridge_match
+        || count != checkedProduct(storage_->players.count, std::size_t(5))) {
+        throw std::invalid_argument("Invalid CUDA resident Bridge event buffer");
+    }
+    validateDevicePointer(events, storage_->device);
+    checkCuda(cudaEventSynchronize(storage_->observation_state_ready));
+    if (storage_->observation_read_pending) checkCuda(cudaEventSynchronize(storage_->observation_read_done));
+    storage_->registered_bridge_events = events;
+}
+
 void CudaBatch::registerResetMask(const std::uint8_t* device_mask, std::size_t count) {
     if (!device_mask || !storage_->fixed_reset_players.data
         || count != static_cast<std::size_t>(storage_->view.environment_count)) {
@@ -1145,7 +1164,8 @@ void CudaBatch::stepRegisteredOnStream(void* stream) {
         const auto cuda_stream = static_cast<cudaStream_t>(stream);
         exportBridgeRewards<<<(count + threads_per_block - 1) / threads_per_block, threads_per_block, 0, cuda_stream>>>(
             storage_->view, storage_->bridge_events.data, storage_->bridge_task_results.data,
-            storage_->action_status.data, storage_->registered_bridge_scored, storage_->registered_bridge_task_terms);
+            storage_->action_status.data, storage_->registered_bridge_scored, storage_->registered_bridge_task_terms,
+            storage_->registered_bridge_events);
         checkCuda(cudaGetLastError());
         const auto status = cudaEventRecord(storage_->observation_state_ready, cuda_stream);
         if (status != cudaSuccess) {

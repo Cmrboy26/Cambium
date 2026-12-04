@@ -73,8 +73,8 @@ def resolve_model_configuration(plan, modules=(), overrides=None, hidden_width=N
     from simulator.training.model_options import resolve_options
     from simulator.training import models
 
-    descriptor, schema = model_configuration(plan, modules)
     models.load_trusted_models(list(trainer_modules))
+    descriptor, schema = model_configuration(plan, modules)
     algorithm, _ = resolve_algorithm(plan, name=trainer_name, version=trainer_version,
                                      options=trainer_options, saved_identity=saved_identity,
                                      implicit=schema is not None)
@@ -230,11 +230,43 @@ def replay_default(plan):
     return "0" if any(stage["scenario"].get("bridge") is not None for stage in plan["stages"]) else "50000"
 
 
-def resident_reason(plan, registered_trainer=False):
-    if registered_trainer:
-        return "registered trainers currently require host trajectory collection"
-    from simulator.training.research import resident_unsupported
-    return resident_unsupported(plan, "cuda")
+def resident_reason(plan, registered_trainer=False, *, modules=None, trainer_modules=(),
+                    trainer_name=None, trainer_version=None, trainer_options=None, saved_identity=None):
+    from simulator.training import research
+
+    # Older callers supply only a boolean, which cannot identify or authorize a trainer.
+    if (modules is None and not trainer_modules and trainer_name is None and trainer_version is None
+            and trainer_options is None and saved_identity is None):
+        if registered_trainer:
+            return "registered trainer identity and options are required for resident eligibility"
+        return research.resident_unsupported(plan, "cuda")
+    modules = () if modules is None else modules
+
+    from simulator.training.algorithm import resolve_algorithm
+    from simulator.training import models
+
+    models.load_trusted_models(list(trainer_modules))
+    architecture, schema = model_configuration(plan, modules)
+    if (registered_trainer and schema is None and "algorithm" not in plan
+            and trainer_name is None and saved_identity is None):
+        raise ValueError("Registered trainer identity and options are required for resident eligibility")
+    algorithm, resolved_options = resolve_algorithm(
+        plan, name=trainer_name, version=trainer_version, options=trainer_options,
+        saved_identity=saved_identity, implicit=schema is not None)
+    reason = research.resident_unsupported(plan, "cuda")
+    if reason is not None or algorithm is None:
+        return reason
+    return research.resident_plugin_unsupported(architecture, algorithm, resolved_options)
+
+
+def plan_with_learner_settings(plan, settings):
+    result = deepcopy(plan)
+    for key, name in LEARNER_FIELDS.items():
+        if key in settings:
+            result["learner"][name] = (int(settings[key]) if name in
+                                       ("hidden_dim", "epochs", "minibatch_size") else float(settings[key]))
+    result["learner"] = _learner(result["learner"])
+    return result
 
 
 def backend_status(backend, reason):
@@ -412,7 +444,7 @@ def normalize(values, shared_gpu=False, max_parallel=0, local=False, bridge=Fals
 class SubmissionForm:
     def __init__(self, values, shared_gpu=False, max_parallel=0, input=None, output=None, local=False, bridge=False,
                  unsupported=None, workloads=None, durations=None, budgets=None, model_schema=None,
-                 plan=None, modules=(), algorithm_kwargs=None):
+                 plan=None, modules=(), algorithm_kwargs=None, registered_trainer=False):
         from prompt_toolkit import Application
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
@@ -431,6 +463,7 @@ class SubmissionForm:
         self.fields = {key: TextArea(text=values[key], multiline=False, height=1,
                         wrap_lines=False, style="class:value") for key in field_order}
         self.error = Label("", style="class:error")
+        self.unsupported = unsupported
         workloads = workloads or {}
         durations = durations or {}
         applying_preset = False
@@ -473,20 +506,53 @@ class SubmissionForm:
 
         self.fields["START_STAGE"].buffer.on_text_changed += update_stage
 
+        resume_cache = {"path": None, "identity": None}
+
+        def compatibility(raw, *, refresh_identity=False):
+            settings, _ = parse_values(raw)
+            form_plan = plan_with_learner_settings(plan, settings)
+            path = settings["RESUME"]
+            if refresh_identity or path != resume_cache["path"]:
+                identity = resume_trainer_identity(path)
+                resume_cache.update(path=path, identity=identity)
+            reason = resident_reason(
+                form_plan, registered_trainer, modules=modules,
+                saved_identity=resume_cache["identity"], **algorithm_kwargs)
+            return reason, form_plan
+
+        def refresh_compatibility(_):
+            try:
+                raw = {key: field.text for key, field in self.fields.items() if not key.startswith(MODEL_PREFIX)}
+                self.unsupported, _ = compatibility(raw)
+            except (ValueError, OSError, ImportError) as error:
+                self.unsupported = f"Cannot determine compatibility: {error}"
+
+        if plan is not None and algorithm_kwargs is not None:
+            for key in ("RESUME", *LEARNER_FIELDS):
+                if key in self.fields:
+                    self.fields[key].buffer.on_text_changed += refresh_compatibility
+
         def submit():
             try:
                 raw = {key: field.text for key, field in self.fields.items()}
                 model_fields = {key: raw.pop(key) for key in list(raw) if key.startswith(MODEL_PREFIX)}
+                form_plan = plan
+                reason = self.unsupported
+                if plan is not None and algorithm_kwargs is not None:
+                    reason, form_plan = compatibility(raw, refresh_identity=True)
+                    self.unsupported = reason
                 result = normalize(raw, shared_gpu,
-                                   max_parallel, local=self.local, bridge=bridge, unsupported=unsupported)
+                                   max_parallel, local=self.local, bridge=bridge, unsupported=reason)
+                if (result[0]["PROFILE_EVERY"] != "0"
+                        and (registered_trainer or model_schema is not None
+                             or plan is not None and "algorithm" in plan
+                             or algorithm_kwargs is not None and algorithm_kwargs.get("trainer_name") is not None
+                             or resume_cache["identity"] is not None)):
+                    raise ValueError("Registered trainers require profiling disabled")
                 if model_schema is not None:
                     overrides = parse_model_fields(model_fields, model_schema)
-                    form_plan = deepcopy(plan)
-                    for key, name in LEARNER_FIELDS.items():
-                        if key in result[0]:
-                            form_plan["learner"][name] = (int(result[0][key]) if name in
-                                ("hidden_dim", "epochs", "minibatch_size") else float(result[0][key]))
-                    form_plan["learner"] = _learner(form_plan["learner"])
+                    if algorithm_kwargs is None:
+                        form_plan = plan_with_learner_settings(plan, result[0])
                     snapshot = resolve_model_configuration(
                         form_plan, modules, overrides, saved_identity=resume_trainer_identity(result[0]["RESUME"]),
                         **(algorithm_kwargs or {}))
@@ -494,10 +560,10 @@ class SubmissionForm:
                     result[0]["MODEL_OPTIONS_JSON"] = json.dumps(snapshot["model"]["options"], allow_nan=False)
                 if budgets is not None and result[0]["START_STAGE"] not in budgets:
                     raise ValueError("Unknown start stage; choose a stage in the selected plan")
-                validate_checkpoints(result[0], unsupported)
+                validate_checkpoints(result[0], reason)
                 if model_schema is not None:
                     result[0]["HIDDEN"] = ""
-            except ValueError as error:
+            except (ValueError, OSError, ImportError) as error:
                 self.error.text = str(error)
             else:
                 self.application.exit(result=result)
@@ -581,7 +647,7 @@ class SubmissionForm:
                  Label("Short duration may stop before curriculum stages are completed."),
                  Label("Sweep: comma-separated values in one field, e.g. 0,0.01,0.02"),
                  Label(model_help),
-             Label(lambda: backend_status(self.fields["ROLLOUT_BACKEND"].text, unsupported)),
+             Label(lambda: backend_status(self.fields["ROLLOUT_BACKEND"].text, self.unsupported)),
                          ScrollablePane(HSplit(rows)), self.error, self.submit])
         self.application = Application(layout=Layout(layout, focused_element=self.fields["JOB_NAME"]),
             key_bindings=bindings, full_screen=True, input=input, output=output,
@@ -654,6 +720,8 @@ def main(argv=None):
         overrides = json.loads(options.model_options)
         if type(overrides) is not dict:
             raise ValueError("Model overrides must be a JSON object")
+        from simulator.training import models
+        models.load_trusted_models(list(options.trusted_trainer_module))
         descriptor, model_schema = model_configuration(plan, options.trusted_model_module)
         if options.algorithm_present:
             print("true" if "algorithm" in plan else "false")
@@ -710,9 +778,29 @@ def main(argv=None):
                 overrides["hidden_dim"] = options.hidden_width
     except (ValueError, OSError, ImportError) as error:
         parser.exit(1, f"{error}\nNothing submitted.\n")
-    unsupported = (None if options.learner_only else
-                   resident_reason(plan, options.registered_trainer or model_schema is not None or
-                                   "algorithm" in plan or options.trainer is not None))
+    unsupported = None
+    saved_identity = None
+    if not options.learner_only:
+        try:
+            overrides_for_learner = {}
+            for key, value in options.override:
+                if key not in LEARNER_FIELDS:
+                    parser.error("Unsupported learner override")
+                overrides_for_learner[key] = value
+            learner_settings, _ = parse_values(overrides_for_learner)
+            eligibility_plan = plan_with_learner_settings(plan, learner_settings)
+            try:
+                saved_identity = resume_trainer_identity(options.resume_default)
+            except ValueError as error:
+                unsupported = f"Cannot determine compatibility: {error}"
+            else:
+                unsupported = resident_reason(
+                    eligibility_plan, options.registered_trainer, modules=options.trusted_model_module,
+                    trainer_modules=options.trusted_trainer_module, trainer_name=options.trainer,
+                    trainer_version=options.trainer_version, trainer_options=options.trainer_options,
+                    saved_identity=saved_identity)
+        except (ValueError, OSError, ImportError) as error:
+            parser.exit(1, f"{error}\nNothing submitted.\n")
     budgets = stage_budgets(plan)
     updates = budgets.get(options.start_stage_default, budgets[""])
     backend = ("cuda-resident" if options.recommend_backend and unsupported is None and not options.shared_gpu
@@ -727,7 +815,8 @@ def main(argv=None):
               "UPDATES": str(updates),
               "ROLLOUT": options.rollout_default, "CPUS": "8", "MEMORY": "24G", "THREADS": "auto",
               "REPLAY": ("0" if options.registered_trainer or model_schema is not None or
-                         "algorithm" in plan or options.trainer is not None else replay_default(plan)),
+                         "algorithm" in plan or options.trainer is not None or saved_identity is not None
+                         else replay_default(plan)),
               "PROFILE_EVERY": options.profile_every_default,
               "SAVE_EVERY": options.save_every_default, "RESUME": options.resume_default,
               "INITIALIZE": options.initialize_default, "START_STAGE": options.start_stage_default,
@@ -768,7 +857,8 @@ def main(argv=None):
                                     model_schema=model_schema, plan=plan, modules=options.trusted_model_module,
                                     algorithm_kwargs={"trainer_modules": options.trusted_trainer_module,
                                         "trainer_name": options.trainer, "trainer_version": options.trainer_version,
-                                        "trainer_options": options.trainer_options}).run()
+                                        "trainer_options": options.trainer_options},
+                                    registered_trainer=options.registered_trainer and not options.resume_default).run()
     except (KeyboardInterrupt, EOFError):
         parser.exit(1, "Cancelled; nothing submitted.\n")
     except ImportError:

@@ -990,7 +990,7 @@ function renderConfig(config) {
     const metadata = config?.metadata ?? {};
     const environment = metadata.scenario ?? metadata.environment ?? {};
     const experiment = resolvedExperiment(config);
-    const learner = experiment?.learner ?? {};
+    const learner = metadata.trainer?.name === "ppo" ? metadata.trainer.options : experiment?.learner ?? {};
     const policy = metadata.schema?.id ?? options.schema ?? (experiment?.policy ? "Custom layout" : "--");
     const width = metadata.hidden_dim ?? learner.hidden_dim ?? options.hidden_dim;
     element("run-title").textContent = currentRun() ? runTitle(currentRun()) : experiment?.name ?? environment.name ?? "Training overview";
@@ -1004,6 +1004,7 @@ function renderConfig(config) {
         ["Minibatch", format(learner.minibatch_size ?? options.minibatch_size)],
         ["Initialization", options.resume ? "Resumed checkpoint" : options.initialize ? "Transferred weights" : config ? "Fresh weights" : "--"],
     ]);
+    renderModelSummary(config);
     element("arena").scenario = environment;
     element("arena").runId = element("run").value;
     document.dispatchEvent(new CustomEvent("arena-config", { detail: { scenario: environment, runId: element("run").value } }));
@@ -1017,9 +1018,9 @@ function renderConfig(config) {
     const fields = [
         ["Device", options.device], ["Worlds", options.envs], ["Seed", config?.experiment?.seed ?? options.seed],
         ["Learner", metadata.learner ?? (config?.plan ? "Historical research plan" : "Legacy self-play")],
-        ["Learning rate", config?.experiment?.learner?.lr ?? options.lr], ["Rollout steps", options.rollout_steps],
-        ["Epochs / update", config?.experiment?.learner?.epochs ?? options.epochs],
-        ["Minibatch size", config?.experiment?.learner?.minibatch_size ?? options.minibatch_size],
+        ["Learning rate", learner.lr ?? options.lr], ["Rollout steps", options.rollout_steps],
+        ["Epochs / update", learner.epochs ?? options.epochs],
+        ["Minibatch size", learner.minibatch_size ?? options.minibatch_size],
         ["Max ticks / round", metadata.max_ticks ?? options.max_ticks],
         ["Hidden dimension", metadata.hidden_dim ?? options.hidden_dim],
         ["Policy", metadata.schema?.id ?? options.schema],
@@ -1040,6 +1041,29 @@ function renderConfig(config) {
     renderFields("config", fields);
     element("experiment-details").hidden = !experiment;
     element("experiment-json").textContent = experiment ? JSON.stringify(experiment, null, 2) : "";
+}
+
+function renderModelSummary(config) {
+    const metadata = config?.metadata ?? {};
+    const model = metadata.model;
+    const trainer = metadata.trainer;
+    const options = config?.options ?? {};
+    const fields = [
+        ["Architecture", model?.name ? `${model.name} v${model.model_version}` : "Not recorded"],
+        ["Parameters", Number.isSafeInteger(metadata.model_parameters) && metadata.model_parameters >= 0
+            ? format(metadata.model_parameters) : "Not recorded"],
+        ["Trainer", trainer?.name ? `${trainer.name} v${trainer.version}` : options.trainer ?? "Not recorded"],
+        ["Rollout backend", options.effective_rollout_backend ?? metadata.rollout_backend ?? "Not recorded"],
+    ];
+    if (model?.options && typeof model.options === "object" && !Array.isArray(model.options)) {
+        for (const [name, value] of Object.entries(model.options)) {
+            fields.push([`Model option: ${name}`, typeof value === "string" ? value : JSON.stringify(value)]);
+        }
+    }
+    if (model?.name && model.options?.hidden_dim == null && metadata.hidden_dim != null) {
+        fields.push(["Hidden dimension", metadata.hidden_dim]);
+    }
+    renderFields("model-summary", fields);
 }
 
 function resolvedExperiment(config) {

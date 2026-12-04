@@ -118,6 +118,34 @@ class BridgeResearchChecks(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
                          "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_duel_evaluation_uses_training_frozen_snapshot(self):
+        self.scenario.pop("bridge")
+        self.definitions["past"] = {"type": "frozen_self_play", "every_updates": 1, "deterministic": True}
+        plan, suite, cpu_options = self.evaluation_inputs(episodes=5, worlds=3, max_ticks=3)
+        suite["opponents"] = [{"id": "past", "weight": 1}]
+        suite["controls"] = {"fixed": {"movement": "neutral"}}
+        model = ActorCritic(1, 8, action_sizes={"movement": 3}).cuda()
+        source = OpponentPool(self.definitions, self.contract, 3, "cuda", 42, learner=model)
+        source.configure(suite["opponents"])
+        source.capture(model, 1, {"fixed": {"movement": "forward"}}, force=True)
+        source.reset(np.ones(3, dtype=bool))
+        before = source.controllers["past"].snapshot_updates.copy()
+        options = SimpleNamespace(device="cuda", library=os.environ["MCSIM_TEST_CUDA_LIBRARY"], max_ticks=3)
+
+        def verify_snapshot(model, collector, *args):
+            controller = collector.pool.pool.controllers["past"]
+            self.assertEqual(controller.latest_update, 1)
+            self.assertEqual(controller.snapshots[1][1], {"movement": 1})
+            return _resident_duel_evaluation_loop(model, collector, *args)
+
+        with patch("simulator.training.research._resident_duel_evaluation_loop", side_effect=verify_snapshot):
+            actual = _evaluate_duel_resident(model, plan, suite, options, source)
+        expected = evaluate(model.cpu(), plan, suite, cpu_options, torch.device("cpu"), {}, source)
+        self.assertEqual(actual, expected)
+        np.testing.assert_array_equal(source.controllers["past"].snapshot_updates, before)
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
     def test_resident_duel_training_runs_evaluation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -168,6 +196,30 @@ class BridgeResearchChecks(unittest.TestCase):
                 torch.testing.assert_close(evaluated[key], baseline[key], rtol=0, atol=0)
             torch.testing.assert_close(evaluated["research"]["resident_rng"],
                                        baseline["research"]["resident_rng"], rtol=0, atol=0)
+
+            mixed = deepcopy(without_evaluation)
+            mixed["opponents"] = {
+                "checkpoint": {"type": "checkpoint", "path": str(output / "latest.pt"), "deterministic": True},
+                "past": {"type": "frozen_self_play", "every_updates": 1, "deterministic": True}}
+            mixed["mixtures"] = {"mixed": [{"id": name, "weight": 1} for name in mixed["opponents"]]}
+            mixed["stages"][0]["opponents"] = "mixed"
+            mixed["stages"][0]["evaluations"] = {"held": {"every_updates": 1, "episodes": 5, "worlds": 2, "seed": 9}}
+            (root / "mixed.json").write_text(json.dumps(mixed))
+            mixed_flags = flags.copy()
+            mixed_flags[mixed_flags.index("--plan") + 1] = str(root / "mixed.json")
+            mixed_flags[mixed_flags.index("--output") + 1] = str(root / "mixed")
+            mixed_flags[mixed_flags.index("--updates") + 1] = "1"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(mixed_flags), 0)
+                self.assertEqual(main(["--resume", str(root / "mixed/latest.pt"), "--updates", "1",
+                                       "--device", "cuda", "--rollout-backend", "cuda-resident",
+                                       "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"]]), 0)
+            rows = [json.loads(line) for line in (root / "mixed/metrics.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(row["evaluations"]["held"]["backend"] == "cuda-resident" for row in rows))
+            checkpoint = torch.load(root / "mixed/latest.pt", weights_only=True)
+            self.assertEqual(checkpoint["research"]["rollout_backend"], "cuda-resident")
+            self.assertTrue(checkpoint["research"]["completed"])
 
     @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
                          "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
@@ -2814,6 +2866,19 @@ class ResidentOpponentChecks(unittest.TestCase):
         plan["stages"] = plan["stages"][:1]
         self.assertIsNone(resident_unsupported(plan, "cuda"))
         self.assertEqual(arguments(["--rollout-backend", "auto"]).rollout_backend, "auto")
+
+    def test_duel_resident_eligibility_accepts_checkpoint_and_frozen_opponents(self):
+        plan = resolve_plan(short_plan())
+        plan["stages"] = plan["stages"][:1]
+        plan["stages"][0]["scenario"].pop("spawns", None)
+        plan["opponents"] = {"saved": {"type": "checkpoint", "path": "unused.pt"},
+                             "past": {"type": "frozen_self_play", "every_updates": 1}}
+        plan["stages"][0]["opponents"] = [{"id": name, "weight": 1} for name in plan["opponents"]]
+        self.assertIsNone(resident_unsupported(plan, "cuda"))
+        build_info = {name: 1 for name in ("cuda_async_observation_version", "cuda_action_decode_version",
+                                           "cuda_resident_step_version", "cuda_resident_episode_version",
+                                           "cuda_resident_behavior_version")}
+        self.assertIsNone(resident_evaluation_unsupported(plan, plan["stages"][0], "cuda", build_info))
 
     def test_stationary_and_self_play_assembly_and_rng_restore(self):
         contract = resolve_plan(short_plan())["policy"]

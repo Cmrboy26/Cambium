@@ -593,7 +593,7 @@ class PluginModelChecks(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("MCSIM_TEST_CPU_LIBRARY")
                      and importlib.util.find_spec("simulator.training.agent_runtime")
-                     and importlib.util.find_spec("simulator.training.example_actor_critic"),
+                     and importlib.util.find_spec("simulator.training.agents.example_actor_critic"),
                      "Integrated trainer and an isolated CPU library are required")
 class NativeAgentServingChecks(unittest.TestCase):
     def test_native_train_save_serve_and_evaluate(self):
@@ -640,7 +640,7 @@ class NativeAgentServingChecks(unittest.TestCase):
                            "--threads", "1", "--library", os.environ["MCSIM_TEST_CPU_LIBRARY"],
                            "--envs", "2", "--rollout-steps", "2", "--updates", "1", "--max-ticks", "2",
                            "--trainer", "one_step_actor_critic", "--trusted-model-module",
-                           "simulator.training.example_actor_critic"])
+                           "simulator.training.agents.example_actor_critic"])
         self.assertEqual(result, 0)
         paths = (output / "latest.pt", output / "snapshots" / "after.pt")
         for path, kind in zip(paths, ("minecraft_sim_agent_training", "minecraft_sim_agent_policy"), strict=True):

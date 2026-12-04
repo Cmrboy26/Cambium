@@ -274,6 +274,11 @@ For duels, `register_cuda_resident(behavior_events=True)` additionally registers
 the raw per-player wind impulse, mace-smash and grounded events used by evaluation.
 This requires `cuda_resident_behavior_version: 1`; behavior buffers cannot be
 re-registered without recreating the environment.
+For Bridge, `register_cuda_resident(descriptor, bridge_events=True)` optionally
+adds the raw death, respawn, placement, break and round-reset flags; it requires
+`cuda_resident_bridge_events_version: 1`. Score events remain in the existing
+score buffer. Registered trainers request named events through their collection
+requirements; only then does the collector register the additional buffer.
 `step_cuda_resident_async()` advances one tick and
 returns the registered observations and outputs; `reset_cuda_resident_async()`
 resets the worlds selected by the uint8 mask and overwrites observations.
@@ -290,14 +295,15 @@ checks, and close may synchronize. Graph capture is not supported.
 
 Use `--rollout-backend cuda-resident` with `--device cuda` for the opt-in PPO
 path. It requires one arena per stage and fixed or world-sampled spawns/loadouts.
-Duel stages support `stationary_target` and current-policy `self_play`.
-Portable structured Bridge stages also support `bridge_fixed_lane`, compatible
-checkpoint opponents and frozen self-play. Other opponents, multi-arena stages, and per-episode spawn/equipment
+Duel and portable structured Bridge stages support `stationary_target`,
+current-policy `self_play`, compatible checkpoint opponents and frozen self-play.
+Bridge stages also support `bridge_fixed_lane`. Other opponents, multi-arena stages, and per-episode spawn/equipment
 sampling remain on the host path. `--rollout-backend auto` selects the resident
 path only when supported and otherwise logs and records its fallback reason;
 `host` is the default. Eligibility is checked before activation, not as a
 mid-rollout recovery mechanism. Rollouts retain final observations for timeout
-bootstrap and materialize episode/reward summaries at update boundaries.
+bootstrap, or registered PPO's pre-reset values, and materialize
+episode/reward summaries at update boundaries.
 Seat and opponent selection use deterministic per-world episode counters;
 learner and self-play sampling use separate checkpointed PyTorch generators.
 Sequences are reproducible for a given backend and seed but differ from the host
@@ -307,6 +313,11 @@ Native per-world reset counters are saved and restored at checkpoint boundaries
 so those fresh episodes use the next device-side physics seeds.
 Resident collection profiles do not include host-native physics breakdowns.
 No throughput improvement is implied without a matched benchmark.
+Registered PPO can opt in to this path with `--trainer ppo --trainer-options
+'{"sample_style":"resident"}'`. The wrapper uses the existing model unchanged;
+custom registered agents and trainers must declare resident capability. For
+checkpoint migration, RNG differences, event support and plugin contracts, see
+[registered trainer runtime](TRAINER_ADAPTER_WIRING.md).
 
 Host-staged Bridge supports world and episode spawn/equipment sampling with
 `BridgeEpisodeSampler`, separate per-world spawn and equipment RNG streams and
@@ -855,7 +866,8 @@ native library advertising `behavior_events_version: 1`.
 
 When the effective rollout backend is `cuda-resident`, each suite is checked
 independently for resident evaluation. Supported Bridge suites use a portable version-3 or version-4 descriptor and the resident Bridge opponents; supported duel suites use
-stationary or current-policy opponents and require `cuda_resident_behavior_version: 1`.
+stationary, current-policy, compatible checkpoint or frozen self-play opponents
+and require `cuda_resident_behavior_version: 1`.
 Both require one arena and no per-episode spawn/equipment sampling; Bridge also
 requires fixed spawns and equipment. Unsupported suites use host evaluation and
 record `resident_fallback_reason`; each result records its effective `backend`.
@@ -956,7 +968,8 @@ Samples are separate complete duels using a concrete sampled scene, real pool
 opponent, learner side and stage constraints, with semantic replay controls.
 Evaluation/replay must leave learner RNG and subsequent training unchanged.
 
-Research checkpoints retain the PPO envelope and embed the resolved experiment, stage/budget
+Legacy research checkpoints retain the PPO envelope; registered trainers use
+the agent training envelope. Both embed the resolved experiment, stage/budget
 progress, sampler caches/streams, pool/controller state, and opponent identities.
 Resume without `--plan` restores the embedded plan. World count, rollout length,
 episode-limit override and architecture must match. Resume starts fresh episodes,
@@ -1366,6 +1379,9 @@ Bundled Chart.js 4.5.1/MIT supports offline use.
   Use `--port` if occupied; Ctrl+C stops server.
 - The overview leads with experiment identity and a centered curriculum-stage
   browser, then seed/compute/policy/PPO settings, headline metrics and timing.
+  Its model summary shows the recorded model identity, resolved options, actual
+  parameter count, trainer and effective rollout backend. New research runs save
+  these values in `config.json`; missing historical values remain unrecorded.
   Arrows or stage buttons browse conditions without changing training/global charts;
   left/right and Home/End keys also navigate. Current and selected stages are
   separate. Browsing survives refresh; changing runs resets to the current stage.

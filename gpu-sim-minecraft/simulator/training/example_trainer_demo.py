@@ -10,7 +10,7 @@ from simulator.training.agent_api import (
     ObservationFieldSpec, ObservationSpec, TrajectoryBatch, create_agent, create_trainer,
     validate_actions,
 )
-from simulator.training.example_actor_critic import ActorCriticOptions, VoxelOptions
+from simulator.training.agents.example_actor_critic import ActorCriticOptions, VoxelOptions
 
 
 OBSERVATIONS = ObservationSpec((

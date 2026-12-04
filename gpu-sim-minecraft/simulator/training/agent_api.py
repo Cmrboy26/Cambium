@@ -1,14 +1,14 @@
-"""Version 1, framework-neutral PyTorch agent and trainer contracts.
+"""Versioned, framework-neutral PyTorch agent and trainer contracts.
 
-This module is an API, not a collector, trainer, checkpoint format or runtime
-migration. No registry entry imports code; each process must explicitly import
-trusted plugins. The caller validates JSON options before passing typed option
-instances to a factory. A later adapter must connect the existing model
-registry, option validation, collectors, checkpoints and inference service.
+This module defines the API; collectors, adapters, checkpoints and inference
+are implemented separately. No registry entry imports code; each process must
+explicitly import trusted plugins. The caller validates JSON options before
+passing typed option instances to a factory.
 
 An observation field describes one actor; batches have leading [B] or [T, B]
-dimensions. A trajectory's next observations are the actual post-step,
-pre-reset observations, including at termination and truncation. No field is
+dimensions. Retained next observations are actual post-step, pre-reset
+observations, including at termination and truncation. Version 2 trajectories
+may omit them when the trainer only needs derived post-step outputs. No field is
 fabricated. Views are read-only mappings, but their tensors are not immutable.
 Unless a producer specifies otherwise, tensors are borrowed and must be copied
 before the producer reuses its buffers. The caller owns model train/eval mode:
@@ -29,6 +29,15 @@ with register_agent(name, version, factory, options_type=Options), and register
 a TrainerFactory similarly. Factories receive only already-validated options
 instances. Parameters and registered buffers must contain all inference
 preprocessing state; a trainer's exploration/optimizer is not needed to serve.
+
+Resident capability is an explicit opt-in on both registrations. Acting and
+post-step receive complete [B] CUDA batches on the current stream; trajectories
+use [T,B] and stay on that device. Never read a device scalar, transfer to the
+host, or wait during a decision. The resident ActorRng is one checkpointed
+batched stream: actor order affects draws, and it is not equivalent to the
+host collector's per-actor streams. Observations and action outputs can alias
+reusable buffers; copy anything retained beyond the call before reset. Custom
+streams require the plugin to establish ordering and buffer lifetime itself.
 
 Tensor content checks use PyTorch's asynchronous assertion on CUDA to avoid a
 device-to-host synchronization per step. Such failures can surface at a later
@@ -223,9 +232,13 @@ class ObservationBatch:
                 _check(((value >= item.bounds[0]) & (value <= item.bounds[1])).all(),
                        f"Observation {item.name} is outside its bounds")
             if item.categories is not None:
-                allowed = torch.zeros_like(value, dtype=torch.bool)
-                for category in item.categories:
-                    allowed = allowed | (value == category)
+                low, high = min(item.categories), max(item.categories)
+                if len(item.categories) >= 3 and high - low + 1 == len(item.categories):
+                    allowed = (value >= low) & (value <= high)
+                else:
+                    allowed = torch.zeros_like(value, dtype=torch.bool)
+                    for category in item.categories:
+                        allowed = allowed | (value == category)
                 _check(allowed.all(), f"Observation {item.name} has an invalid category")
         object.__setattr__(self, "spec", spec)
         object.__setattr__(self, "fields", values)
@@ -517,20 +530,20 @@ def validate_agent_parameters(agent: Agent) -> None:
 
 @dataclass(frozen=True, init=False)
 class TrajectoryBatch:
-    """Shared [T,B] transitions, with true post-step, pre-reset next observations.
+    """Shared [T,B] transitions, optionally retaining pre-reset next observations.
 
     ``terminated`` is an environment terminal; ``truncated`` is an external
     cutoff. Both may be true when those coincide; a terminal transition must
     not bootstrap even if also truncated. ``episode_start`` marks the
     observation at the beginning of an episode. Identity and requested events/extras are
     supplied by the collector, not synthesized by this API; identities are
-    nonnegative int64. Next observations
-    contain a nonempty ordered subset of observation fields, so a trainer that
-    only bootstraps scalar values need not retain large voxel tensors.
+    nonnegative int64. In v1 next observations contain a nonempty ordered subset
+    of observation fields. V2 also permits None. Retained fields are always
+    true post-step, pre-reset observations, not the next episode's reset state.
     """
 
     observations: ObservationBatch
-    next_observations: ObservationBatch
+    next_observations: ObservationBatch | None
     actions: ActionBatch
     rewards: torch.Tensor
     terminated: torch.Tensor
@@ -540,23 +553,31 @@ class TrajectoryBatch:
     seat_ids: torch.Tensor
     events: Mapping[str, torch.Tensor]
     extras: Mapping[str, torch.Tensor]
+    version: int = 1
 
-    def __init__(self, *, observations: ObservationBatch, next_observations: ObservationBatch,
+    def __init__(self, *, observations: ObservationBatch, next_observations: ObservationBatch | None,
                  actions: ActionBatch, rewards: torch.Tensor, terminated: torch.Tensor,
                  truncated: torch.Tensor, episode_start: torch.Tensor,
                  actor_ids: torch.Tensor, seat_ids: torch.Tensor,
                  events: Mapping[str, torch.Tensor] | None = None,
-                 extras: Mapping[str, torch.Tensor] | None = None) -> None:
+                 extras: Mapping[str, torch.Tensor] | None = None, version: int = 1) -> None:
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("Unsupported trajectory version")
         if (not isinstance(observations, ObservationBatch)
-                or not isinstance(next_observations, ObservationBatch)
-                or len(observations.batch_shape) != 2
-                or observations.batch_shape != next_observations.batch_shape
-                or observations.device != next_observations.device):
+                or len(observations.batch_shape) != 2):
             raise ValueError("Trajectory requires compatible [T,B] observations and pre-reset next observations")
-        next_fields = next_observations.spec.fields
-        next_names = {item.name for item in next_fields}
-        if tuple(item for item in observations.spec.fields if item.name in next_names) != next_fields:
-            raise ValueError("Next observation fields must be an ordered subset of observation fields")
+        if next_observations is None:
+            if version == 1:
+                raise ValueError("Trajectory requires compatible [T,B] observations and pre-reset next observations")
+        else:
+            if (not isinstance(next_observations, ObservationBatch)
+                    or observations.batch_shape != next_observations.batch_shape
+                    or observations.device != next_observations.device):
+                raise ValueError("Trajectory requires compatible [T,B] observations and pre-reset next observations")
+            next_fields = next_observations.spec.fields
+            next_names = {item.name for item in next_fields}
+            if tuple(item for item in observations.spec.fields if item.name in next_names) != next_fields:
+                raise ValueError("Next observation fields must be an ordered subset of observation fields")
         shape, device = observations.batch_shape, observations.device
         if not isinstance(actions, ActionBatch) or actions.batch_shape != shape or actions.device != device:
             raise ValueError("Trajectory actions differ from observation shape or device")
@@ -577,31 +598,50 @@ class TrajectoryBatch:
             object.__setattr__(self, name, value)
         object.__setattr__(self, "events", _extras({} if events is None else events, shape, device, "Events"))
         object.__setattr__(self, "extras", _extras({} if extras is None else extras, shape, device, "Trajectory extras"))
+        object.__setattr__(self, "version", version)
 
 
 @dataclass(frozen=True)
 class CollectionRequirements:
-    """Optional data a collector must explicitly provide; core fields are required."""
+    """Optional data a collector must explicitly provide; core fields are required.
+
+    V2 post_step_extras are derived from pre-reset observations and stored in
+    trajectory extras. Their names must not overlap acting extras. The
+    requirements and trajectory versions must match.
+    """
 
     events: frozenset[str] = frozenset()
     extras: frozenset[str] = frozenset()
     observation_fields: frozenset[str] = frozenset()
     next_observation_fields: frozenset[str] = frozenset()
+    version: int = 1
+    post_step_extras: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
-        for names in (self.events, self.extras, self.observation_fields, self.next_observation_fields):
+        if type(self.version) is not int or self.version not in (1, 2):
+            raise ValueError("Unsupported collection requirements version")
+        for names in (self.events, self.extras, self.observation_fields,
+                      self.next_observation_fields, self.post_step_extras):
             if not isinstance(names, frozenset):
                 raise ValueError("Collection requirements must be frozensets")
             for name in names:
                 _identifier(name, "Collection requirement")
+        if self.version == 1 and self.post_step_extras:
+            raise ValueError("Post-step extras require collection requirements version 2")
+        if self.extras & self.post_step_extras:
+            raise ValueError("Acting and post-step extras must have distinct names")
 
     def validate(self, batch: TrajectoryBatch) -> None:
         if not isinstance(batch, TrajectoryBatch):
             raise ValueError("Collection requirements need a trajectory")
+        if batch.version != self.version:
+            raise ValueError("Trajectory and collection requirements version differ")
+        next_fields = batch.next_observations.fields if batch.next_observations is not None else {}
         if (self.events - batch.events.keys() or self.extras - batch.extras.keys()
+                or self.post_step_extras - batch.extras.keys()
                 or self.observation_fields - batch.observations.fields.keys()
-                or self.next_observation_fields - batch.next_observations.fields.keys()):
-            raise ValueError("Trajectory is missing requested observations, events or extras")
+                or self.next_observation_fields - next_fields.keys()):
+            raise ValueError("Trajectory is missing requested observations, events or extras (including post-step outputs)")
 
 
 class Trainer(ABC):
@@ -610,6 +650,17 @@ class Trainer(ABC):
     @abstractmethod
     def act(self, obs: ObservationBatch, *, fixed: FixedActions, rng: ActorRng) -> ActionBatch:
         raise NotImplementedError
+
+    def post_step(self, obs: ObservationBatch, *, actions: ActionBatch,
+                  fixed: FixedActions) -> Mapping[str, torch.Tensor]:
+        """Consume borrowed post-step, pre-reset observations for requested extras.
+
+        The collector calls this only when post_step_extras are requested. It
+        must verify the requested names and copy the returned tensors into
+        trajectory extras before reset. Observations and returned tensors may
+        alias reusable producer buffers.
+        """
+        raise NotImplementedError("Trainer does not implement post_step")
 
     @abstractmethod
     def update(self, batch: TrajectoryBatch) -> Mapping[str, float | torch.Tensor]:
