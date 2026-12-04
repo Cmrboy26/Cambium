@@ -248,7 +248,13 @@ the task features to their policies.
 Version 3 has the same 17-feature layout and model architecture as version 2,
 but uses `sampling: current_state` and a distinct descriptor identity for host
 and CUDA-resident observations. Version-2 checkpoints are not interchangeable
-with version 3. Host evaluation still requires the declared host capabilities.
+with version 3 for learner initialization or resume. An explicitly configured
+`bridge_v2_on_v3` checkpoint-opponent adapter can instead feed version-3 inputs
+to a legacy version-2 Bridge opponent without rewriting its checkpoint. The
+adapter preserves and records both identities; CPU and CUDA calculations and
+resident sampling may differ numerically or stochastically, so it is not an
+exact continuation of the old experiment. Host evaluation still requires the
+declared host capabilities.
 
 Version 4 appends `own_respawn_age` to those 17 features and requires native
 `bridge_respawn_age_version: 1`. The actor's age starts at zero at match
@@ -265,6 +271,24 @@ learner-only rollout adds 4 bytes per world per step. At 65,536 worlds and
 256 steps these are 512 KiB and 64 MiB respectively. Native age counters add
 two integers per world (512 KiB at that size). These estimates exclude
 alignment and allocator overhead.
+
+Version 5 keeps the version-3 match features and local grid dimensions but
+changes the voxel contract. Its uint8 transport uses 0 for air, 1 for any
+solid block, and 2 for a placement target. The `placement_voxel` agent converts
+these to one float channel with values 0, 1 and -1, respectively. Team and
+base distinctions are intentionally discarded; out-of-grid cells also appear
+as air, although the simulator still rejects edits there.
+
+The target is computed from the current snapshot using the same ray, block
+face, entity obstruction, build-zone, collision, inventory and placement
+checks as the simulator. It assumes unchanged aim and selected hotbar slot,
+and is absent if the selected item is not blocks, the player is caged, dead
+or eating, the next tick's use cooldown has not expired, the placement is
+invalid, or the target falls outside the 5x9x9 window. Other actions,
+including an earlier player's simultaneous action, can change the eventual
+result. The marker is not a prediction after movement, slot selection or
+look deltas. Version 5 requires `bridge_placement_voxels_version: 1`,
+distinct model weights, and does not support the live Minecraft mod.
 
 Optional `task_rewards.opponent_score` pays when the opposing player scores.
 Optional `task_rewards.draw` pays each player once on a match draw, including

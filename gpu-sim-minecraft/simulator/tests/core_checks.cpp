@@ -2663,6 +2663,7 @@ int main(int argc, char** argv) {
         const int pickaxe_check = bridge_match_checks::pickaxeCombat({testTable().data()});
         if (pickaxe_check != 0) throw std::runtime_error("Bridge pickaxe check " + std::to_string(pickaxe_check));
         require(bridge_match_checks::building({testTable().data()}), "Bridge block targeting, placement and breaking");
+        require(bridge_match_checks::placementVoxels({testTable().data()}), "Bridge placement voxel snapshot");
         require(bridge_match_checks::simultaneousBuilding({testTable().data()}), "Bridge ordered simultaneous building");
         require(bridge_match_checks::externalCutoff({testTable().data()}), "Bridge external cutoff retains final state");
         checkGoldenAppleBoundary();

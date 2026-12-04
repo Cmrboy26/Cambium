@@ -17,6 +17,7 @@ from simulator.training.agent_api import (
 from simulator.training.agent_runtime import ActorStreams, act_rows
 from simulator.training.agents.deep_voxel_agent import DeepVoxelAgent, DeepVoxelOptions
 from simulator.training.agents.example_actor_critic import ActorCriticOptions, VoxelOptions
+from simulator.training.agents.placement_voxel_agent import PlacementVoxelAgent, PlacementVoxelOptions
 
 
 OBSERVATIONS = ObservationSpec((
@@ -154,6 +155,35 @@ agent_registration(sys.argv[3], 1)
             with self.subTest(invalid_depth=depth), self.assertRaises(ValueError):
                 create_agent("deep_voxel", 1, observation_spec=OBSERVATIONS, action_spec=ACTIONS,
                              options=DeepVoxelOptions(hidden_layers=depth))
+
+    def test_placement_voxel_encoder_receives_signed_single_channel(self):
+        spec = ObservationSpec((
+            ObservationFieldSpec("scalar", (3,), torch.float32),
+            ObservationFieldSpec("match", (2,), torch.float32),
+            ObservationFieldSpec("voxels", (5, 9, 9), torch.uint8, categories=(0, 1, 2),
+                                 perspective="actor_feet_yaw_placement_v1"),
+        ))
+        agent = create_agent("placement_voxel", 1, observation_spec=spec, action_spec=ACTIONS,
+                             options=PlacementVoxelOptions(channels=2, hidden_dim=8), backend="resident")
+        self.assertIsInstance(agent, PlacementVoxelAgent)
+        voxels = torch.zeros((1, 5, 9, 9), dtype=torch.uint8)
+        voxels[0, 0, 0, :3] = torch.tensor([0, 1, 2], dtype=torch.uint8)
+        obs = ObservationBatch(spec, {"scalar": torch.zeros(1, 3), "match": torch.zeros(1, 2),
+                                      "voxels": voxels})
+        captured = []
+        hook = agent.encoder[0].register_forward_pre_hook(lambda _layer, inputs: captured.append(inputs[0].clone()))
+        try:
+            output = agent(obs)
+        finally:
+            hook.remove()
+        torch.testing.assert_close(captured[0][0, 0, 0, 0, :3], torch.tensor([0., 1., -1.]))
+        output.validate(ACTIONS, obs.batch_shape, obs.device, require_logits=True, require_value=True)
+        with self.assertRaisesRegex(ValueError, "placement-voxel"):
+            create_agent("placement_voxel", 1, observation_spec=OBSERVATIONS, action_spec=ACTIONS,
+                         options=PlacementVoxelOptions(channels=2, hidden_dim=8), backend="resident")
+        with self.assertRaisesRegex(ValueError, "five-category"):
+            create_agent("spatial_voxel", 1, observation_spec=spec, action_spec=ACTIONS,
+                         options=VOXEL_OPTIONS, backend="resident")
 
     def check_batched_act(self, device):
         torch.manual_seed(7)

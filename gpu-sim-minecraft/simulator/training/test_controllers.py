@@ -1099,6 +1099,46 @@ class CheckpointChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a Bridge policy"):
             CheckpointController(self.path, self.contract, 2, bridge_observation=descriptor)
 
+    def test_explicit_v2_checkpoint_adapter_preserves_identity_and_actions(self):
+        source, target = bridge_observation_descriptor(2), bridge_observation_descriptor(3)
+        sizes = dict(zip(self.contract["action_names"], self.contract["action_sizes"]))
+        model = BridgeActorCritic(self.contract["observation_dim"], source, 8, sizes)
+        self.saved["metadata"].update(bridge_observation=source,
+                                      scenario={"experimental_bridge": {"mode": {"name": "bridge", "version": 1}}})
+        self.saved["model"] = model.state_dict()
+        torch.save(self.saved, self.path)
+        original_bytes = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "descriptor differs"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=target)
+        original = CheckpointController(self.path, self.contract, 2, deterministic=True, bridge_observation=source)
+        learner = BridgeActorCritic(self.contract["observation_dim"], target, 8, sizes)
+        adapted = create_controller({"type": "checkpoint", "path": str(self.path), "deterministic": True,
+                                     "observation_adapter": "bridge_v2_on_v3"},
+                                    self.contract, 2, learner=learner)
+        self.assertEqual(adapted.model.descriptor, source)
+        self.assertEqual(adapted.describe["bridge_observation"], source)
+        self.assertEqual(adapted.describe["input_bridge_observation"], target)
+        self.assertEqual(adapted.describe["observation_adapter"], "bridge_v2_on_v3")
+        inputs = {"scalar": observations(self.contract, 2).astype(np.float32),
+                  "match": np.linspace(0, 1, 34, dtype=np.float32).reshape(2, 17),
+                  "voxels": np.arange(2 * 5 * 9 * 9, dtype=np.uint16).reshape(2, 5, 9, 9).astype(np.uint8) % 5}
+        np.testing.assert_array_equal(adapted.act(inputs), original.act(inputs))
+        self.assertEqual(self.path.read_bytes(), original_bytes)
+
+        for invalid_target in (None, source, bridge_observation_descriptor(4)):
+            with self.subTest(target=invalid_target), self.assertRaisesRegex(ValueError, "adapter"):
+                CheckpointController(self.path, self.contract, 2, bridge_observation=invalid_target,
+                                     observation_adapter="bridge_v2_on_v3")
+        with self.assertRaisesRegex(ValueError, "Unsupported checkpoint observation adapter"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=target,
+                                 observation_adapter="unknown")
+        self.saved["metadata"]["model"] = {"format": "minecraft_sim_model", "version": 1,
+                                           "name": "spatial_voxel", "model_version": 1, "options": {}}
+        torch.save(self.saved, self.path)
+        with self.assertRaisesRegex(ValueError, "legacy v2"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=target,
+                                 observation_adapter="bridge_v2_on_v3")
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_structured_cuda_actor_streams_are_independent_and_checkpointed(self):
         descriptor = bridge_observation_descriptor()

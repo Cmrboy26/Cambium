@@ -13,7 +13,8 @@ from pathlib import Path
 import re
 
 from simulator.training.bridge import _intersects, _player_bounds
-from simulator.training.contract import (CAPABILITIES, RULES, resolve_scenario, validate_contract,
+from simulator.training.contract import (BRIDGE_V2_ON_V3, CAPABILITIES, RULES, bridge_observation_descriptor,
+                                         resolve_scenario, validate_contract,
                                          validate_bridge_observation_descriptor)
 from simulator.training.environment import BRIDGE_UNSUPPORTED_REWARDS, REWARD_NAMES, MAX_MAX_TICKS
 from simulator.training.models import validate_model_descriptor
@@ -260,7 +261,9 @@ def _opponents(value, base_dir):
             if not isinstance(opponent.get("options", {}), dict):
                 raise ValueError("Scripted opponent options must be an object")
         elif opponent.get("type") == "checkpoint":
-            fields(opponent, ("type", "path", "sha256", "deterministic"), "checkpoint opponent")
+            fields(opponent, ("type", "path", "sha256", "deterministic", "observation_adapter"), "checkpoint opponent")
+            if "observation_adapter" in opponent and opponent["observation_adapter"] != BRIDGE_V2_ON_V3:
+                raise ValueError("Unsupported checkpoint observation adapter")
             path = Path(_name(opponent.get("path"), "Opponent checkpoint path"))
             path = (path if path.is_absolute() else base_dir / path).resolve()
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -426,6 +429,9 @@ def _resolved(value, base_dir):
         result["bridge_observation"] = validate_bridge_observation_descriptor(result["bridge_observation"])
         _structured_opponents(result.get("opponents"))
     result["opponents"] = _opponents(result.get("opponents"), base_dir)
+    if (any("observation_adapter" in opponent for opponent in result["opponents"].values())
+            and result.get("bridge_observation") != bridge_observation_descriptor(3)):
+        raise ValueError("The Bridge v2-on-v3 opponent adapter requires a version-3 Bridge plan")
     evaluations = _resolved_evaluations(result.get("evaluations", {}), result["policy"], result["opponents"])
     result["evaluations"] = evaluations
     stages = result.get("stages")

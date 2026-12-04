@@ -15,6 +15,7 @@ ACTION_KINDS = {action["name"]: action["kind"] for action in CATALOGUE["actions"
 CAPABILITIES = tuple(CATALOGUE["capabilities"])
 LIMITS = CATALOGUE["limits"]
 RULES = {"simulate_food": False, "natural_regeneration": False}
+BRIDGE_V2_ON_V3 = "bridge_v2_on_v3"
 _EQUIPMENT_MATERIALS = ("leather", "copper", "chainmail", "iron", "golden", "diamond", "netherite")
 _WEAPONS = frozenset({"minecraft:air", *(f"minecraft:{material}_{kind}" for material in _EQUIPMENT_MATERIALS
     if material not in ("leather", "chainmail") for kind in ("sword", "axe")),

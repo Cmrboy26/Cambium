@@ -671,6 +671,39 @@ class NativeAgentIntegrationChecks(unittest.TestCase):
                              "--trainer", "one_step_actor_critic", *self.common])
         self.assertFalse((self.output / "latest.pt").exists())
 
+    def test_placement_voxel_ppo_training_and_resume(self):
+        self.plan["bridge_observation"] = bridge_observation_descriptor(5)
+        self.plan["model"]["name"] = "placement_voxel"
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", "cpu", "--threads", "1", "--library", self.library,
+                 "--updates", "1", "--trusted-model-module",
+                 "simulator.training.agents.placement_voxel_agent", "--trainer", "ppo"]
+        self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                      "--envs", "2", "--rollout-steps", "4", *flags]), 0)
+        first = torch.load(self.output / "latest.pt", weights_only=True)
+        initial = torch.load(self.output / "snapshots" / "initial.pt", weights_only=True)
+        self.assertEqual(first["metadata"]["bridge_observation"], bridge_observation_descriptor(5))
+        self.assertEqual(first["metadata"]["model"]["name"], "placement_voxel")
+        self.assertFalse(torch.equal(first["model"]["agent.encoder.0.weight"],
+                                     initial["model"]["agent.encoder.0.weight"]))
+        from simulator.training.serve import BridgePolicy
+        policy = BridgePolicy(self.output / "latest.pt", deterministic=True)
+        self.assertFalse(policy.info["minecraft_bridge_supported"])
+        voxels = np.zeros((1, 5, 9, 9), dtype=np.uint8)
+        voxels[0, 0, 0, 0] = 2
+        request = {"protocol": 2, "session": "placement-test", "tick": 0, "players": [0],
+                   "contract_hash": policy.info["contract_hash"],
+                   "bridge_observation_hash": policy.info["bridge_observation_hash"],
+                   "observations": {"scalar": np.zeros((1, policy.controller.contract["observation_dim"])).tolist(),
+                                    "match": np.zeros((1, 17)).tolist(), "voxels": voxels.tolist()}}
+        self.assertEqual(len(policy.act(request)["actions"]), 1)
+        request["observations"]["voxels"][0][0][0][0] = 3
+        with self.assertRaisesRegex(ValueError, "Invalid structured Bridge observation"):
+            policy.observations(request)
+        self.assertEqual(self.launch(["--resume", str(self.output / "latest.pt"),
+                                      "--plan", str(self.plan_path), *flags]), 0)
+        self.assertEqual(torch.load(self.output / "latest.pt", weights_only=True)["update"], 2)
+
     def test_native_training_resume_evaluation_opponents_and_fixed(self):
         self.plan["algorithm"] = {"format": "minecraft_sim_algorithm", "version": 1,
                                   "name": "one_step_actor_critic", "algorithm_version": 1,
@@ -1151,6 +1184,97 @@ class NativeAgentIntegrationChecks(unittest.TestCase):
 
     def test_deep_voxel_ppo_host_training_and_resume(self):
         self.check_deep_voxel_ppo_training("cpu", self.library)
+
+    def check_v2_opponent_on_v3(self, device, library, model_name, module):
+        from backend.fast_rl_model import BridgeActorCritic
+        from simulator.training.plans import load_plan
+
+        contract = load_plan(self.plan_path)["policy"]
+        source = bridge_observation_descriptor(2)
+        model = BridgeActorCritic(contract["observation_dim"], source, 8,
+                                  dict(zip(contract["action_names"], contract["action_sizes"])))
+        checkpoint_path = self.root / "v2-opponent.pt"
+        torch.save({"format": "minecraft_sim_ppo", "version": 1, "model": model.state_dict(),
+                    "metadata": {"schema": contract, "contract": contract, "hidden_dim": 8,
+                                 "players_per_environment": 2, "learner": "opponent_pool",
+                                 "bridge_observation": source,
+                                 "scenario": {"experimental_bridge": {"mode": {"name": "bridge", "version": 1}}},
+                                 "controls": {"fixed": {}}}}, checkpoint_path)
+        self.plan["bridge_observation"] = bridge_observation_descriptor(3)
+        if model_name == "bridge_voxel":
+            self.plan.pop("model")
+        else:
+            self.plan["model"] = {"format": "minecraft_sim_model", "version": 1, "name": model_name,
+                                  "model_version": 1, "options": {"channels": 3, "hidden_dim": 12}}
+        self.plan["opponents"]["legacy"] = {"type": "checkpoint", "path": str(checkpoint_path),
+                                              "observation_adapter": "bridge_v2_on_v3"}
+        self.plan["mixtures"]["mixed"] = [{"id": "legacy", "weight": 1}, {"id": "past", "weight": 1}]
+        self.plan["mixtures"]["legacy"] = [{"id": "legacy", "weight": 1}]
+        self.plan["evaluations"]["held"]["overrides"] = {"opponents": "legacy"}
+        from simulator.training.plans import resolve_plan
+        incompatible = deepcopy(self.plan)
+        incompatible["bridge_observation"] = source
+        with self.assertRaisesRegex(ValueError, "requires a version-3 Bridge plan"):
+            resolve_plan(incompatible, self.root)
+        incompatible = deepcopy(self.plan)
+        incompatible["opponents"]["legacy"]["observation_adapter"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "Unsupported checkpoint observation adapter"):
+            resolve_plan(incompatible, self.root)
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", device, "--threads", "1", "--library", library, "--updates", "1"]
+        if module is not None:
+            flags.extend(["--trainer", "ppo", "--trusted-model-module", module])
+        if device == "cuda":
+            flags.extend(["--rollout-backend", "cuda-resident",
+                          "--trainer-options", '{"sample_style":"resident"}'])
+        self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                      "--envs", "4", "--rollout-steps", "4", "--max-ticks", "3", *flags]), 0)
+        first = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(first["metadata"]["bridge_observation"], bridge_observation_descriptor(3))
+        self.assertEqual(first["research"]["rollout_backend"], "cuda-resident" if device == "cuda" else "host")
+        row = json.loads((self.output / "metrics.jsonl").read_text().splitlines()[0])
+        controller = row["evaluations"]["held"]["opponents"][0]["controller"]
+        self.assertEqual(controller["bridge_observation"], source)
+        self.assertEqual(controller["input_bridge_observation"], bridge_observation_descriptor(3))
+        self.assertEqual(controller["observation_adapter"], "bridge_v2_on_v3")
+        if device == "cuda":
+            self.assertEqual(row["evaluations"]["held"]["backend"], "cuda-resident")
+        self.assertEqual(self.launch(["--resume", str(self.output / "latest.pt"), *flags]), 0)
+        resumed = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(resumed["update"], 2)
+
+    def test_v2_opponent_adapter_host_training_and_resume(self):
+        self.check_v2_opponent_on_v3("cpu", self.library, "spatial_voxel",
+                                    "simulator.training.agents.example_actor_critic")
+
+    def test_v2_opponent_adapter_legacy_host_training_and_resume(self):
+        self.check_v2_opponent_on_v3("cpu", self.library, "bridge_voxel", None)
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_v2_opponent_adapter_resident_training_and_resume(self):
+        self.check_v2_opponent_on_v3("cuda", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "deep_voxel",
+                                    "simulator.training.agents.deep_voxel_agent")
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_placement_voxel_ppo_resident_training_and_resume(self):
+        self.plan["bridge_observation"] = bridge_observation_descriptor(5)
+        self.plan["model"]["name"] = "placement_voxel"
+        self.plan_path.write_text(json.dumps(self.plan))
+        flags = ["--device", "cuda", "--rollout-backend", "cuda-resident", "--threads", "1",
+                 "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "1",
+                 "--trusted-model-module", "simulator.training.agents.placement_voxel_agent",
+                 "--trainer", "ppo", "--trainer-options", '{"sample_style":"resident"}']
+        self.assertEqual(self.launch(["--plan", str(self.plan_path), "--output", str(self.output),
+                                      "--envs", "2", "--rollout-steps", "4", *flags]), 0)
+        saved = torch.load(self.output / "latest.pt", weights_only=True)
+        self.assertEqual(saved["metadata"]["bridge_observation"], bridge_observation_descriptor(5))
+        metrics = json.loads((self.output / "metrics.jsonl").read_text().splitlines()[0])
+        self.assertEqual(metrics["rollout_backend"], "cuda-resident")
+        self.assertEqual(self.launch(["--resume", str(self.output / "latest.pt"),
+                                      "--plan", str(self.plan_path), *flags]), 0)
+        self.assertEqual(torch.load(self.output / "latest.pt", weights_only=True)["update"], 2)
 
     @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
                          "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")

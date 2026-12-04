@@ -179,7 +179,7 @@ class BridgePolicy:
                 or match.shape != (count, len(self.info["bridge_observation"]["match_features"])) or match.dtype.kind not in "iuf"
                 or voxels.shape != (count, 5, 9, 9) or voxels.dtype.kind not in "iu"
                 or not np.isfinite(scalar).all() or not np.isfinite(match).all()
-                or (voxels < 0).any() or (voxels >= 5).any()):
+                or (voxels < 0).any() or (voxels >= self.info["bridge_observation"]["voxel_categories"]).any()):
             raise ValueError("Invalid structured Bridge observation shapes or values")
         inputs = {"scalar": scalar.astype(np.float32), "match": match.astype(np.float32),
                   "voxels": voxels.astype(np.uint8)}

@@ -381,16 +381,17 @@ class Environment:
         self._check(function(self._handle, 3, result.ctypes.data, result.size))
         return result
 
-    def bridge_local_voxels(self):
-        """Return the current host-staged Bridge terrain as uint8 [world, player, up, right, forward]."""
+    def bridge_local_voxels(self, *, placement=False):
+        """Return host Bridge voxels, optionally with a placement marker, as uint8 [world, player, up, right, forward]."""
         self._require_open()
         if self._cuda_resident_ready:
             raise RuntimeError("Host state is unavailable after CUDA resident mode activation")
         if self.bridge is None:
             raise RuntimeError("Bridge is not configured")
-        function = getattr(self.native, "mcsim_bridge_local_voxels", None)
-        if function is None or self.build_info.get("bridge_local_voxels_version") != 1:
-            raise RuntimeError("Rebuild minecraft_sim_training for Bridge local voxels")
+        name = "bridge_placement_voxels" if placement else "bridge_local_voxels"
+        function = getattr(self.native, f"mcsim_{name}", None)
+        if function is None or self.build_info.get(f"{name}_version") != 1:
+            raise RuntimeError(f"Rebuild minecraft_sim_training for {name}")
         function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
         function.restype = ctypes.c_int
         voxels = np.empty((self.count, 2, 5, 9, 9), dtype=np.uint8)
@@ -675,10 +676,12 @@ class Environment:
                               or getattr(self.native, "mcsim_register_cuda_bridge_events", None) is None):
             raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident Bridge events")
         if self.bridge is not None:
-            if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] not in (3, 4):
+            if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] not in (3, 4, 5):
                 raise ValueError("CUDA resident Bridge requires a portable observation descriptor")
             if bridge_descriptor["version"] == 4 and self.build_info.get("bridge_respawn_age_version") != 1:
                 raise RuntimeError("Rebuild minecraft_sim_training for Bridge respawn age")
+            if bridge_descriptor["version"] == 5 and self.build_info.get("bridge_placement_voxels_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge placement voxels")
             if self._cuda_resident_buffers is not None:
                 raise RuntimeError("CUDA resident Bridge buffers already registered; recreate the environment")
             if (self.build_info.get("cuda_resident_bridge_version") != 1
@@ -738,7 +741,7 @@ class Environment:
                     buffers["bridge_voxels"].data_ptr(), buffers["bridge_voxels"].numel(),
                     buffers["bridge_scored"].data_ptr(), buffers["bridge_scored"].numel(),
                     buffers["bridge_reward_terms"].data_ptr(), buffers["bridge_reward_terms"].numel(),
-                    3 if bridge_descriptor["version"] == 4 else 2))
+                    4 if bridge_descriptor["version"] == 5 else 3 if bridge_descriptor["version"] == 4 else 2))
             if behavior_events:
                 register_behavior = self.native.mcsim_register_cuda_behavior_events
                 register_behavior.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]

@@ -59,6 +59,9 @@ point it at compatible checkpoints of your own. The validator reads every named
 checkpoint, even when it is only used in a later stage. The wizard stops before
 submission if one is missing. Do not substitute checkpoints without checking
 their policy and experiment compatibility.
+Version-3 Bridge plans can explicitly adapt legacy version-2 checkpoint
+opponents; see the [training guide](../training/AGENTS.md#experimental-bridge-batches)
+for the restrictions and numerical differences.
 
 ## Choose The Right File
 

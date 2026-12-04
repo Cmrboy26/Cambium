@@ -53,6 +53,7 @@ __global__ void orderedTerrainScenario(minecraft_sim::BatchView batch, int* resu
         && bridge_match_checks::kitsAndRefill(batch.math)
         && bridge_match_checks::pickaxeCombat(batch.math) == 0
         && bridge_match_checks::building(batch.math)
+        && bridge_match_checks::placementVoxels(batch.math)
         && bridge_match_checks::simultaneousBuilding(batch.math)
         && golden_apple_checks::run(batch.math) == 0
         && terrain_checks::blockTargeting()

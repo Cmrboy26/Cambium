@@ -740,7 +740,9 @@ class CUDAObservationChecks(unittest.TestCase):
 
                 def compare(actual, scalar):
                     expected = bridge_observation_inputs(cpu, scalar, descriptor)
+                    legacy = bridge_observation_inputs(cpu, scalar, bridge_observation_descriptor(2))
                     for name in expected:
+                        np.testing.assert_array_equal(expected[name], legacy[name])
                         np.testing.assert_allclose(actual[name].cpu().numpy(), expected[name], rtol=0, atol=1e-6)
 
                 def step():
@@ -775,6 +777,68 @@ class CUDAObservationChecks(unittest.TestCase):
                 mask = np.array([True, False])
                 scalar = cpu.reset(mask)
                 outputs["reset_mask"].copy_(torch.as_tensor(mask, device=actions.device, dtype=torch.uint8))
+                compare(cuda.reset_cuda_resident_async(), scalar)
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CPU_LIBRARY")
+                         and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA, MCSIM_TEST_CPU_LIBRARY and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_resident_placement_voxels_match_cpu_through_placement_and_reset(self):
+        from simulator.training.research import bridge_observation_inputs
+
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text())
+        scene["blocks"].append({"from": [0, 2, 1], "to": [0, 2, 1], "block": "minecraft:stone"})
+        scene["players"][1]["position"][0] = -2.5
+        for player in scene["players"]:
+            player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:air"],
+                                 "selected": 1, "arrows": 0, "offhand": "minecraft:air"}
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "weapon", "values": [0, 1]},
+                                {"name": "use_item", "values": [False, True]}]}
+        kit = {"slots": ["sword", "blocks"], "blocks": 4, "golden_apples": 0}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "kits": [kit, kit], "task_rewards": {"score": 2, "win": 5, "loss": -3},
+                  "building": {"zones": [{"min": [-3, 0, -3], "max": [4, 4, 4]}],
+                               "block_range": 4.5, "entity_range": 3.0,
+                               "hardness": 1.0, "mining_speed": 15.0, "correct_tool": True}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "placement.json"
+            path.write_text(json.dumps(scene))
+            options = {"environment": path, "contract": contract, "max_ticks": 100, "seed": 7, "bridge": bridge}
+            with Environment(2, device="cpu", library=os.environ["MCSIM_TEST_CPU_LIBRARY"], **options) as cpu, \
+                 Environment(2, device="cuda", library=os.environ["MCSIM_TEST_CUDA_LIBRARY"], **options) as cuda:
+                descriptor = bridge_observation_descriptor(5)
+                cuda.register_cuda_observations()
+                actions = cuda.register_cuda_actions()
+                buffers = cuda.register_cuda_resident(descriptor, bridge_events=True)
+
+                def compare(actual, scalar):
+                    expected = bridge_observation_inputs(cpu, scalar, descriptor)
+                    for name in expected:
+                        np.testing.assert_allclose(actual[name].cpu().numpy(), expected[name], rtol=0, atol=1e-6)
+                    return expected
+
+                initial = compare(cuda.observe_cuda_async(), cpu.observe())
+                self.assertEqual(int((initial["voxels"][0, 0] == 2).sum()), 1)
+                host_actions = np.zeros((2, 2, 2), dtype=np.int32)
+                host_actions[:, :, 0] = 1
+                host_actions[0, 0, 1] = 1
+                for tick in range(5):
+                    scalar, _, terminated, truncated = cpu.step(host_actions)
+                    actions.copy_(torch.as_tensor(host_actions, device=actions.device))
+                    actual, _ = cuda.step_cuda_resident_async()
+                    cuda.wait_cuda_actions()
+                    compare(actual, scalar)
+                    if tick == 0:
+                        self.assertTrue(cpu.bridge_state()[0]["placed"][0])
+                    self.assertFalse(terminated.any() or truncated.any())
+                mask = np.array([True, False])
+                scalar = cpu.reset(mask)
+                buffers["reset_mask"].copy_(torch.as_tensor(mask, device=actions.device, dtype=torch.uint8))
                 compare(cuda.reset_cuda_resident_async(), scalar)
 
     @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CPU_LIBRARY")

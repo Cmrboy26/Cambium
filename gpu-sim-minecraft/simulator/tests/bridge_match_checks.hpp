@@ -1,6 +1,7 @@
 #pragma once
 
 #include "minecraft_sim/bridge_match.hpp"
+#include "minecraft_sim/bridge_observation.hpp"
 
 namespace bridge_match_checks {
 
@@ -1077,6 +1078,95 @@ MCSIM_HD inline bool buildingConsumers(minecraft_sim::BlockWorldView blocks, min
         && players[0].last_attack.hit_block == blocked
         && (blocked ? players[0].position.x < -0.29 : players[0].position.x > 0.0)
         && arrow.in_ground == blocked;
+}
+
+MCSIM_HD inline int placementMarkers(const std::uint8_t* voxels) {
+    int count = 0;
+    for (int i = 0; i < minecraft_sim::bridge_local_voxel_count; ++i) count += voxels[i] == 2;
+    return count;
+}
+
+MCSIM_HD inline bool placementVoxels(minecraft_sim::MathView math) {
+    using namespace minecraft_sim;
+    Block cells[7 * 8 * 7]{};
+    PlacedBlock overlay[7 * 8 * 7]{};
+    BlockWorldView blocks{cells, 7, 8, 7, -3, 0, -3, overlay};
+    for (int z = -3; z < 4; ++z) {
+        for (int x = -3; x < 4; ++x) cells[blocks.cellIndex(x, 0, z)] = Block::solid;
+    }
+    cells[blocks.cellIndex(0, 2, 1)] = Block::solid;
+    cells[blocks.cellIndex(2, 2, -1)] = Block::solid;
+    PlayerState players[2]{}, initial[2]{};
+    initial[0].position = {0.5, 1.0, -1.5};
+    initial[1].position = {2.5, 1.0, 1.5};
+    initial[1].yaw = 180.0F;
+    Controls queued[2]{}, held[2]{};
+    WorldState world_state;
+    WorldView world(players, queued, held, &world_state, 2, blocks, math);
+    ProjectileWorldState projectiles;
+    BridgeMatchRules rules;
+    rules.cage_ticks = 0;
+    rules.building.enabled = true;
+    rules.building.zone_count = 1;
+    rules.building.zones[0] = {{-3, 0, -3}, {4, 4, 4}};
+    for (int player = 0; player < 2; ++player) {
+        rules.kits[player].explicit_hotbar = true;
+        rules.kits[player].slot_count = 2;
+        rules.kits[player].slots[0] = BridgeHotbarItem::blocks;
+        rules.kits[player].slots[1] = BridgeHotbarItem::sword;
+        rules.kits[player].blocks = 2;
+    }
+    BridgeMatchState state;
+    resetBridgeMatch(world, projectiles, initial, rules, state, 123);
+    overlay[blocks.cellIndex(1, 1, -1)] = PlacedBlock::team1;
+    std::uint8_t voxels[bridge_local_voxel_count]{};
+    for (int player = 0; player < 2; ++player) {
+        if (!bridgePlacementVoxels(world, rules, state, player, voxels) || placementMarkers(voxels) != 1
+            || voxels[0] != 0 || state.kits[player].blocks != 2) return false;
+        const int expected_forward = player == 0 ? 6 : 5;
+        if (voxels[(3 * 9 + 4) * 9 + expected_forward] != 2) return false;
+        if (player == 0 && (voxels[(3 * 9 + 4) * 9 + 7] != 1
+                            || voxels[(2 * 9 + 5) * 9 + 5] != 1)) return false;
+    }
+    state.kits[0].building.use_delay = 2;
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels)) return false;
+    state.kits[0].building.use_delay = 1;
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels) != 1) return false;
+    state.kits[0].building.use_delay = 0;
+    state.kits[0].blocks = 0;
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels)) return false;
+    state.kits[0].blocks = 2;
+    state.cage_remaining = 1;
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels)) return false;
+    state.cage_remaining = 0;
+    players[0].selected_weapon_slot = 1;
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels)) return false;
+    players[0].selected_weapon_slot = 0;
+    rules.building.zones[0].lower.x = 1;
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels)) return false;
+    rules.building.zones[0].lower.x = -3;
+    players[1].position = {0.5, 1.0, -0.5};
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels)) return false;
+    players[1] = initial[1];
+    if (!bridgePlacementVoxels(world, rules, state, 0, voxels) || placementMarkers(voxels) != 1) return false;
+    cells[blocks.cellIndex(0, 2, 1)] = Block::air;
+    cells[blocks.cellIndex(0, 4, 1)] = Block::solid;
+    rules.building.zones[0].upper.y = 8;
+    players[0].pitch = -30.0F;
+    const auto high_target = bridgeInteractionTarget(world, 0, players[0], 4.5, 3.0);
+    TerrainEdit high_cell;
+    if (!bridgePlacementCell(world, high_target, rules.building, 0, 2, high_cell)
+        || high_cell.y != 4 || !bridgePlacementVoxels(world, rules, state, 0, voxels)
+        || placementMarkers(voxels)) return false;
+    cells[blocks.cellIndex(0, 4, 1)] = Block::air;
+    cells[blocks.cellIndex(0, 2, 1)] = Block::solid;
+    players[0].pitch = 0.0F;
+    Controls use;
+    use.use_item = true;
+    world.player(0).setInputs(use);
+    const auto events = processBridgeWorldTick(world, projectiles, initial, rules, state);
+    return events.placed[0] && events.terrain_edits[0].x == 0 && events.terrain_edits[0].y == 2
+        && events.terrain_edits[0].z == 0 && blocks.solid(0, 2, 0);
 }
 
 MCSIM_HD inline bool building(minecraft_sim::MathView math) {

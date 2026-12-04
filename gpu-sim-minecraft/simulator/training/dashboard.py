@@ -5,9 +5,11 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from simulator.training.metrics import CATALOG, EPISODE_FIELDS, recover_rollout
 from simulator.training.analytics_requests import (
@@ -39,6 +41,27 @@ COUNTS = {"update", "samples", "completed_rounds", "terminated_duels", "terminat
           "training_episodes", "training_episode_window"}
 MAX_REPLAY_BYTES = 64 * 1024 * 1024
 MAX_REPLAY_FRAMES = 100001
+LABEL_FILENAME = ".dashboard-run.json"
+LABEL_LOCK_FILENAME = ".dashboard-run.lock"
+MAX_LABEL_BYTES = 16384
+
+
+class LabelConflict(ValueError):
+    """The run label changed or another writer holds the lock."""
+
+
+def validate_label(label):
+    if not isinstance(label, dict) or set(label) != {"name", "notes", "group", "tags"}:
+        raise ValueError("Expected name, notes, group and tags")
+    for key, limit in (("name", 160), ("notes", 2000), ("group", 80)):
+        if not isinstance(label[key], str) or len(label[key]) > limit:
+            raise ValueError(f"{key} must be a string of at most {limit} characters")
+    tags = label["tags"]
+    if (not isinstance(tags, list) or len(tags) > 20
+            or any(not isinstance(tag, str) or not tag or len(tag) > 40 or "," in tag for tag in tags)
+            or len(set(tags)) != len(tags)):
+        raise ValueError("Tags must be unique nonempty strings of at most 40 characters, with at most 20 tags")
+    return label
 
 
 def count(value):
@@ -301,6 +324,7 @@ class RunStore:
         self.explicit = tuple(Path(run).resolve() for run in runs)
         self.discover = discover
         self.summaries = {}
+        self.stages = {}
         self.replay_request_lock = Lock()
         self.analytics_request_lock = Lock()
 
@@ -350,17 +374,26 @@ class RunStore:
                 options = config.get("options", {})
                 metadata = config.get("metadata", {})
                 learner = experiment.get("learner", {})
+                model = metadata.get("model", {})
                 environment = metadata.get("scenario", metadata.get("environment", {}))
                 schema = metadata.get("schema", {})
                 if not all(isinstance(value, dict) for value in
-                           (experiment, options, metadata, learner, environment, schema)):
+                           (experiment, options, metadata, learner, model, environment, schema)):
                     raise ValueError("Expected configuration metadata objects")
+                model_options = model.get("options", {})
+                if not isinstance(model_options, dict):
+                    raise ValueError("Expected model options")
+                width = (model_options.get("hidden_dim", metadata.get("hidden_dim"))
+                         if model.get("name") in ("scalar_mlp", "bridge_voxel") else
+                         model_options.get("hidden_dim") if model else
+                         metadata.get("hidden_dim", learner.get("hidden_dim", options.get("hidden_dim"))))
                 for key, value in (
                     ("experiment_name", experiment.get("name")),
                     ("environment_name", environment.get("name")),
                     ("policy_name", schema.get("id", options.get("schema"))),
+                    ("model_name", model.get("name")),
                     ("seed", experiment.get("seed", options.get("seed"))),
-                    ("hidden_dim", metadata.get("hidden_dim", learner.get("hidden_dim", options.get("hidden_dim")))),
+                    ("hidden_dim", width),
                     ("lr", learner.get("lr", options.get("lr"))),
                 ):
                     if isinstance(value, str) or type(value) in (int, float) and math.isfinite(value):
@@ -372,16 +405,114 @@ class RunStore:
         self.summaries[path] = (signature, result)
         return result
 
+    def latest_stage(self, path):
+        metrics = self.file(path, "metrics.jsonl")
+        if not metrics.is_file():
+            return None
+        stat = metrics.stat()
+        signature = (stat.st_mtime_ns, stat.st_size)
+        cached = self.stages.get(path)
+        if cached and cached[0] == signature:
+            return cached[1]
+        stage = None
+        with metrics.open("rb") as source:
+            start = max(0, stat.st_size - 256 * 1024)
+            source.seek(start)
+            tail = source.read()
+        lines = tail.split(b"\n")
+        if start:
+            lines = lines[1:]
+        if lines:
+            lines = lines[:-1]
+        if lines:
+            try:
+                record = json.loads(lines[-1])
+                if (isinstance(record, dict) and type(record.get("update")) is int and record["update"] > 0
+                        and isinstance(record.get("stage"), str) and record["stage"]):
+                    stage = record["stage"]
+            except (ValueError, UnicodeError):
+                pass
+        self.stages[path] = (signature, stage)
+        return stage
+
+    def read_label(self, path):
+        label_path = self.file(path, LABEL_FILENAME)
+        if label_path.is_symlink():
+            raise ValueError("Run metadata must not be a symlink")
+        try:
+            with label_path.open("rb") as source:
+                raw = source.read(MAX_LABEL_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if len(raw) > MAX_LABEL_BYTES:
+            raise ValueError("Run metadata is too large")
+        try:
+            saved = json.loads(raw)
+            if (not isinstance(saved, dict) or set(saved) != {"version", "revision", "label"}
+                    or type(saved["version"]) is not int or saved["version"] != 1
+                    or not isinstance(saved["revision"], str) or not saved["revision"]
+                    or len(saved["revision"]) > 64):
+                raise ValueError("Unsupported run metadata format")
+            validate_label(saved["label"])
+            return saved
+        except (ValueError, UnicodeError) as error:
+            raise ValueError(f"Invalid run metadata: {error}") from error
+
+    def write_label(self, identity, expected_revision, label):
+        validate_label(label)
+        if expected_revision is not None and (not isinstance(expected_revision, str) or len(expected_revision) > 64):
+            raise ValueError("Invalid metadata revision")
+        path = self.paths().get(identity)
+        if path is None:
+            raise FileNotFoundError("Run not found")
+        lock_path = self.file(path, LABEL_LOCK_FILENAME)
+        try:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as error:
+            raise LabelConflict("Another metadata writer holds the lock; retry or check for a stale lock") from error
+        temporary = None
+        try:
+            existing = self.read_label(path)
+            if (existing["revision"] if existing else None) != expected_revision:
+                raise LabelConflict("Run metadata changed; reload it before saving")
+            saved = {"version": 1, "revision": uuid4().hex, "label": label}
+            target = self.file(path, LABEL_FILENAME)
+            temporary = target.with_name(f"{target.name}.{uuid4().hex}.tmp")
+            with temporary.open("x", encoding="utf-8") as output:
+                json.dump(saved, output, ensure_ascii=False, allow_nan=False)
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, target)
+            return saved
+        finally:
+            try:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            finally:
+                os.close(lock_fd)
+                lock_path.unlink()
+
     def list_runs(self):
         result = []
         paths = self.paths()
         active_paths = set(paths.values())
         self.summaries = {path: summary for path, summary in self.summaries.items() if path in active_paths}
+        self.stages = {path: stage for path, stage in self.stages.items() if path in active_paths}
         for identity, path in paths.items():
             modified = max(self.file(path, name).stat().st_mtime
                            for name in ("config.json", "metrics.jsonl") if self.file(path, name).is_file())
-            result.append({"id": identity, "name": path.name, "path": str(path), "modified": modified,
-                           **self.summary(path)})
+            summary = {**self.summary(path)}
+            summary["warnings"] = list(summary["warnings"])
+            try:
+                summary["label"] = self.read_label(path)
+            except (OSError, ValueError) as error:
+                summary["label_error"] = str(error)
+                summary["warnings"].append(f"Cannot read run metadata: {error}")
+            stage = self.latest_stage(path)
+            if stage is not None:
+                summary["latest_stage"] = stage
+            result.append({"id": identity, "name": path.name, "path": str(path), "modified": modified, **summary})
         return sorted(result, key=lambda run: (run["modified"], run["name"]), reverse=True)
 
     def replay_paths(self, identity):
@@ -629,6 +760,37 @@ def make_server(store, port=8767):
         def do_POST(self):
             route = urlsplit(self.path).path
             prefix = "/api/runs/"
+            if route.startswith(prefix) and route.endswith("/label"):
+                identity = route[len(prefix):-len("/label")]
+                try:
+                    host = self.headers.get("Host", "")
+                    origin = self.headers.get("Origin", "")
+                    address = urlsplit(f"http://{host}")
+                    if (address.hostname not in ("127.0.0.1", "localhost") or not address.port
+                            or origin != f"http://{host}"):
+                        self.reply(403, {"error": "Run metadata writes require the dashboard's local origin"})
+                        return
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError("Expected an application/json request")
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > MAX_LABEL_BYTES:
+                        raise ValueError("Invalid metadata request size")
+                    body = json.loads(self.rfile.read(length))
+                    if not isinstance(body, dict) or set(body) != {"revision", "label"}:
+                        raise ValueError("Expected a revision and label")
+                    saved = store.write_label(identity, body["revision"], body["label"])
+                    self.reply(200, {"label": saved})
+                except FileNotFoundError as error:
+                    self.reply(404, {"error": str(error)})
+                except LabelConflict as error:
+                    self.reply(409, {"error": str(error)})
+                except PermissionError as error:
+                    self.reply(403, {"error": f"Permission denied: {error}"})
+                except (ValueError, UnicodeError) as error:
+                    self.reply(400, {"error": str(error)})
+                except OSError as error:
+                    self.reply(500, {"error": str(error)})
+                return
             for suffix, request_method, conflicts in (
                     ("/replay-request", store.request_replay,
                      (ReplayRequestConflict, ReplayRequestUnsupported)),

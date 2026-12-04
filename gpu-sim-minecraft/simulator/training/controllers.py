@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
 import numpy as np
 
-from simulator.training.contract import (fingerprint, from_legacy, observation_width,
+from simulator.training.contract import (BRIDGE_V2_ON_V3, fingerprint, from_legacy, observation_width,
                                          reject_structured_bridge_checkpoint, validate_contract)
 
 if TYPE_CHECKING:
@@ -726,7 +726,7 @@ class _PolicyController(_BatchedController):
                 or match.dtype != np.float32 or match.shape != (len(scalar), self.model.match_dim)
                 or not np.isfinite(match).all() or not isinstance(voxels, np.ndarray)
                 or voxels.dtype != np.uint8 or voxels.shape != (len(scalar), 5, 9, 9)
-                or (voxels >= 5).any()):
+                or (voxels >= self.model.descriptor["voxel_categories"]).any()):
             raise ValueError("Invalid structured Bridge observations")
         return observations, indices
 
@@ -954,11 +954,11 @@ class FrozenSelfPlayController(SelfPlayController):
 
 class CheckpointController(_PolicyController):
     def __init__(self, path, contract, count, device="cpu", seed=1, deterministic=False,
-                 expected_sha256=None, bridge_observation=None):
+                 expected_sha256=None, bridge_observation=None, observation_adapter=None):
         import torch
-        from simulator.training.contract import validate_bridge_observation_descriptor
+        from simulator.training.contract import bridge_observation_descriptor, validate_bridge_observation_descriptor
         from simulator.training.models import (AGENT_CHECKPOINT_FORMATS, checkpoint_model_descriptor, create_model,
-                                               load_inference_weights, validate_checkpoint_identity,
+                                               legacy_model_descriptor, load_inference_weights, validate_checkpoint_identity,
                                                validate_inference_checkpoint)
         from simulator.training.policies import fixed_indices
 
@@ -982,21 +982,36 @@ class CheckpointController(_PolicyController):
         saved = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
         metadata = validate_inference_checkpoint(saved)
         agent_format = saved["format"] in AGENT_CHECKPOINT_FORMATS
+        if observation_adapter is not None and observation_adapter != BRIDGE_V2_ON_V3:
+            raise ValueError("Unsupported checkpoint observation adapter")
         if (not isinstance(metadata, dict) or metadata.get("players_per_environment") != 2
                 or metadata.get("learner") not in ("both_shared_policy", "opponent_pool")):
             raise ValueError("Checkpoint is not a compatible standalone PPO policy")
         if bridge_observation is None:
+            if observation_adapter is not None:
+                raise ValueError("The Bridge opponent adapter requires structured Bridge observations")
             reject_structured_bridge_checkpoint(metadata)
         else:
             descriptor = validate_bridge_observation_descriptor(bridge_observation)
-            if validate_bridge_observation_descriptor(metadata.get("bridge_observation")) != descriptor:
+            source_descriptor = validate_bridge_observation_descriptor(metadata.get("bridge_observation"))
+            if observation_adapter == BRIDGE_V2_ON_V3:
+                v2, v3 = bridge_observation_descriptor(2), bridge_observation_descriptor(3)
+                v2_layout = {key: value for key, value in v2.items() if key not in ("version", "sampling")}
+                v3_layout = {key: value for key, value in v3.items() if key not in ("version", "sampling")}
+                if (source_descriptor != v2 or descriptor != v3 or v2_layout != v3_layout or agent_format
+                        or checkpoint_model_descriptor(metadata, source_descriptor)
+                        != legacy_model_descriptor(source_descriptor)):
+                    raise ValueError("Bridge v2-on-v3 adapter requires a legacy v2 Bridge checkpoint and v3 inputs")
+                self._description.update(input_bridge_observation=descriptor, observation_adapter=observation_adapter)
+            elif source_descriptor != descriptor:
                 raise ValueError("Checkpoint Bridge observation descriptor differs")
             scenario = metadata.get("scenario", {})
             bridge = scenario.get("experimental_bridge") if isinstance(scenario, dict) else None
             mode = bridge.get("mode") if isinstance(bridge, dict) else None
             if not isinstance(mode, dict) or mode != {"name": "bridge", "version": 1} or type(mode["version"]) is not int:
                 raise ValueError("Checkpoint is not a Bridge policy")
-            self._description["bridge_observation"] = descriptor
+            self._description["bridge_observation"] = source_descriptor
+            bridge_observation = source_descriptor
         descriptors = [metadata[key] for key in ("schema", "contract") if key in metadata]
         if not descriptors or any(fingerprint(_contract(value)) != self.contract_hash
                                   for value in descriptors):
@@ -1073,13 +1088,13 @@ def create_controller(definition, contract, count, device="cpu", seed=1, *, lear
     if kind == "checkpoint":
         from simulator.training.models import bridge_model_descriptor
 
-        _options(definition, ("type", "path", "deterministic", "sha256"))
+        _options(definition, ("type", "path", "deterministic", "sha256", "observation_adapter"))
         path = definition.get("path")
         if not isinstance(path, (str, Path)) or not str(path):
             raise ValueError("Checkpoint controller requires a path")
         return CheckpointController(path, contract, count, device, seed,
                         definition.get("deterministic", False), definition.get("sha256"),
-                        bridge_model_descriptor(learner))
+                        bridge_model_descriptor(learner), definition.get("observation_adapter"))
     raise ValueError(f"Unknown controller type: {kind!r}")
 
 

@@ -8,6 +8,8 @@ and updates its weights. Put new agent modules in this folder. From
   `spatial_voxel` agent and an optional non-PPO trainer.
 - [deep_voxel_agent.py](deep_voxel_agent.py): `deep_voxel`, with the same
   spatial encoder and three dense hidden layers by default, usable with PPO.
+- [placement_voxel_agent.py](placement_voxel_agent.py): `placement_voxel`,
+  with one signed voxel channel and a simulator-computed placement target.
 - [example_voxel_agent.py](example_voxel_agent.py): `example_voxel_cnn`
   agent for the host-staged collector (including CUDA models).
 
@@ -19,6 +21,17 @@ To select the deep example, set the plan's `model` name to `deep_voxel`,
 `hidden_layers` (2-8) in `options`. Trust
 `simulator.training.agents.deep_voxel_agent` in each process. Its architecture
 and checkpoints differ from the original Bridge network.
+
+For the placement agent, use the canonical version-5 descriptor from
+[bridge_observation_descriptors.json](../../../contracts/bridge_observation_descriptors.json)
+and set `model.name` to `placement_voxel`, `model_version` to `1`, with
+optional `channels` and `hidden_dim` options. Trust
+`simulator.training.agents.placement_voxel_agent` in each process. Use a
+fresh checkpoint and a native library built with placement voxel support.
+PPO supports both host and CUDA-resident collection. Version-3/4 checkpoints
+and their opponent adapters are not compatible with this observation.
+See the [Bridge observation contract](../../../docs/bridge_mode_v1.md) for
+the target semantics and limitations.
 
 ## Write and register a model
 

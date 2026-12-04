@@ -138,4 +138,42 @@ MCSIM_HD inline bool bridgeLocalVoxels(BlockWorldView blocks, Vec3 feet, float y
     return true;
 }
 
+MCSIM_HD inline bool bridgePlacementVoxels(WorldView world, const BridgeMatchRules& rules,
+                                            const BridgeMatchState& state, int player, std::uint8_t* output) {
+    if (player < 0 || player >= world.playerCount() || player >= 2) return false;
+    const auto actor = world.player(player).state();
+    if (!bridgeLocalVoxels(world.blocks(), actor.position, actor.yaw, player, output)) return false;
+    for (int index = 0; index < bridge_local_voxel_count; ++index) {
+        output[index] = output[index] == 4 ? 0 : output[index] != 0 ? 1 : 0;
+    }
+
+    const auto& config = rules.kits[player];
+    const auto& kit = state.kits[player];
+    const int slot = actor.selected_weapon_slot;
+    if (state.outcome != BridgeOutcome::ongoing || state.cage_remaining > 0
+        || !actor.alive() || actor.golden_apple_use_ticks > 0 || kit.building.use_delay > 1
+        || !config.explicit_hotbar || slot < 0 || slot >= config.slot_count
+        || config.slots[slot] != BridgeHotbarItem::blocks) return true;
+
+    const auto target = bridgeInteractionTarget(world, player, actor, rules.building.block_range,
+                                                rules.building.entity_range);
+    TerrainEdit candidate;
+    if (!bridgePlacementCell(world, target, rules.building, player, kit.blocks, candidate)) return true;
+    const double reduced = ::fmod(static_cast<double>(actor.yaw), 360.0);
+    const int quarter = reduced >= 0.0
+        ? (reduced < 45.0 ? 0 : reduced < 135.0 ? 1 : reduced < 225.0 ? 2 : reduced < 315.0 ? 3 : 0)
+        : (reduced >= -45.0 ? 0 : reduced >= -135.0 ? 3 : reduced >= -225.0 ? 2 : reduced >= -315.0 ? 1 : 0);
+    const int forward_x[4]{0, -1, 0, 1}, forward_z[4]{1, 0, -1, 0};
+    const int right_x[4]{1, 0, -1, 0}, right_z[4]{0, 1, 0, -1};
+    const double dx = candidate.x - ::floor(actor.position.x);
+    const double dz = candidate.z - ::floor(actor.position.z);
+    const double up = candidate.y - ::floor(actor.position.y) + 2.0;
+    const double right = dx * right_x[quarter] + dz * right_z[quarter] + 4.0;
+    const double forward = dx * forward_x[quarter] + dz * forward_z[quarter] + 4.0;
+    if (up >= 0 && up < 5 && right >= 0 && right < 9 && forward >= 0 && forward < 9) {
+        output[(static_cast<int>(up) * 9 + static_cast<int>(right)) * 9 + static_cast<int>(forward)] = 2;
+    }
+    return true;
+}
+
 }

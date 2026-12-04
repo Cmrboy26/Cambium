@@ -16,7 +16,7 @@ from simulator.training.analytics_requests import (
     AnalyticsRequestUnsupported,
     finish_request as finish_analytics_request,
 )
-from simulator.training.dashboard import RunStore, make_server
+from simulator.training.dashboard import LABEL_FILENAME, LABEL_LOCK_FILENAME, LabelConflict, RunStore, make_server
 from simulator.training.metrics import CATALOG
 from simulator.training.replay_requests import (
     ReplayRequestConflict,
@@ -87,7 +87,7 @@ class DashboardChecks(unittest.TestCase):
         self.assertEqual(positions, sorted(positions), "Run identity and metrics must precede detailed sections")
         for target in ("results", "curriculum", "world", "run-settings", "recent-updates"):
             self.assertIn(f"#{target}", page.links)
-        self.assertEqual(list(page.navigation), ["overview", "results", "replays", "configuration"])
+        self.assertEqual(list(page.navigation), ["library", "overview", "results", "replays", "configuration"])
         self.assertEqual(page.navigation["overview"]["aria-current"], "page")
         for identity in ("results", "world", "run-settings", "recent-updates"):
             self.assertIn("hidden", page.pages[identity], "Only overview is visible on initial load")
@@ -206,7 +206,7 @@ const experiment = {format:'minecraft_sim_experiment',version:1,name:'<img src=x
 const config = {options:{device:'cpu',updates:1000,seed:0},metadata:{environment:scene('deployment'),
     learner:'opponent_pool',reward_weights:{doing_damage:1},
     model:{name:'deep_voxel',model_version:1,options:{channels:8,hidden_dim:128,hidden_layers:4,label:'<test>'}},
-    model_parameters:82481,trainer:{name:'ppo',version:1,options:{lr:0.02,epochs:4,minibatch_size:32}},
+    hidden_dim:64,model_parameters:82481,trainer:{name:'ppo',version:1,options:{lr:0.02,epochs:4,minibatch_size:32}},
     rollout_backend:'cuda-resident'},experiment};
 context.fixture=config;
 vm.runInContext('records=[]; renderConfig(fixture); renderCurriculum();',context);
@@ -215,6 +215,12 @@ assert.equal(text('run-title'),experiment.name,'Run identity must be literal tex
 assert.match(text('run-identity'),/Seed 17.*Compute cpu.*Learning rate 0.02.*PPO epochs 4.*Minibatch 32/);
 assert.match(text('model-summary'),/Architecture deep_voxel v1.*Parameters 82,481.*Trainer ppo v1.*Rollout backend cuda-resident/);
 assert.match(text('model-summary'),/Model option: channels 8.*Model option: hidden_dim 128.*Model option: hidden_layers 4.*Model option: label <test>/);
+assert.match(text('run-identity'),/width 128/);
+vm.runInContext(`renderModelSummary({metadata:{model:{name:'custom_agent',model_version:1,options:{width:24}},
+    hidden_dim:999}});`,context);
+assert.match(text('model-summary'),/Model option: width 24/);
+assert.doesNotMatch(text('model-summary'),/Hidden dimension 999/);
+vm.runInContext('renderModelSummary(fixture)',context);
 assert.match(text('run-context'),/Aim environment.*target.*100%.*attack=false/);
 assert.equal(text('run-stage-status'),text('curriculum-status'));
 assert.equal(hidden('milestone-browser'),false);
@@ -272,7 +278,7 @@ vm.runInContext('renderCurriculum();',context);
 assert.ok(conditionCharts.slice(-2).every(chart=>chart.ctx),'Refreshing a revisited stage must not reuse destroyed contexts');
 document.getElementById('milestone-previous').onclick();
 assert.match(text('stage-context'),/Aim environment.*Flat.*target.*100%.*attack=false/);
-assert.match(text('config'),/Seed 17.*Learning rate 0.01/);
+assert.match(text('config'),/Seed 17.*Learning rate 0.02.*Hidden dimension 128/);
 assert.equal(hidden('experiment-details'),false);
 assert.equal(document.getElementById('experiment-details').open,undefined,'Research details must default collapsed');
 assert.equal(text('curriculum-title'),experiment.name,'Labels must be literal text');
@@ -701,12 +707,12 @@ class Node {
     focus() {document.activeElement=this;}
 }
 const nodes=new Map();
-const pages=['overview','results','world','run-settings','curriculum','recent-updates'].map((id,index)=>{
-    const node=new Node();node.dataset.page=['overview','results','replays','configuration','overview','results'][index];
+const pages=['run-library','overview','results','world','run-settings','curriculum','recent-updates'].map((id,index)=>{
+    const node=new Node();node.dataset.page=['library','overview','results','replays','configuration','overview','results'][index];
     nodes.set(id,node);return node;
 });
 nodes.get('curriculum').dataset.available='false';
-const links=['overview','results','replays','configuration'].map(view=>{
+const links=['library','overview','results','replays','configuration'].map(view=>{
     const node=new Node('a');node.dataset.view=view;return node;
 });
 const document={activeElement:null,events:[],
@@ -716,20 +722,38 @@ const document={activeElement:null,events:[],
     addEventListener(){},dispatchEvent(event){this.events.push(event);}};
 const saved=new Map();
 const localStorage={getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value)};
+const shared=new Map();
+let failure='';
+let revision=0;
+async function fetch(url,options) {
+    if (!options?.method) {
+        const runs=vm.runInContext('runEntries',context).map(run=>({...run,label:shared.get(run.id)??null}));
+        return {ok:true,json:async()=>({runs})};
+    }
+    if (failure) return {ok:false,status:409,json:async()=>({error:failure})};
+    const id=url.split('/')[3], body=JSON.parse(options.body), previous=shared.get(id);
+    if ((previous?.revision??null)!==body.revision)
+        return {ok:false,status:409,json:async()=>({error:'Run metadata changed'})};
+    const label={version:1,revision:'revision-'+(++revision),label:body.label};
+    shared.set(id,label);
+    return {ok:true,json:async()=>({label})};
+}
 const context=vm.createContext({document,Intl,localStorage,window:{location:{hash:''},addEventListener(){}},
+    fetch,
     CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}}});
 vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
 const evaluate=code=>JSON.parse(JSON.stringify(vm.runInContext(code,context)));
 const get=id=>document.getElementById(id);
+(async()=>{
 vm.runInContext(`runEntries=[
-    {id:'a',name:'job-20',path:'/runs/a',modified:100,experiment_name:'Shield axe',seed:42,hidden_dim:512,lr:.0003},
+    {id:'a',name:'job-20',path:'/runs/a',modified:100,experiment_name:'Shield axe',model_name:'deep_voxel',latest_stage:'fight',seed:42,hidden_dim:512,lr:.0003},
     {id:'b',name:'job-9',path:'/runs/b',modified:200,experiment_name:'Baseline',seed:7,hidden_dim:256,lr:.001}
 ]; element('run').value='a'; initRunPicker(); renderRunPicker();`,context);
 assert.deepEqual(evaluate('sortRuns(runEntries).map(run=>run.id)'),['b','a'],'Activity date must override directory name');
 assert.deepEqual(evaluate("searchRuns(runEntries,'WIDTH 512 seed 42 3e-4').map(run=>run.id)"),['a']);
 assert.deepEqual(evaluate("searchRuns(runEntries,'unknown').map(run=>run.id)"),[]);
 assert.match(get('run-current').textContent,/Shield axe/);
-assert.match(get('run-current-meta').textContent,/Width 512.*LR 0.0003.*Updated/);
+assert.match(get('run-current-meta').textContent,/Model deep_voxel.*Width 512.*LR 0.0003.*Latest rollout: fight.*Updated/);
 get('run-search').value='missing';
 vm.runInContext('renderRunPicker();',context);
 assert.match(get('run-options').textContent,/No matching runs/);
@@ -738,35 +762,70 @@ get('run-search').value='';
 vm.runInContext('renderRunPicker();',context);
 get('run-display-name').value='<img src=x onerror=alert(1)>';
 get('run-notes').value='Wider network experiment';
-vm.runInContext('saveRunLabel({preventDefault(){}});',context);
+get('run-group').value='Experiments';
+get('run-tags').value='wide, baseline';
+await vm.runInContext('saveRunLabel({preventDefault(){}});',context);
 assert.equal(get('run-title').textContent,'<img src=x onerror=alert(1)>','Labels must remain literal text');
-assert.match(get('run-label-status').textContent,/Saved in this browser/);
+assert.match(get('run-label-status').textContent,/Saved shared/);
 assert.deepEqual(evaluate("searchRuns(runEntries,'wider network').map(run=>run.id)"),['a']);
-assert.equal(JSON.parse([...saved.values()][0])['/runs/a'].notes,'Wider network experiment');
-vm.runInContext('runPreferences={};loadRunPreferences();',context);
-assert.equal(evaluate("runTitle(runEntries[0])"),'<img src=x onerror=alert(1)>','Labels must survive a reload');
+assert.deepEqual(evaluate("searchRuns(runEntries,'experiments baseline fight').map(run=>run.id)"),['a']);
+assert.equal(shared.get('a').label.notes,'Wider network experiment');
+assert.match(get('run-options').textContent,/Experiments.*Tags: wide, baseline/);
+assert.equal(get('run-groups').children[0].value,'Experiments');
+let groupInput=get('run-options').querySelectorAll('input').find(input=>input.dataset.runId==='a');
+groupInput.value='Trials';
+groupInput.listeners.input();
+groupInput.focus();
+vm.runInContext('runEntries[0].modified++;renderRunPicker();',context);
+assert.equal(document.activeElement,groupInput,'Polling must not interrupt typing a group');
+document.activeElement=null;
+await vm.runInContext('moveRunGroup(runEntries[0]);',context);
+assert.equal(shared.get('a').label.group,'Trials');
+assert.equal(shared.get('a').label.notes,'Wider network experiment','Moving groups must retain other details');
+assert.match(get('run-options').textContent,/Trials/);
+groupInput=get('run-options').querySelectorAll('input').find(input=>input.dataset.runId==='a');
+groupInput.value='Another group';
+groupInput.listeners.input();
+failure='Run metadata changed';
+await vm.runInContext('moveRunGroup(runEntries[0]);',context);
+assert.match(get('run-options').textContent,/Could not move.*changed/);
+assert.equal(shared.get('a').label.group,'Trials','A conflict must not move the run');
+failure='';
+await vm.runInContext('resetRunGroup(runEntries[0]);',context);
+assert.equal(get('run-options').querySelectorAll('input').find(input=>input.dataset.runId==='a').value,'Trials');
+vm.runInContext('labelRun=null;renderRunLabel();',context);
 get('run-display-name').value='Unsaved draft';
 vm.runInContext('renderRunPicker();',context);
 assert.equal(get('run-display-name').value,'Unsaved draft','Polling must not overwrite an in-progress label edit');
-context.localStorage.setItem=()=>{throw new Error('quota exceeded');};
-vm.runInContext('saveRunLabel({preventDefault(){}});',context);
-assert.match(get('run-label-status').textContent,/Could not save.*quota exceeded/);
+failure='Run metadata changed';
+await vm.runInContext('saveRunLabel({preventDefault(){}});',context);
+assert.match(get('run-label-status').textContent,/Could not save.*changed/);
 assert.notEqual(evaluate("runTitle(runEntries[0])"),'Unsaved draft','Failed writes must not look saved');
-context.localStorage.setItem=(key,value)=>saved.set(key,value);
+assert.equal(get('run-display-name').value,'Unsaved draft','Conflicts must preserve the draft');
+failure='';
 get('run-display-name').value='';
 get('run-notes').value='';
-vm.runInContext('saveRunLabel({preventDefault(){}});',context);
+await vm.runInContext('saveRunLabel({preventDefault(){}});',context);
 assert.equal(evaluate("runTitle(runEntries[0])"),'Shield axe','Clearing the label restores the recorded name');
+saved.set('cambium.run-labels.v1',JSON.stringify({'/runs/a':{name:'old',notes:'old notes'},
+    '/runs/b':{name:'imported',notes:'browser notes'},'/runs/missing':{name:'lost',notes:''}}));
+vm.runInContext('loadRunPreferences();renderRunPicker();',context);
+assert.match(get('run-import-preview').textContent,/already exists.*Ready to import.*No matching run/);
+await vm.runInContext('importRunLabels();',context);
+assert.equal(shared.get('a').label.name,'','Import must not overwrite shared metadata');
+assert.equal(shared.get('b').label.name,'imported');
+assert.match(get('run-import-status').textContent,/Imported 1/);
+assert.ok(saved.has('cambium.run-labels.v1'),'Import must retain browser labels');
 saved.set('cambium.run-labels.v1','[]');
 vm.runInContext('loadRunPreferences();',context);
-assert.match(get('run-label-status').textContent,/Could not load.*invalid format/);
+assert.match(get('run-import-status').textContent,/Could not load.*invalid format/);
 vm.runInContext('showPage("results");',context);
 assert.equal(get('results').hidden,false);
 assert.equal(get('recent-updates').hidden,false);
 assert.equal(get('overview').hidden,true);
 assert.equal(get('world').hidden,true);
-assert.equal(links[1].attributes['aria-current'],'page');
-assert.equal(links[0].attributes['aria-current'],undefined);
+assert.equal(links[2].attributes['aria-current'],'page');
+assert.equal(links[1].attributes['aria-current'],undefined);
 assert.equal(document.events.at(-1).detail.page,'results');
 vm.runInContext('showPage("overview");',context);
 assert.equal(get('curriculum').hidden,true,'Unavailable curriculum must not be exposed by navigation');
@@ -777,16 +836,13 @@ context.window.location.hash='#unknown';
 vm.runInContext('navigateHash();',context);
 assert.equal(get('overview').hidden,false);
 vm.runInContext('let refreshCount=0; refresh=()=>{refreshCount++;};',context);
-get('run-options').children[0].focus();
+get('run-options').querySelectorAll('button')[0].focus();
 const focused=document.activeElement.dataset.runId;
 vm.runInContext('runEntries[0].modified++; renderRunPicker();',context);
 assert.equal(document.activeElement.dataset.runId,focused,'Polling must preserve keyboard focus in the picker');
-get('run-picker').listeners.keydown({key:'Escape',preventDefault(){},target:get('run-search')});
-assert.equal(get('run-picker').open,false);
-assert.equal(document.activeElement,get('run-picker-toggle'));
 vm.runInContext('selectRun("b");',context);
 assert.equal(get('run').value,'b');
-assert.equal(get('run-display-name').value,'');
+assert.equal(get('run-display-name').value,'imported');
 assert.equal(evaluate('refreshCount'),1);
 context.Chart={helpers:{getRelativePosition:event=>({x:event.x,y:event.y})}};
 const chart={canvas:new Node('canvas'),data:{datasets:[{},{},{}]},visible:[true,true,true],updates:0,
@@ -820,6 +876,7 @@ chart.data.datasets=[{}];chart.visible=[true];
 vm.runInContext('soloLegend(chart,0);legendSolo.afterInit(chart);',context);
 assert.deepEqual(chart.visible,[true]);
 assert.equal(chart.canvas.listeners.contextmenu,undefined,'Single-series charts retain normal context menus');
+})().catch(error=>{console.error(error);process.exitCode=1;});
 """, str(script)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1440,6 +1497,69 @@ assert.equal(evaluate("charts.get('opponent-win-chart').isDatasetVisible(1)"),fa
         self.assertEqual(self.store.list_runs()[0]["warnings"], [])
         self.assertNotIn("experiment_name", self.store.list_runs()[0])
 
+    def test_run_labels_are_atomic_versioned_and_do_not_touch_training(self):
+        identity = self.store.list_runs()[0]["id"]
+        label = {"name": "Baseline", "notes": "First", "group": "Experiments", "tags": ["wide", "seed-1"]}
+        config_before = (self.run_dir / "config.json").read_bytes()
+        metrics_before = self.metrics.read_bytes()
+        first = self.store.write_label(identity, None, label)
+        self.assertEqual(self.store.list_runs()[0]["label"], first)
+        with self.assertRaises(LabelConflict):
+            self.store.write_label(identity, None, {**label, "name": "stale"})
+        self.assertEqual(self.store.read_label(self.run_dir), first)
+        with mock.patch("simulator.training.dashboard.os.replace", side_effect=OSError("disk failure")):
+            with self.assertRaisesRegex(OSError, "disk failure"):
+                self.store.write_label(identity, first["revision"], {**label, "name": "new"})
+        self.assertEqual(self.store.read_label(self.run_dir), first)
+        self.assertFalse((self.run_dir / LABEL_LOCK_FILENAME).exists())
+        self.assertFalse(list(self.run_dir.glob(f"{LABEL_FILENAME}.*.tmp")))
+        second = self.store.write_label(identity, first["revision"], {**label, "name": "new"})
+        self.assertNotEqual(first["revision"], second["revision"])
+        self.assertEqual((self.run_dir / "config.json").read_bytes(), config_before)
+        self.assertEqual(self.metrics.read_bytes(), metrics_before)
+        (self.run_dir / LABEL_LOCK_FILENAME).write_text("stale")
+        with self.assertRaisesRegex(LabelConflict, "stale lock"):
+            self.store.write_label(identity, second["revision"], label)
+        (self.run_dir / LABEL_LOCK_FILENAME).unlink()
+        (self.run_dir / LABEL_FILENAME).write_text("{invalid")
+        entry = self.store.list_runs()[0]
+        self.assertIn("Invalid run metadata", entry["label_error"])
+        with self.assertRaises(ValueError):
+            self.store.write_label(identity, None, label)
+        self.assertEqual((self.run_dir / LABEL_FILENAME).read_text(), "{invalid")
+
+    def test_concurrent_dashboard_writers_cannot_overwrite(self):
+        identity = self.store.list_runs()[0]["id"]
+        label = {"name": "first", "notes": "", "group": "", "tags": []}
+        barrier = threading.Barrier(2)
+        outcomes = []
+        def write(name):
+            store = RunStore(self.root / "runs")
+            barrier.wait(timeout=5)
+            try:
+                store.write_label(identity, None, {**label, "name": name})
+                outcomes.append("saved")
+            except LabelConflict:
+                outcomes.append("conflict")
+        workers = [threading.Thread(target=write, args=(name,)) for name in ("one", "two")]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+        self.assertCountEqual(outcomes, ["saved", "conflict"])
+        self.assertIn(self.store.read_label(self.run_dir)["label"]["name"], ("one", "two"))
+
+    def test_run_summary_reads_only_last_complete_stage(self):
+        config = {"metadata": {"model": {"name": "deep_voxel", "options": {"hidden_dim": 128}}}}
+        (self.run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        self.metrics.write_bytes(b'{"update":1,"stage":"aim"}\n{"update":2,"stage":"fight"}\n{"update":3,')
+        summary = self.store.list_runs()[0]
+        self.assertEqual((summary["model_name"], summary["hidden_dim"], summary["latest_stage"]),
+                         ("deep_voxel", 128, "fight"))
+        self.metrics.write_bytes(b'{"update":1,"stage":"aim"}\n' + b"x" * (256 * 1024) + b"\n")
+        self.assertNotIn("latest_stage", self.store.list_runs()[0])
+
     def test_run_order_uses_activity_dates_not_names(self):
         for path in (self.metrics, self.run_dir / "config.json"):
             os.utime(path, (100, 100))
@@ -1750,6 +1870,41 @@ assert.equal(evaluate("charts.get('opponent-win-chart').isDatasetVisible(1)"),fa
         self.assertEqual(status["request"]["optimization_profile"], profile)
         self.assertEqual(status["request"]["update"], 8)
         self.assertNotEqual(self.store.request_analytics(identity)["request_id"], request["request_id"])
+
+    def test_http_run_labels_report_conflicts_permissions_and_origin(self):
+        identity = self.store.list_runs()[0]["id"]
+        label = {"name": "Test", "notes": "", "group": "Group", "tags": ["tag"]}
+        with make_server(self.store, 0) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                url = base + f"/api/runs/{identity}/label"
+                def request(origin=base, revision=None):
+                    body = json.dumps({"revision": revision, "label": label}).encode()
+                    return Request(url, body, headers={"Content-Type": "application/json", "Origin": origin})
+                for origin in ("http://example.com", ""):
+                    with self.assertRaises(HTTPError) as failure:
+                        urlopen(request(origin), timeout=3)
+                    self.assertEqual(failure.exception.code, 403)
+                    failure.exception.close()
+                with urlopen(request(), timeout=3) as response:
+                    saved = json.load(response)["label"]
+                    self.assertEqual(saved["label"], label)
+                with self.assertRaises(HTTPError) as failure:
+                    urlopen(request(), timeout=3)
+                self.assertEqual(failure.exception.code, 409)
+                failure.exception.close()
+                with mock.patch.object(self.store, "write_label", side_effect=PermissionError("read-only")):
+                    with self.assertRaises(HTTPError) as failure:
+                        urlopen(request(revision=saved["revision"]), timeout=3)
+                self.assertEqual(failure.exception.code, 403)
+                self.assertIn("Permission denied", json.load(failure.exception)["error"])
+                failure.exception.close()
+                self.assertEqual(self.store.read_label(self.run_dir), saved)
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
 
     def test_http_replay_request_routes(self):
         self.write_replay()

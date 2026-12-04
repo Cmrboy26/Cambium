@@ -60,8 +60,9 @@ def bridge_observation_inputs(environment, scalar, descriptor=None, states=None)
     match = environment.bridge["match"]
     states = environment.bridge_state() if states is None else states
     kits = [environment.bridge_kits(player) for player in (0, 1)]
-    voxels = environment.bridge_local_voxels()
     version = 1 if descriptor is None else validate_bridge_observation_descriptor(descriptor)["version"]
+    voxels = (environment.bridge_local_voxels(placement=True) if version == 5
+              else environment.bridge_local_voxels())
     features = np.empty((environment.count, 2, 10 if version == 1 else 18 if version == 4 else 17), dtype=np.float32)
     for world, state in enumerate(states):
         for player in (0, 1):
@@ -152,7 +153,7 @@ def resident_unsupported(plan, device):
             if reason:
                 return f"Stage {stage['name']!r}: {reason}"
             descriptor = plan.get("bridge_observation")
-            if descriptor is None or validate_bridge_observation_descriptor(descriptor)["version"] not in (3, 4):
+            if descriptor is None or validate_bridge_observation_descriptor(descriptor)["version"] not in (3, 4, 5):
                 return f"Stage {stage['name']!r} requires a portable Bridge observation descriptor"
         if len(scenario["arenas"]) != 1:
             return f"Stage {stage['name']!r} has multiple arenas"
@@ -1216,9 +1217,10 @@ def collect(model, worlds, pool, observations, steps, device, fixed, profile=Fal
                                               for controller in pool.controllers.values())):
             raise ValueError("Structured Bridge opponent pool differs from the world contract")
         if any(isinstance(controller, (SelfPlayController, CheckpointController)) and
-               (controller.describe.get("bridge_observation") != model.descriptor
+               (controller.describe.get("input_bridge_observation",
+                                        controller.describe.get("bridge_observation")) != model.descriptor
                 or bridge_model_descriptor(controller.model) is None
-                or controller.model.descriptor != model.descriptor
+                or controller.model.descriptor != controller.describe.get("bridge_observation")
                 or type(controller) is SelfPlayController and controller.model is not model)
                for controller in pool.controllers.values()):
             raise ValueError("Structured Bridge opponent model descriptor differs from the learner")

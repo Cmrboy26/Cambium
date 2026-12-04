@@ -81,7 +81,11 @@ class InferenceChecks(unittest.TestCase):
         descriptor["match_features"][-1] = "opponent_respawn_age"
         with self.assertRaisesRegex(ValueError, "descriptor"):
             validate_bridge_observation_descriptor(descriptor)
-        for version in (0, 5, True, "3"):
+        placement = bridge_observation_descriptor(5)
+        self.assertEqual(placement["voxel_categories"], 3)
+        self.assertEqual(placement["match_features"], bridge_observation_descriptor(3)["match_features"])
+        self.assertEqual(validate_bridge_observation_descriptor(placement), placement)
+        for version in (0, 6, True, "3"):
             with self.assertRaisesRegex(ValueError, "descriptor"):
                 bridge_observation_descriptor(version)
 

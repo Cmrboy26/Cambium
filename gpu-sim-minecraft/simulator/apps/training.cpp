@@ -1278,6 +1278,7 @@ MCSIM_EXPORT const char* mcsim_build_info() {
         {"bridge_shared_reward_version", 1},
         {"bridge_outcome_reward_version", 1},
         {"bridge_local_voxels_version", 1},
+        {"bridge_placement_voxels_version", 1},
         {"bridge_host_match_features_version", 1},
         {"bridge_respawn_age_version", 1},
         {"bridge_terrain_generation_version", 1},
@@ -1595,6 +1596,28 @@ MCSIM_EXPORT int mcsim_bridge_local_voxels(void* handle, std::uint8_t* output, s
                 if (!bridgeLocalVoxels(batch.blocks[world], actor.position, actor.yaw, player,
                                        voxels.data() + index * bridge_local_voxel_count)) {
                     throw std::runtime_error("Invalid Bridge local voxel snapshot");
+                }
+            }
+        }
+        std::copy(voxels.begin(), voxels.end(), output);
+    });
+}
+MCSIM_EXPORT int mcsim_bridge_placement_voxels(void* handle, std::uint8_t* output, std::size_t count) {
+    return protect([&] {
+        if (!handle || !output) throw std::invalid_argument("Null Bridge placement voxel argument");
+        auto& batch = *static_cast<TrainingBatch*>(handle);
+        batch.requireHostState();
+        if (!batch.bridge_enabled) throw std::invalid_argument("Bridge is not configured");
+        const auto expected = batch.players.size() * std::size_t(bridge_local_voxel_count);
+        if (count != expected) throw std::invalid_argument("Invalid Bridge placement voxel buffer size");
+        std::vector<std::uint8_t> voxels(expected);
+        for (std::size_t world = 0; world < batch.worlds.size(); ++world) {
+            for (int player = 0; player < 2; ++player) {
+                const auto index = world * 2 + player;
+                if (!bridgePlacementVoxels(batch.view().world(static_cast<int>(world)), batch.bridge_rules,
+                                           batch.bridge_states[world], player,
+                                           voxels.data() + index * bridge_local_voxel_count)) {
+                    throw std::runtime_error("Invalid Bridge placement voxel snapshot");
                 }
             }
         }

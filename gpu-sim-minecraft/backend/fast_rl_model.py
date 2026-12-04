@@ -73,6 +73,8 @@ class BridgeActorCritic(nn.Module):
         super().__init__()
         from simulator.training.contract import validate_bridge_observation_descriptor
         self.descriptor = validate_bridge_observation_descriptor(descriptor)
+        if self.descriptor["voxel_categories"] != 5:
+            raise ValueError("BridgeActorCritic requires five-category Bridge voxels")
         self.observation_dim = observation_dim
         self.match_dim = len(self.descriptor["match_features"])
         self.voxel_encoder = nn.Sequential(nn.Conv3d(5, 8, 3, padding=1), nn.ReLU(),

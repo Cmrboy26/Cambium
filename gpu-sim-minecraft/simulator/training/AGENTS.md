@@ -91,6 +91,47 @@ The native item tick and actor-state/geometry encoders can be reused by other ta
 implementations, but ordinary authored duel plans do not yet enable those item
 mechanics or append the new features to their policy contract.
 
+A version-3 Bridge plan can explicitly set `"observation_adapter":
+"bridge_v2_on_v3"` on a checkpoint opponent to use a legacy version-2
+`bridge_voxel` policy with the shared 17-feature layout. The original checkpoint
+and descriptor remain unchanged; opponent provenance records both the source
+and input descriptors and the adapter. Other descriptor pairs and registered
+agent checkpoints are rejected. This is inference-only, not a learner
+checkpoint migration or exact RNG/CPU-CUDA continuation. Resident inputs may
+differ numerically from host inputs. Omit the adapter for strict descriptor
+equality. Original checkpoint paths and hashes must remain available.
+
+The [spatial](../setups/curricula/colten/bridge-spatial-voxel-resident.json)
+and [deep](../setups/curricula/colten/bridge-deep-voxel-resident.json) resident
+comparison plans preserve the generated-progressive-objectives curriculum and
+adapt its BDuel2/BDuel3 opponents. Both use registered PPO with resident
+sampling; only the model architecture differs. On a CUDA compute node, for
+example:
+
+```sh
+python -B -m simulator.training.train \
+  --plan simulator/setups/curricula/colten/bridge-spatial-voxel-resident.json \
+  --device cuda --rollout-backend cuda-resident --envs 256 --rollout-steps 64 \
+  --updates 200 --trusted-model-module simulator.training.agents.example_actor_critic \
+  --library /path/to/minecraft_sim_training.so --output simulator/training/runs/bridge-spatial-resident
+```
+
+For the deep run, select `bridge-deep-voxel-resident.json`, trust
+`simulator.training.agents.deep_voxel_agent`, and use a separate output
+directory. Both plans require the original BDuel2/BDuel3 snapshots named in
+the plan. These are fresh experiments, not resumes of the version-2 host runs.
+Changing world count changes the number of transitions per update and therefore
+the experience between evaluation and curriculum checks; compare the two new
+runs at matching world counts and transition budgets.
+
+The [HBridge1.2 spatial](../setups/curricula/colten/hbridge1.2-spatial-voxel.json)
+and [deep](../setups/curricula/colten/hbridge1.2-deep-voxel.json) plans instead
+preserve the HBridge1.2 arena, opponents, rewards, evaluations and completion
+criteria while selecting these agents and resident PPO. For a matched fresh
+comparison, use `--envs 8192 --rollout-steps 128 --minibatch-size 4096 --lr
+0.0003` for both. The original completion gate can end either run at or after
+600 updates, even when a higher `--updates` maximum is supplied.
+
 For isolated inference integration, `python -m simulator.training.serve
 <checkpoint> --bridge-protocol --port 8766` opts into loopback protocol 2.
 `/info` exposes the scalar contract, exact structured descriptor and both hashes.
@@ -1359,22 +1400,32 @@ Bundled Chart.js 4.5.1/MIT supports offline use.
 - The header theme button switches light and dark mode. The browser's system
   preference is used initially; a manual choice persists in localStorage for
   this origin, without changing training artifacts.
-- The top run picker searches directory/display/experiment names, notes,
-  environment/policy identity, seed, width and learning rate (including scientific
-  notation). Entries show recorded experiment names, distinguishing settings,
-  directory names and last-update dates. Sort by last activity (default) or
-  display name; dates are file modification times, not inferred start times.
-  Configuration summaries are cached by modification time/size; listing runs
-  never scans full metric histories. Malformed metadata is flagged per entry.
-  Refresh every three seconds without changing the selected run, search,
-  keyboard focus, scroll position or unsaved label edits.
-- Display names and notes are editable in Configuration or through the top
-  Edit label button. They persist in localStorage for this browser/origin,
-  keyed by the full run path, not in training artifacts. Empty fields restore
-  recorded names. Storage/read failures are shown explicitly. Search filters
-  the choices without silently changing the active run; arrow keys browse,
-  Enter selects and Escape closes the picker. Training may start before/after
-  the server, with no trainer flags.
+- The Run library searches names, notes, group, tags, environment/policy/model,
+  seed, width, learning rate and latest recorded rollout stage. It groups runs
+  into expandable, consistently colored sections. Each entry can be moved by
+  choosing an existing group or typing a new one; blank means ungrouped. Group
+  edits preserve other shared fields and use the same revision conflict checks.
+  Search does not change the selected run. Sort by last activity (default) or display name; dates are
+  file modification times, not inferred start times. Configuration summaries
+  are cached by modification time/size; the latest-stage summary reads at most
+  the last 256 KiB of metrics and may be unavailable for an oversized or invalid
+  final record. Polling preserves selection, search, group state and unsaved edits.
+- Configuration edits save name, notes, one group and tags to the separate
+  `.dashboard-run.json` inside the run, without modifying training files. Its
+  versioned record carries a revision; writes use an exclusive
+  `.dashboard-run.lock`, a same-directory temporary file and atomic replacement.
+  Stale edits and simultaneous writers report conflicts rather than overwrite.
+  If a dashboard crashes while writing, check that no writer is active before
+  manually removing a leftover lock. The shared filesystem must support atomic
+  exclusive creation and replacement across the dashboard hosts.
+  Permission and malformed-file errors are shown, not replaced with defaults.
+  The label write endpoint accepts only same-origin localhost requests and uses
+  the dashboard process's filesystem permissions.
+- The library previews and optionally imports older browser-local names and
+  notes keyed by full run path, only when no shared record exists; it leaves the
+  local data intact. Browser storage is isolated by origin, including port, so
+  reconnect to the original address to see labels saved there. Training may
+  start before/after the server, with no trainer flags.
 - `--runs-dir` selects a parent; repeat `--run` for individual extra directories.
   Use `--port` if occupied; Ctrl+C stops server.
 - The overview leads with experiment identity and a centered curriculum-stage

@@ -99,9 +99,9 @@ MCSIM_HD inline bool bridgeBuildZoneContains(const BridgeBuildRules& rules, int 
 }
 
 // Minecraft 26.3: BlockPlaceContext (25-57), BlockItem.place/canPlace (55-100, 135-138).
-MCSIM_HD inline bool placeBridgeBlock(WorldView world, const BridgeInteractionTarget& target,
-                                       const BridgeBuildRules& rules, int player, int& blocks_remaining,
-                                       TerrainEdit& edit) {
+MCSIM_HD inline bool bridgePlacementCell(WorldView world, const BridgeInteractionTarget& target,
+                                          const BridgeBuildRules& rules, int player, int blocks_remaining,
+                                          TerrainEdit& edit) {
     if (!rules.enabled || target.kind != BridgeTargetKind::block || !target.block.hit || blocks_remaining <= 0
         || player < 0 || player >= 2
         || !world.blocks().solid(target.block.x, target.block.y, target.block.z)) return false;
@@ -127,8 +127,18 @@ MCSIM_HD inline bool placeBridgeBlock(WorldView world, const BridgeInteractionTa
     for (int other = 0; other < world.playerCount(); ++other) {
         if (cube.intersects(world.player(other).state().bounds())) return false;
     }
-    if (!blocks.setPlacedBlock(block_x, block_y, block_z, player == 0 ? PlacedBlock::team0 : PlacedBlock::team1)) return false;
     edit = {TerrainEditAction::place, block_x, block_y, block_z};
+    return true;
+}
+
+MCSIM_HD inline bool placeBridgeBlock(WorldView world, const BridgeInteractionTarget& target,
+                                       const BridgeBuildRules& rules, int player, int& blocks_remaining,
+                                       TerrainEdit& edit) {
+    TerrainEdit candidate;
+    if (!bridgePlacementCell(world, target, rules, player, blocks_remaining, candidate)
+        || !world.blocks().setPlacedBlock(candidate.x, candidate.y, candidate.z,
+                                          player == 0 ? PlacedBlock::team0 : PlacedBlock::team1)) return false;
+    edit = candidate;
     --blocks_remaining;
     return true;
 }
