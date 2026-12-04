@@ -13,9 +13,13 @@ stationary_melee retains aim/attacks/equipment without locomotion options.
 random_walk accepts change_interval (20 ticks), wall_margin (1.25 blocks) and
 sneak (False), using yaw/world rays and independent checkpointed RNG streams
 per actor.
+bridge_fixed_lane accepts jump, sprint, sneak, place_blocks and attack_nearby
+booleans (False by default), with explicit block_slot and sword_slot for the
+corresponding behaviors. It follows the initial north/south spawn heading
+without position-aware navigation.
 tactical_melee accepts basic_melee options plus style: evasive, aggressive or
 patient. These vary retreat/pressure/charge-based movement, not just timing.
-Checkpoint files are trusted standalone PPO archives, loaded with weights_only.
+Checkpoint files are trusted standalone policy archives, loaded with weights_only.
 Both shared-policy and opponent-pool checkpoints retain saved fixed controls.
 Self-play uses the bound learner's rollout-frozen weights and its own sampling RNG.
 """
@@ -30,7 +34,8 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
 import numpy as np
 
-from simulator.training.contract import fingerprint, from_legacy, observation_width, validate_contract
+from simulator.training.contract import (BRIDGE_V2_ON_V3, fingerprint, from_legacy, observation_width,
+                                         reject_structured_bridge_checkpoint, validate_contract)
 
 if TYPE_CHECKING:
     import torch
@@ -214,6 +219,147 @@ class StationaryTargetController(_BatchedController):
     def act(self, observations, indices=None):
         observations, _ = self._batch(observations, indices)
         return np.tile(self._neutral, (len(observations), 1))
+
+
+class BridgeFixedLaneController(StationaryTargetController):
+    def __init__(self, contract, count, seed=1, options=None):
+        options = _options({} if options is None else options,
+                   ("jump", "sprint", "sneak", "place_blocks", "block_slot", "attack_nearby", "sword_slot"))
+        super().__init__(contract, count, seed)
+        self.options = options
+        self._description.update(controller="bridge_fixed_lane", options=options)
+        self.jump = _boolean(options, "jump")
+        self.sprint = _boolean(options, "sprint")
+        self.sneak = _boolean(options, "sneak")
+        self.place_blocks = _boolean(options, "place_blocks")
+        self.attack_nearby = _boolean(options, "attack_nearby")
+        self.block_slot = None
+        if self.place_blocks:
+            self.block_slot = _integer(options.get("block_slot"), "block_slot", 0, 8)
+            self._require_feature("self.pitch_fraction")
+            pitch_descriptor = self._features["self.pitch_fraction"][1]
+            if "clip" in pitch_descriptor and (pitch_descriptor["clip"][0] > -1 or pitch_descriptor["clip"][1] < 1):
+                raise ValueError("bridge_fixed_lane requires unclipped self.pitch_fraction")
+            self._require_choice("weapon", self.block_slot)
+            self._require_choice("use_item", True)
+            if "pitch" not in self._heads or not any(choice > 0 for choice in self._heads["pitch"][1]):
+                raise ValueError("bridge_fixed_lane block placement requires a positive pitch choice")
+        elif "block_slot" in options:
+            raise ValueError("block_slot requires place_blocks")
+        self.sword_slot = None
+        if self.attack_nearby:
+            if not self.place_blocks:
+                raise ValueError("attack_nearby requires place_blocks")
+            self.sword_slot = _integer(options.get("sword_slot"), "sword_slot", 0, 8)
+            if self.sword_slot == self.block_slot:
+                raise ValueError("sword_slot and block_slot must differ")
+            for name in ("opponent.alive", "relative.x", "relative.z", "target.distance_fraction",
+                         "target.yaw_error", "target.pitch_error", "self.weapon_slot"):
+                self._require_feature(name)
+                descriptor = self._features[name][1]
+                if descriptor.get("encoding", "scalar") != "scalar" or "clip" in descriptor:
+                    raise ValueError(f"bridge_fixed_lane attack_nearby requires an unclipped scalar {name}")
+            self._require_choice("weapon", self.sword_slot)
+            self._require_choice("attack", True)
+            if not any(choice < 0 for choice in self._heads["pitch"][1]):
+                raise ValueError("bridge_fixed_lane attack_nearby requires a negative pitch choice")
+            self._attack_cooldowns = np.zeros(self.count, dtype=np.int64)
+        elif "sword_slot" in options:
+            raise ValueError("sword_slot requires attack_nearby")
+        self._require_feature("self.yaw_fraction")
+        yaw_descriptor = self._features["self.yaw_fraction"][1]
+        if "clip" in yaw_descriptor and (yaw_descriptor["clip"][0] > -1 or yaw_descriptor["clip"][1] < 1):
+            raise ValueError("bridge_fixed_lane requires unclipped self.yaw_fraction")
+        for choice in ("neutral", "forward"):
+            self._require_choice("movement", choice)
+        self._require_choice("yaw", 0)
+        yaw_choices = self._heads["yaw"][1]
+        if not any(-2 <= choice < 0 for choice in yaw_choices) or not any(0 < choice <= 2 for choice in yaw_choices):
+            raise ValueError("bridge_fixed_lane requires positive and negative yaw choices of at most 2 degrees")
+        for name in ("pitch", "weapon"):
+            if name in self._heads:
+                self._require_choice(name, 0)
+        for name in ("attack", "jump", "sprint", "sneak", "shield", "use_item"):
+            if name in self._heads:
+                self._require_choice(name, False)
+        for name in ("jump", "sprint", "sneak"):
+            if getattr(self, name):
+                self._require_choice(name, True)
+        self._directions = np.full(self.count, -1, dtype=np.int64)
+
+    def act(self, observations, indices=None):
+        observations, indices = self._batch(observations, indices)
+        actions = np.tile(self._neutral, (len(observations), 1))
+        yaw = ((self._feature(observations, "self.yaw_fraction") * 180 + 180) % 360) - 180
+        directions = self._directions[indices].copy()
+        uninitialized = directions == -1
+        distance_from_spawn_heading = np.minimum(np.abs(yaw), 180 - np.abs(yaw))
+        if np.any(uninitialized & (distance_from_spawn_heading >= 45)):
+            raise ValueError("bridge_fixed_lane requires a north/south spawn-facing yaw")
+        directions[uninitialized] = (np.abs(yaw[uninitialized]) > 90).astype(np.int64)
+        self._directions[indices] = directions
+        error = ((directions * 180 - yaw + 180) % 360) - 180
+        column, choices = self._heads["yaw"]
+        actions[:, column] = np.abs(error[:, None] - np.asarray(choices)).argmin(axis=1)
+        self._set(actions, "movement", np.where(np.abs(error) <= 1, "forward", "neutral"))
+        for name in ("jump", "sprint", "sneak"):
+            if getattr(self, name):
+                self._set(actions, name, np.ones(len(observations), dtype=bool))
+        if self.place_blocks:
+            pitch = self._feature(observations, "self.pitch_fraction") * 90
+            column, choices = self._heads["pitch"]
+            actions[:, column] = np.abs((90 - pitch)[:, None] - np.asarray(choices)).argmin(axis=1)
+            self._set(actions, "weapon", np.full(len(observations), self.block_slot))
+            self._set(actions, "use_item", np.ones(len(observations), dtype=bool))
+        if self.attack_nearby:
+            distance = self._feature(observations, "target.distance_fraction") * 10
+            forward = self._feature(observations, "relative.z") * np.where(directions == 0, 1, -1)
+            nearby = ((self._feature(observations, "opponent.alive") >= 0.5) & (forward > 0)
+                      & (np.abs(self._feature(observations, "relative.x")) <= 0.15) & (distance <= 4))
+            yaw_error = self._feature(observations, "target.yaw_error") * 180
+            pitch_error = self._feature(observations, "target.pitch_error") * 90
+            for name, aim_error in (("yaw", yaw_error), ("pitch", pitch_error)):
+                column, choices = self._heads[name]
+                actions[nearby, column] = np.abs(aim_error[nearby, None] - np.asarray(choices)).argmin(axis=1)
+            movement_column, movement_choices = self._heads["movement"]
+            actions[nearby, movement_column] = movement_choices.index("neutral")
+            for name in ("jump", "sprint", "use_item"):
+                if name in self._heads:
+                    column, choices = self._heads[name]
+                    actions[nearby, column] = choices.index(False)
+            self._set(actions, "weapon", np.where(nearby, self.sword_slot, self.block_slot))
+            cooldowns = self._attack_cooldowns[indices]
+            attack = (nearby & (distance <= 3) & (np.abs(yaw_error) <= 5) & (np.abs(pitch_error) <= 5)
+                      & (self._feature(observations, "self.weapon_slot") == self.sword_slot) & (cooldowns == 0))
+            self._set(actions, "attack", attack)
+            self._attack_cooldowns[indices] = np.where(attack, 12, np.maximum(cooldowns - 1, 0))
+        return actions
+
+    def reset(self, mask):
+        mask = self._mask(mask)
+        self._directions[mask] = -1
+        if self.attack_nearby:
+            self._attack_cooldowns[mask] = 0
+
+    def state_dict(self):
+        state = {**super().state_dict(), "directions": self._directions.tolist()}
+        if self.attack_nearby:
+            state["attack_cooldowns"] = self._attack_cooldowns.tolist()
+        return state
+
+    def load_state_dict(self, state):
+        self._state(state, ("directions", "attack_cooldowns") if self.attack_nearby else ("directions",))
+        directions = state["directions"]
+        if (not isinstance(directions, list) or len(directions) != self.count
+                or any(type(direction) is not int or direction not in (-1, 0, 1) for direction in directions)):
+            raise ValueError("Invalid per-actor bridge_fixed_lane directions")
+        if self.attack_nearby:
+            cooldowns = state["attack_cooldowns"]
+            if (not isinstance(cooldowns, list) or len(cooldowns) != self.count
+                    or any(type(cooldown) is not int or not 0 <= cooldown <= 12 for cooldown in cooldowns)):
+                raise ValueError("Invalid per-actor bridge_fixed_lane attack cooldowns")
+            self._attack_cooldowns[:] = cooldowns
+        self._directions[:] = directions
 
 
 class BasicMeleeController(StationaryTargetController):
@@ -564,40 +710,103 @@ class _PolicyController(_BatchedController):
     _fixed: dict[str, int]
     _generator: "torch.Generator"
 
+    def _policy_batch(self, observations, indices):
+        from simulator.training.models import bridge_model_descriptor
+        from simulator.training.contract import validate_bridge_observation_descriptor
+
+        if bridge_model_descriptor(self.model) is None:
+            return self._batch(observations, indices)
+        if validate_bridge_observation_descriptor(self.model.descriptor) != self._description.get("bridge_observation"):
+            raise ValueError("Structured Bridge self-play model descriptor differs")
+        if not isinstance(observations, dict) or set(observations) != {"scalar", "match", "voxels"}:
+            raise ValueError("Structured Bridge policy requires scalar, match and voxel observations")
+        scalar, indices = self._batch(observations["scalar"], indices)
+        match, voxels = observations["match"], observations["voxels"]
+        if (scalar.dtype != np.float32 or not isinstance(match, np.ndarray)
+                or match.dtype != np.float32 or match.shape != (len(scalar), self.model.match_dim)
+                or not np.isfinite(match).all() or not isinstance(voxels, np.ndarray)
+                or voxels.dtype != np.uint8 or voxels.shape != (len(scalar), 5, 9, 9)
+                or (voxels >= self.model.descriptor["voxel_categories"]).any()):
+            raise ValueError("Invalid structured Bridge observations")
+        return observations, indices
+
     def act(self, observations, indices=None):
         import torch
+        from simulator.training.models import AgentModelAdapter, actor_rng_for_generator
 
-        observations, _ = self._batch(observations, indices)
-        if not len(observations):
+        observations, indices = self._policy_batch(observations, indices)
+        if not len(indices):
             return np.empty((0, len(self.contract["actions"])), dtype=np.int64)
         with torch.inference_mode():
-            inputs = torch.as_tensor(np.array(observations, dtype=np.float32, copy=True), device=self.device)
-            if not torch.isfinite(inputs).all():
+            inputs = ({name: torch.as_tensor(value.copy(), device=self.device)
+                       for name, value in observations.items()} if isinstance(observations, dict)
+                      else torch.as_tensor(np.array(observations, dtype=np.float32, copy=True), device=self.device))
+            if not torch.stack([torch.isfinite(value).all()
+                                for value in (inputs.values() if isinstance(inputs, dict) else (inputs,))]).all():
                 raise ValueError("Observations are not finite at model precision")
+            if isinstance(self.model, AgentModelAdapter):
+                if isinstance(inputs, dict):
+                    actions = []
+                    for row, actor in enumerate(indices):
+                        selected = {name: value[row:row + 1] for name, value in inputs.items()}
+                        rng = actor_rng_for_generator(self._actor_generators[int(actor)])
+                        actions.append(self.model.act(selected, deterministic=self.deterministic,
+                                                      fixed=self._fixed, rng=rng))
+                    return torch.cat(actions, dim=0).cpu().numpy()
+                rng = actor_rng_for_generator(self._generator)
+                return self.model.act(inputs, deterministic=self.deterministic,
+                                      fixed=self._fixed, rng=rng).cpu().numpy()
             logits, _ = self.model(inputs)
-            if not all(torch.isfinite(value).all() for value in logits.values()):
+            if not torch.stack([torch.isfinite(value).all() for value in logits.values()]).all():
                 raise ValueError("Policy inference produced non-finite logits")
-            actions = [
-                torch.full((len(observations),), self._fixed[name], dtype=torch.long, device=self.device)
-                if name in self._fixed else
-                logits[name].argmax(-1) if self.deterministic else
-                torch.multinomial(logits[name].softmax(-1), 1, generator=self._generator).squeeze(-1)
-                for name in self.contract["action_names"]
-            ]
+            stochastic_names = [name for name in self.contract["action_names"] if name not in self._fixed]
+            uniforms = None
+            if isinstance(inputs, dict) and not self.deterministic and stochastic_names:
+                uniforms = torch.stack([torch.rand(len(stochastic_names), device=self.device,
+                                                   generator=self._actor_generators[int(actor)])
+                                        for actor in indices])
+            stochastic_index = 0
+            actions = []
+            for name in self.contract["action_names"]:
+                if name in self._fixed:
+                    action = torch.full((len(indices),), self._fixed[name], dtype=torch.long, device=self.device)
+                elif self.deterministic:
+                    action = logits[name].argmax(-1)
+                elif isinstance(inputs, dict):
+                    probabilities = logits[name].softmax(-1)
+                    action = (uniforms[:, stochastic_index:stochastic_index + 1] >=
+                              probabilities.cumsum(dim=-1)).sum(dim=-1).clamp_max(probabilities.shape[-1] - 1)
+                    stochastic_index += 1
+                else:
+                    action = torch.multinomial(logits[name].softmax(-1), 1, generator=self._generator).squeeze(-1)
+                actions.append(action)
             return torch.stack(actions, dim=-1).cpu().numpy()
 
+    def _rng_keys(self):
+        return ("rng_state", "actor_rng_states") if hasattr(self, "_actor_generators") else ("rng_state",)
+
     def state_dict(self):
-        return {**super().state_dict(), "rng_state": self._generator.get_state().clone()}
+        state = {**super().state_dict(), "rng_state": self._generator.get_state().clone()}
+        if hasattr(self, "_actor_generators"):
+            state["actor_rng_states"] = [generator.get_state().clone() for generator in self._actor_generators]
+        return state
 
     def load_state_dict(self, state):
         import torch
 
-        self._state(state, ("rng_state",))
+        self._state(state, self._rng_keys())
         value = state["rng_state"]
         if not isinstance(value, torch.Tensor) or value.dtype != torch.uint8 or value.ndim != 1:
             raise ValueError("Invalid controller RNG state")
+        actor_states = state.get("actor_rng_states", [])
+        if (hasattr(self, "_actor_generators") and (not isinstance(actor_states, list)
+                or len(actor_states) != self.count or any(not isinstance(item, torch.Tensor)
+                or item.dtype != torch.uint8 or item.ndim != 1 for item in actor_states))):
+            raise ValueError("Invalid per-actor controller RNG states")
         try:
             self._generator.set_state(value.cpu())
+            for generator, actor_state in zip(getattr(self, "_actor_generators", ()), actor_states, strict=True):
+                generator.set_state(actor_state.cpu())
         except RuntimeError as error:
             raise ValueError("Invalid controller RNG state") from error
 
@@ -605,21 +814,33 @@ class _PolicyController(_BatchedController):
 class SelfPlayController(_PolicyController):
     def __init__(self, learner, contract, count, device="cpu", seed=1, deterministic=False):
         import torch
+        from simulator.training.models import bridge_model_descriptor, validate_agent_policy, validate_structured_model
 
         super().__init__(contract, count, seed)
         if learner is None:
             raise ValueError("Self-play requires the learner policy model")
         if type(deterministic) is not bool:
             raise ValueError("deterministic must be boolean")
+        validate_agent_policy(learner, self.contract)
+        if bridge_model_descriptor(learner) is not None:
+            descriptor = validate_structured_model(learner, self.contract)
+            self._description["bridge_observation"] = descriptor
         self.model = learner
-        self.device = next(learner.parameters()).device
         requested = torch.device(device)
+        reference = next(learner.parameters(), None)
+        if reference is None:
+            reference = next(learner.buffers(), None)
+        self.device = reference.device if reference is not None else requested
         if (requested.type != self.device.type
                 or requested.index is not None and requested.index != self.device.index):
             raise ValueError("Self-play and learner devices must match")
         self.deterministic = deterministic
         self._fixed = {}
         self._generator = torch.Generator(device=self.device).manual_seed(self.seed)
+        if "bridge_observation" in self._description:
+            seeds = np.random.SeedSequence(self.seed).spawn(self.count)
+            self._actor_generators = [torch.Generator(device=self.device).manual_seed(
+                int(stream.generate_state(1, dtype=np.uint64)[0]) % 2**63) for stream in seeds]
         self._description.update(type="self_play", device=str(self.device), deterministic=deterministic)
 
     def set_controls(self, controls):
@@ -640,11 +861,18 @@ class FrozenSelfPlayController(SelfPlayController):
         self.snapshots = {0: (self.model, {})}
 
     def capture(self, learner, update, controls, force=False):
+        from simulator.training.models import bridge_model_descriptor, model_identity, validate_agent_policy
+
         from simulator.training.policies import fixed_indices
 
         _integer(update, "snapshot update", 0)
         if not force and (update <= self.latest_update or update % self.every_updates):
             return
+        if bridge_model_descriptor(learner) != self._description.get("bridge_observation"):
+            raise ValueError("Frozen self-play model descriptor differs")
+        validate_agent_policy(learner, self.contract)
+        if model_identity(learner) != model_identity(self.model):
+            raise ValueError("Frozen self-play model architecture differs")
         fixed = fixed_indices(self.contract, controls)
         self.snapshots[update] = (deepcopy(learner).eval().requires_grad_(False), fixed)
         self.latest_update = update
@@ -660,17 +888,28 @@ class FrozenSelfPlayController(SelfPlayController):
         self._prune()
 
     def act(self, observations, indices=None):
-        observations, indices = self._batch(observations, indices)
-        actions = np.empty((len(observations), len(self.contract["actions"])), dtype=np.int64)
+        observations, indices = self._policy_batch(observations, indices)
+        actions = np.empty((len(indices), len(self.contract["actions"])), dtype=np.int64)
         for update in np.unique(self.snapshot_updates[indices]):
             selected = self.snapshot_updates[indices] == update
             self.model, self._fixed = self.snapshots[int(update)]
-            actions[selected] = super().act(observations[selected], indices[selected])
+            selected_observations = ({name: value[selected] for name, value in observations.items()}
+                                     if isinstance(observations, dict) else observations[selected])
+            actions[selected] = super().act(selected_observations, indices[selected])
         return actions
 
     def copy_snapshot(self, source, update=None):
+        from simulator.training.models import model_identity, validate_agent_policy
+
+        if (not isinstance(source, FrozenSelfPlayController)
+            or source.contract_hash != self.contract_hash
+            or source._description.get("bridge_observation") != self._description.get("bridge_observation")):
+            raise ValueError("Frozen self-play snapshot is incompatible")
         update = source.latest_update if update is None else update
         model, fixed = source.snapshots[update]
+        validate_agent_policy(model, self.contract)
+        if model_identity(model) != model_identity(self.model):
+            raise ValueError("Frozen self-play model architecture differs")
         self.model = deepcopy(model).to(self.device).eval().requires_grad_(False)
         self.latest_update = update
         self.snapshot_updates[:] = update
@@ -685,7 +924,7 @@ class FrozenSelfPlayController(SelfPlayController):
     def load_state_dict(self, state):
         import torch
 
-        self._state(state, ("rng_state", "latest_update", "snapshot_updates", "snapshots"))
+        self._state(state, (*self._rng_keys(), "latest_update", "snapshot_updates", "snapshots"))
         latest = _integer(state["latest_update"], "latest snapshot update", 0)
         assignments = state["snapshot_updates"]
         snapshots = state["snapshots"]
@@ -707,7 +946,7 @@ class FrozenSelfPlayController(SelfPlayController):
                            for name, index in fixed.items())):
                 raise ValueError("Invalid frozen self-play policy")
             restored[update] = (model.eval().requires_grad_(False), fixed.copy())
-        super().load_state_dict({key: state[key] for key in ("version", "provenance", "rng_state")})
+        super().load_state_dict({key: state[key] for key in ("version", "provenance", *self._rng_keys())})
         self.latest_update, self.snapshots = latest, restored
         self.snapshot_updates[:] = assignments
         self.model = self.snapshots[latest][0]
@@ -715,9 +954,12 @@ class FrozenSelfPlayController(SelfPlayController):
 
 class CheckpointController(_PolicyController):
     def __init__(self, path, contract, count, device="cpu", seed=1, deterministic=False,
-                 expected_sha256=None):
+                 expected_sha256=None, bridge_observation=None, observation_adapter=None):
         import torch
-        from backend.fast_rl_model import ActorCritic
+        from simulator.training.contract import bridge_observation_descriptor, validate_bridge_observation_descriptor
+        from simulator.training.models import (AGENT_CHECKPOINT_FORMATS, checkpoint_model_descriptor, create_model,
+                                               legacy_model_descriptor, load_inference_weights, validate_checkpoint_identity,
+                                               validate_inference_checkpoint)
         from simulator.training.policies import fixed_indices
 
         super().__init__(contract, count, seed)
@@ -738,13 +980,38 @@ class CheckpointController(_PolicyController):
         if expected_sha256 is not None and expected_sha256 != self.sha256:
             raise ValueError("Checkpoint SHA256 differs from the resolved plan")
         saved = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
-        if (not isinstance(saved, dict) or saved.get("format") != "minecraft_sim_ppo"
-                or type(saved.get("version")) is not int or saved["version"] != 1):
-            raise ValueError("Checkpoint is not a compatible standalone PPO policy")
-        metadata = saved.get("metadata")
+        metadata = validate_inference_checkpoint(saved)
+        agent_format = saved["format"] in AGENT_CHECKPOINT_FORMATS
+        if observation_adapter is not None and observation_adapter != BRIDGE_V2_ON_V3:
+            raise ValueError("Unsupported checkpoint observation adapter")
         if (not isinstance(metadata, dict) or metadata.get("players_per_environment") != 2
                 or metadata.get("learner") not in ("both_shared_policy", "opponent_pool")):
             raise ValueError("Checkpoint is not a compatible standalone PPO policy")
+        if bridge_observation is None:
+            if observation_adapter is not None:
+                raise ValueError("The Bridge opponent adapter requires structured Bridge observations")
+            reject_structured_bridge_checkpoint(metadata)
+        else:
+            descriptor = validate_bridge_observation_descriptor(bridge_observation)
+            source_descriptor = validate_bridge_observation_descriptor(metadata.get("bridge_observation"))
+            if observation_adapter == BRIDGE_V2_ON_V3:
+                v2, v3 = bridge_observation_descriptor(2), bridge_observation_descriptor(3)
+                v2_layout = {key: value for key, value in v2.items() if key not in ("version", "sampling")}
+                v3_layout = {key: value for key, value in v3.items() if key not in ("version", "sampling")}
+                if (source_descriptor != v2 or descriptor != v3 or v2_layout != v3_layout or agent_format
+                        or checkpoint_model_descriptor(metadata, source_descriptor)
+                        != legacy_model_descriptor(source_descriptor)):
+                    raise ValueError("Bridge v2-on-v3 adapter requires a legacy v2 Bridge checkpoint and v3 inputs")
+                self._description.update(input_bridge_observation=descriptor, observation_adapter=observation_adapter)
+            elif source_descriptor != descriptor:
+                raise ValueError("Checkpoint Bridge observation descriptor differs")
+            scenario = metadata.get("scenario", {})
+            bridge = scenario.get("experimental_bridge") if isinstance(scenario, dict) else None
+            mode = bridge.get("mode") if isinstance(bridge, dict) else None
+            if not isinstance(mode, dict) or mode != {"name": "bridge", "version": 1} or type(mode["version"]) is not int:
+                raise ValueError("Checkpoint is not a Bridge policy")
+            self._description["bridge_observation"] = source_descriptor
+            bridge_observation = source_descriptor
         descriptors = [metadata[key] for key in ("schema", "contract") if key in metadata]
         if not descriptors or any(fingerprint(_contract(value)) != self.contract_hash
                                   for value in descriptors):
@@ -756,18 +1023,19 @@ class CheckpointController(_PolicyController):
         hidden = _integer(metadata.get("hidden_dim"), "checkpoint hidden_dim", 1, 4096)
         # Initialization consumes global CPU RNG even though all weights are replaced.
         with torch.random.fork_rng(devices=[]):
-            self.model = ActorCritic(self.contract["observation_dim"], hidden,
-                                    action_sizes=dict(zip(self.contract["action_names"],
-                                                          self.contract["action_sizes"])))
-        try:
-            self.model.load_state_dict(saved["model"], strict=True)
-        except (KeyError, TypeError, RuntimeError) as error:
-            raise ValueError("Checkpoint model parameters do not match its contract") from error
-        if not all(torch.isfinite(parameter).all() for parameter in self.model.parameters()):
-            raise ValueError("Checkpoint contains non-finite parameters")
+            sizes = dict(zip(self.contract["action_names"], self.contract["action_sizes"]))
+            architecture = checkpoint_model_descriptor(metadata, bridge_observation)
+            self.model = create_model(architecture, self.contract["observation_dim"],
+                                      bridge_observation, hidden, sizes, policy=self.contract)
+            validate_checkpoint_identity(self.model, architecture, required=agent_format)
+        load_inference_weights(self.model, saved.get("model"), strict_tensors=agent_format)
         self.model.to(self.device).eval().requires_grad_(False)
         self.deterministic = deterministic
         self._generator = torch.Generator(device=self.device).manual_seed(self.seed)
+        if bridge_observation is not None:
+            seeds = np.random.SeedSequence(self.seed).spawn(self.count)
+            self._actor_generators = [torch.Generator(device=self.device).manual_seed(
+                int(stream.generate_state(1, dtype=np.uint64)[0]) % 2**63) for stream in seeds]
         self._description.update(type="checkpoint", path=str(self.path), sha256=self.sha256,
                                  device=str(self.device), deterministic=deterministic,
                                  controls=deepcopy(controls))
@@ -818,16 +1086,20 @@ def create_controller(definition, contract, count, device="cpu", seed=1, *, lear
                                         definition.get("deterministic", False),
                                         _integer(definition.get("every_updates"), "every_updates"))
     if kind == "checkpoint":
-        _options(definition, ("type", "path", "deterministic", "sha256"))
+        from simulator.training.models import bridge_model_descriptor
+
+        _options(definition, ("type", "path", "deterministic", "sha256", "observation_adapter"))
         path = definition.get("path")
         if not isinstance(path, (str, Path)) or not str(path):
             raise ValueError("Checkpoint controller requires a path")
         return CheckpointController(path, contract, count, device, seed,
-                                    definition.get("deterministic", False), definition.get("sha256"))
+                        definition.get("deterministic", False), definition.get("sha256"),
+                        bridge_model_descriptor(learner), definition.get("observation_adapter"))
     raise ValueError(f"Unknown controller type: {kind!r}")
 
 
 register_controller("stationary_target", StationaryTargetController)
+register_controller("bridge_fixed_lane", BridgeFixedLaneController)
 register_controller("basic_melee", BasicMeleeController)
 register_controller("stationary_melee", StationaryMeleeController)
 register_controller("tactical_melee", TacticalMeleeController)

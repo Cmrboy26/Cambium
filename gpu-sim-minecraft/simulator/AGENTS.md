@@ -56,19 +56,164 @@ Implemented slice:
   difficulty-dependent starvation.
 
 Not implemented: step-up, penetration resolution, fluids, special blocks,
-climbing, effects, enchantments, inventory/durability, food consumption and timed
-effects. Flight eligibility/movement attributes are supplied state, not the
-systems underlying them. Spawn states must be finite and collision-free; views
-need valid buffers/dimensions. Task rewards/resets belong in the training wrapper.
+climbing, general effects, enchantments, inventory/durability, general food
+consumption and timed effects. The experimental golden-apple subset is described
+below. Flight eligibility/movement attributes are supplied state, not the systems
+underlying them. Spawn states must be finite and collision-free; views need valid
+buffers/dimensions. Task rewards/resets belong in the training wrapper.
+
+## Experimental Terrain Overlays
+
+`TerrainOverlays` in `include/minecraft_sim/terrain.hpp` owns one dense
+placed-block overlay per world over a caller-owned immutable base. Base and
+views must outlive the batch; the owner cannot be copied or moved. Empty,
+team-0 and team-1 placed cells share `BlockWorldView::solid` with existing
+collision and ray logic. `setPlacedBlock` rejects protected base solids,
+out-of-bounds cells, invalid values and views without an overlay; placement
+support and collision rules are provided by the experimental Bridge tick.
+`TerrainOverlays::reset` clears selected worlds; null selects all.
+
+`applyTerrainEdits` resolves two low-level edits in player-index order, assigning
+team identity from that index and rejecting protected, outside, occupied or
+empty-removal cells as appropriate. The caller must serialize edits within a
+world and apply placement support, player collision, build-zone, targeting and
+inventory rules separately. `TerrainReset` distinguishes player respawn,
+goal-round and full-match terrain policies; goal-round persistence defaults on.
+
+`CudaBatch` copies enabled overlays to independent device storage and shares
+identical immutable bases when host views share the same base. Selected host and
+fixed device resets clear only selected overlays. Raw device-view callers own
+stream ordering and may not mutate while another operation reads the view.
+Reset currently clears cells serially within each selected world; no full-map
+capacity or throughput claim is made. Host downloads and native captures do not
+serialize overlays. The experimental host-staged Bridge batch maintains its
+own host overlay from ordered per-tick device edit events, and clears selected
+worlds on applicable resets; it does not download the full overlay each tick.
+The host-staged authored subset and version-4 website replay expose ordered
+mutable-terrain edits. Fabric replay and live integration remain unsupported;
+these experimental paths are not a validated playable Bridge mode.
+
+## Experimental Bridge Lifecycle
+
+`include/minecraft_sim/bridge_match.hpp` provides internal CPU/CUDA-compatible
+score, clock, cage countdown, death/goal ordering and match outcome state. Its
+per-player respawn ages advance on completed uncaged ticks and follow the
+reset and final-observation semantics in the Bridge mode specification. Its
+per-player, round and full-match reset helpers restore supplied initial players,
+projectiles, controls, RNG and terrain according to the
+[Bridge mode v1 proposal](../docs/bridge_mode_v1.md).
+Callers must supply exactly two players, immutable initial snapshots, valid
+rules and per-world seeds. `processBridgeWorldTick` filters controls and locks
+movement while caged, runs the shared physics tick and applies match events;
+terminal events leave final state intact. Per-player kit counts, selected slots
+and an optional custom single-arrow refill timer follow the same reset lifecycle.
+The opt-in [building subset](include/minecraft_sim/bridge_building.hpp) supplies
+full-cube targeting, placement and configurable mining for per-world overlays.
+Golden apples have experimental held-use, absorption and regeneration behavior;
+pickaxes support material-specific entity melee and configured block mining.
+General effects, fluids, special block shapes and item durability are unsupported.
+Fixed authored setups and website replay support the
+experimental subset; resident collection supports portable structured Bridge plans.
+Fabric replay and live integration remain experimental.
+See the [training guide](training/AGENTS.md#experimental-bridge-batches).
+
+`mcsim_bridge_match_features` is a host diagnostic for the shared v1/v2/v3 match
+feature encoders, advertised by `bridge_host_match_features_version: 1`. It
+advertises v3 age support separately as `bridge_respawn_age_version: 1`.
+is separate from resident Bridge observation registration. Functional parity has
+T4 coverage; final H100 validation remains outstanding.
+
+## CUDA Stream Execution
+
+`CudaBatch::step()` keeps its existing default-stream behavior.
+`stepOnStream(ticks, stream)` enqueues one physics kernel per tick on the
+supplied CUDA stream, passed as an opaque `cudaStream_t` pointer; null selects
+the default stream. The caller must use a stream on the batch's CUDA device,
+order preceding device writes on that stream, and ensure the work completes
+before host downloads, resets, cross-stream use or batch destruction. Existing
+upload, download and reset methods do not provide non-default-stream ordering.
+The legacy trainer path remains host-staged; the opt-in resident trainer uses
+the registered interfaces below.
+
+`observeBaseOnStream(output, count, stream)` writes the unprojected 22 base
+features in `[worlds, 2, 22]` order to caller-owned CUDA memory. It is an
+asynchronous low-level operation: the caller owns the buffer, validates its
+device and capacity, and orders the batch state and buffer lifetime on the
+supplied stream. It does not expose equipment, configured projection, rewards
+or resets. `mcsim_observe_base_cuda_sync` is an additive blocking diagnostic:
+it checks the batch device, buffer pointer and expected count, then synchronizes
+the device before and after the same kernel. The caller still owns buffer
+capacity. Neither path changes the configured policy observation format.
+
+`mcsim_register_cuda_observations` prepares the configured projection and actor
+metadata, validates a caller-owned CUDA float32 buffer of
+`worlds * 2 * observation_dim` elements, and registers its pointer. Preparation
+may allocate and synchronize; it is not part of the per-observation fast path.
+`mcsim_observe_cuda_async` enqueues configured observations into that buffer on
+the supplied stream. Device events order observation reads against prior steps,
+other observation reads and later steps or resets. Host-staged resets, buffer
+replacement and destruction may wait for the relevant event.
+`mcsim_wait_cuda_observations` explicitly waits for the latest observation and
+reports asynchronous errors without synchronizing the entire device. C callers must
+serialize access to each batch, keep the correct CUDA device current, supply a
+valid same-device stream, retain the registered allocation until replacement or
+destruction, and ensure its actual capacity; pointer checks cannot prove size.
+The async path rejects CUDA graph capture. Cross-stream consumers must wait on
+the producer stream and finish before the registered buffer is overwritten.
+
+`mcsim_register_cuda_actions` registers caller-owned int32 device actions in
+`[worlds, 2, action_heads]` order after preparing the configured policy table.
+`mcsim_decode_cuda_actions_async` validates the complete batch and decodes it
+on the requested stream. Invalid indices or slots set a sticky status without
+changing any queued controls; `mcsim_cuda_action_status` waits for decoding and
+returns that status, and `mcsim_clear_cuda_action_status` explicitly resets it.
+The caller must retain and correctly order the input buffer until decoding
+finishes. `CudaBatch::stepDecodedOnStream` skips physics while the status is
+invalid; it is not by itself a complete training step.
+
+`mcsim_register_cuda_step_outputs` and `mcsim_register_cuda_reset_mask` register
+caller-owned buffers for the experimental resident step. Outputs are float32
+rewards `[worlds,2]`, uint8 terminated and truncated `[worlds]`, uint8 losses
+`[worlds,2]`, and float64 contributions `[worlds,2,18]`; the uint8 reset mask is
+`[worlds]`. `mcsim_step_cuda_resident_async` enqueues validation, one tick,
+reward/endings computation and configured observations on the supplied stream.
+Bridge callers may additionally register a uint8 `[worlds,2,5]` buffer with
+`mcsim_register_cuda_bridge_events` when `cuda_resident_bridge_events_version`
+is 1. Its columns are death, respawn, placement, break and round reset; the
+whole-world round-reset flag is duplicated in both seats. These are completed
+step events and must be copied before the caller reuses the buffer. Registration
+requires the existing Bridge buffers and follows their stream and lifetime rules.
+For duel batches, `mcsim_register_cuda_behavior_events` optionally registers a
+float32 `[worlds,2,3]` buffer for the same raw wind impulse, mace-smash and
+grounded events as `mcsim_step_behavior_events`. Build info advertises
+`cuda_resident_behavior_version: 1` when this CUDA interface is available.
+`mcsim_reset_cuda_resident_async` restores selected worlds to their registered
+fixed initial player states and writes post-reset observations. Final step
+observations and outputs must be consumed or copied before their next overwrite.
+
+Action status is sticky: bit 1 means invalid action/slot, bit 2 an unreset
+finished world, and bit 4 an invalid reset mask. Check it at an explicit
+boundary before consuming a rollout and clear it before reuse after errors.
+Registration snapshots fixed per-world initial states and reward settings;
+after activation, host state reads, host stepping and host resets are rejected.
+Device pointer checks cannot establish allocation capacity or lifetime: raw C
+callers must retain every correctly sized allocation and order producers and
+cross-stream consumers. Calls must be serialized and graph capture is rejected.
+Setup, status checks and teardown may synchronize; the async step/reset calls do
+not perform host transfers or device-wide synchronization. The blocking
+`mcsim_cuda_reset_episodes` and `mcsim_set_cuda_reset_episodes` calls transfer
+the per-world next-reset counters at checkpoint boundaries; callers own the
+host uint64 buffers and must start fresh episodes after restoring them.
 
 ## Native Equipment Mechanics
 
 Policy metadata comes from [the shared catalogue](../contracts/policy_catalogue.json)
 through generated `apps/policy_catalogue.generated.hpp`. Regenerate from root
 with `python scripts/generate-contract.py`; do not hand-edit generated tables.
-Pure base observation math is in `apps/observation.hpp`; raycasts and equipment
-sampling stay in the training adapter. Native `shared_core_checks` consumes the
-same [fixture file](../contracts/policy_fixtures.json) as Java/Python.
+Observation math, terrain rays and projection are shared through
+`apps/observation.hpp`; the training adapter owns policy and episode metadata. Native
+`shared_core_checks` consumes the same [fixture file](../contracts/policy_fixtures.json)
+as Java/Python.
 
 The training library exports ABI 5 plus JSON `mcsim_build_info()` and
 `mcsim_batch_info(handle)`. Build info contains catalogue/capabilities, scalar
@@ -468,7 +613,35 @@ Schema 1: `format: minecraft_sim_environment`, Minecraft `26.3`, legacy profile
 or `configured`, `bounds.min/size`, ordered inclusive `blocks` fills, two ordered
 players. Coordinates are origin-relative. Later fills override; unspecified
 cells are air. Only `minecraft:air`/`minecraft:stone` full cubes. Dimensions
-1..128, total volume <=32768, coordinates -4096..4096, <=256 fills.
+1..128, total volume <=262144, coordinates -4096..4096, <=256 fills.
+
+`MCSIM_TERRAIN_BUDGET_BYTES` is a positive decimal integer, default 536870912
+(512 MiB), set separately in each compiler, native or Minecraft process. The
+portable static-scene check reserves nine bytes per cell: one byte for the
+cell grid plus eight for each live restoration snapshot reference. Native
+overlay ownership checks one shared base plus one byte per cell per world;
+CUDA preflights three copies of its distinct bases and overlays (source, host
+staging and device), sharing identical bases. Explicit native C++ constructors
+can supply a different budget. Checked multiplication and addition reject
+overflow before the affected terrain allocation. Each preflight compares its
+own estimate to the cap, accepting equality; estimates are not summed across
+preflights or against already-live allocations. For example, 147456 cells and
+16 overlay worlds require a CUDA preflight of `3 * (147456 + 16 * 147456) =
+7520256` bytes. During replacement the old 147456-byte device base can remain
+live, making those terrain payloads total 7667712 bytes; accepting a 7520256-byte
+cap does not establish aggregate peak compliance. Budget rejection during
+replacement leaves the existing batch and terrain views usable. The cap is not
+a process-wide or GPU-memory limit: it excludes object/array overhead, other
+batches, state, projectiles, models, rollouts and allocator overhead. It does
+not guarantee that the host or GPU has enough available memory. Live
+arena construction still requires loaded chunks, safe height and world border,
+and may be slow for large arenas. See the [scenario contract](../docs/simulation_contract.md).
+
+From an isolated build directory, run the focused native check with
+`./minecraft_sim_training_checks /absolute/path/to/simulator/tests/reset_environment.json
+--terrain-budget`. Append `--cuda` for the separate CUDA gate; it tests a
+replacement preflight while the prior device base is live.
+`shared_core_checks` additionally covers terrain arithmetic overflow.
 
 Players declare position/velocity/yaw/pitch/on_ground; health/absorption/charge
 default 20/0/0. Optional `loadout` supplies Minecraft-ID weapon slots, selection,

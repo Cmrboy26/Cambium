@@ -6,9 +6,10 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 
 import numpy as np
-from simulator.training.contract import CATALOGUE_HASH, from_legacy, validate_contract
+from simulator.training.contract import CATALOGUE_HASH, from_legacy, validate_bridge_observation_descriptor, validate_contract
 from simulator.training.legacy import ACTION_NAMES, ACTION_SIZES, SCHEMA, SCHEMA_V2, SCHEMAS
 from simulator.training.timing import CollectionTimer
 
@@ -22,6 +23,7 @@ SHAPING_REWARD_NAMES = ("good_aim", "proximity", "pitch_control", "aim_hold", "e
 EVENT_REWARD_NAMES = ("wind_self_launch", "missed_attack_ready_time")
 REWARD_TYPE_NAMES = (*BASE_REWARD_NAMES, "blocked_with_shield", *EVENT_REWARD_NAMES)
 REWARD_NAMES = (*REWARD_TYPE_NAMES, *SHAPING_REWARD_NAMES)
+BRIDGE_UNSUPPORTED_REWARDS = ("won_duel",)
 DEFAULT_REWARD_WEIGHTS = json.loads(Path(__file__).with_name("reward_weights.json").read_text(encoding="utf-8"))
 REWARD_SEMANTICS = "wind_launch_ready_time_episode_budgets_v6"
 
@@ -107,7 +109,7 @@ class Environment:
     """Explicit-reset batch; step returns final observations, never auto-reset states."""
 
     def __init__(self, environments=16, device="cpu", environment=None, library=None,
-                 max_ticks=None, seed=1, weights=None, schema="v1", contract=None):
+                 max_ticks=None, seed=1, weights=None, schema="v1", contract=None, bridge=None):
         if device not in ("cpu", "cuda"):
             raise ValueError("device must be cpu or cuda")
         if not 1 <= environments <= 65536 or not 0 <= seed < 2**64:
@@ -128,7 +130,14 @@ class Environment:
         self.count = environments
         self.device = device
         self.max_ticks = max_ticks
-        self.weights = resolve_reward_weights(definition, weights)
+        if bridge is None:
+            self.weights = resolve_reward_weights(definition, weights)
+        else:
+            zero = dict.fromkeys(REWARD_NAMES, 0.0)
+            initial = resolve_reward_weights({"reward_weights": zero}, definition.get("reward_weights", {}))
+            self.weights = resolve_reward_weights({"reward_weights": initial}, weights)
+            if any(self.weights[name] for name in BRIDGE_UNSUPPORTED_REWARDS):
+                raise ValueError("Bridge does not support duel win rewards")
         self.effective_weights = {name: value / max_ticks if name in SHAPING_REWARD_NAMES else value
                       for name, value in self.weights.items()}
         reward_weights = np.array([self.effective_weights[name] for name in REWARD_NAMES], dtype=np.float32)
@@ -218,6 +227,26 @@ class Environment:
         self._rewards = np.empty((environments, 2), dtype=np.float32)
         self._terminated = np.empty(environments, dtype=np.uint8)
         self._truncated = np.empty(environments, dtype=np.uint8)
+        self._cuda_observations = None
+        self._cuda_observation_pointer = None
+        self._cuda_observation_device = None
+        self._cuda_observation_thread = None
+        self._cuda_actions = None
+        self._cuda_action_pointer = None
+        self._cuda_action_device = None
+        self._cuda_resident_buffers = None
+        self._cuda_resident_pointers = None
+        self._cuda_resident_ready = False
+        self._cuda_bridge_observations = None
+        self._cuda_bridge_match_width = None
+        self._cuda_behavior_events = False
+        self.bridge = None
+        if bridge is not None:
+            try:
+                self.configure_bridge(bridge, weights=self.weights)
+            except Exception:
+                self.close()
+                raise
 
     def _check(self, result):
         if result != 0:
@@ -226,6 +255,204 @@ class Environment:
     def _require_open(self):
         if not self._handle:
             raise RuntimeError("Environment is closed")
+        owner = getattr(self, "_cuda_observation_thread", None)
+        if owner is not None and owner != threading.get_ident():
+            raise RuntimeError("CUDA observation environments must be used from their registration thread")
+
+    def configure_bridge(self, configuration, *, weights=None):
+        """Enable the experimental static-arena Bridge batch and reset all worlds."""
+        self._require_open()
+        if self.bridge is not None:
+            raise RuntimeError("Bridge is already configured")
+        if self._cuda_resident_ready:
+            raise RuntimeError("CUDA resident Bridge collection is not implemented")
+        bridge_version = self.build_info.get("bridge_host_batch_version", 0)
+        if bridge_version < 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for experimental Bridge batches")
+        bridge_weights = resolve_reward_weights({"reward_weights": dict.fromkeys(REWARD_NAMES, 0.0)}, weights)
+        if any(bridge_weights[name] for name in BRIDGE_UNSUPPORTED_REWARDS):
+            raise ValueError("Bridge does not support duel win rewards")
+        if any(bridge_weights.values()) and self.build_info.get("bridge_shared_reward_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge shared rewards")
+        if not isinstance(configuration, dict):
+            raise ValueError("Bridge configuration must be an object")
+        match = configuration.get("match")
+        if bridge_version < 2 and ("kits" in configuration or
+                                   (isinstance(match, dict) and match.get("arrow_refill_ticks", 0) != 0)):
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge kits and arrow refill")
+        if bridge_version < 3 and "building" in configuration:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge building")
+        kits = configuration.get("kits")
+        if (isinstance(kits, list) and any(isinstance(kit, dict) and (
+                "pickaxe_material" in kit or (isinstance(kit.get("slots"), list)
+                                              and "pickaxe" in kit["slots"])) for kit in kits)
+                and self.build_info.get("bridge_pickaxe_mechanics_version") != 1):
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge pickaxe mechanics")
+        if ("terrain_generation" in configuration
+                and self.build_info.get("bridge_terrain_generation_version") != 1):
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge terrain generation")
+        generation = configuration.get("terrain_generation")
+        if (isinstance(generation, dict) and "bridge" in generation
+                and self.build_info.get("bridge_terrain_patterns_version") != 1):
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge terrain patterns")
+        task_rewards = configuration.get("task_rewards")
+        if ((bridge_weights["win_speed"] or (isinstance(task_rewards, dict) and "draw" in task_rewards))
+                and self.build_info.get("bridge_outcome_reward_version") != 1):
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge draw and win-speed rewards")
+        if (isinstance(task_rewards, dict) and "opponent_score" in task_rewards
+                and self.build_info.get("bridge_opponent_score_version") != 1):
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge opponent score rewards")
+        if (isinstance(task_rewards, dict) and set(task_rewards) & {"toward", "away"}
+                and self.build_info.get("bridge_objective_reward_version") != 1):
+            raise RuntimeError("Rebuild minecraft_sim_training for objective progress rewards")
+        encoded = json.dumps(configuration, allow_nan=False).encode("utf-8")
+        configure = self.native.mcsim_configure_bridge
+        configure.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        configure.restype = ctypes.c_int
+        previous_weights = self.weights.copy()
+        if bridge_weights != previous_weights:
+            self.set_rewards(bridge_weights)
+        try:
+            self._check(configure(self._handle, encoded))
+        except Exception:
+            if bridge_weights != previous_weights:
+                self.set_rewards(previous_weights)
+            raise
+        self.bridge = json.loads(encoded)
+        self.definition = json.loads(self.native.mcsim_environment(self._handle))
+        self.scenario = json.loads(self.native.mcsim_scenario(self._handle))
+
+    def actor_task_state(self):
+        """Return host actor pose and actual supported item progress, in world/player order."""
+        self._require_open()
+        function = getattr(self.native, "mcsim_actor_task_state", None)
+        if function is None or self.build_info.get("actor_task_state_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for actor task state")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        result = np.empty((self.count, 2, 9), dtype=np.float64)
+        self._check(function(self._handle, result.ctypes.data, result.size))
+        return result
+
+    def item_progress(self):
+        """Return each actor's current eating and mining fractions, independent of task mode."""
+        from simulator.training.item_progress import item_progress_observations
+
+        state = self.actor_task_state()
+        ticks = state[..., 5]
+        if not np.isfinite(ticks).all() or np.any(ticks != np.floor(ticks)):
+            raise RuntimeError("Invalid native eating progress")
+        return item_progress_observations(ticks.astype(np.int64), 32, state[..., 6])
+
+    def bridge_reward_terms(self):
+        """Return score, opponent score, toward, and away contributions per actor."""
+        self._require_open()
+        function = getattr(self.native, "mcsim_bridge_reward_terms", None)
+        if function is None or self.build_info.get("bridge_objective_reward_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge reward terms")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        result = np.empty((self.count, 2, 4), dtype=np.float64)
+        self._check(function(self._handle, result.ctypes.data, result.size))
+        return result
+
+    def bridge_state(self):
+        """Return the latest score, match outcome and per-tick events for each world."""
+        self._require_open()
+        if self.bridge is None:
+            raise RuntimeError("Bridge is not configured")
+        function = self.native.mcsim_bridge_state
+        function.argtypes = [ctypes.c_void_p]
+        function.restype = ctypes.c_char_p
+        result = function(self._handle)
+        if result is None:
+            raise RuntimeError(self.native.mcsim_last_error().decode("utf-8", errors="replace"))
+        return json.loads(result)
+
+    def bridge_match_features_v3(self):
+        """Return native Bridge features including own respawn age."""
+        self._require_open()
+        function = getattr(self.native, "mcsim_bridge_match_features", None)
+        if function is None or self.build_info.get("bridge_respawn_age_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge respawn age")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        result = np.empty((self.count, 2, 18), dtype=np.float32)
+        self._check(function(self._handle, 3, result.ctypes.data, result.size))
+        return result
+
+    def bridge_local_voxels(self, *, placement=False):
+        """Return host Bridge voxels, optionally with a placement marker, as uint8 [world, player, up, right, forward]."""
+        self._require_open()
+        if self._cuda_resident_ready:
+            raise RuntimeError("Host state is unavailable after CUDA resident mode activation")
+        if self.bridge is None:
+            raise RuntimeError("Bridge is not configured")
+        name = "bridge_placement_voxels" if placement else "bridge_local_voxels"
+        function = getattr(self.native, f"mcsim_{name}", None)
+        if function is None or self.build_info.get(f"{name}_version") != 1:
+            raise RuntimeError(f"Rebuild minecraft_sim_training for {name}")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        voxels = np.empty((self.count, 2, 5, 9, 9), dtype=np.uint8)
+        self._check(function(self._handle, voxels.ctypes.data, voxels.size))
+        return voxels
+
+    def bridge_reset_episodes(self):
+        """Return the next per-world Bridge reset counters as a uint64 array."""
+        self._require_open()
+        if self.bridge is None:
+            raise RuntimeError("Bridge is not configured")
+        function = getattr(self.native, "mcsim_bridge_reset_episodes", None)
+        if function is None:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge reset episode counters")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        episodes = np.empty(self.count, dtype=np.uint64)
+        self._check(function(self._handle, episodes.ctypes.data, self.count))
+        return episodes
+
+    def restore_bridge_reset_episodes(self, episodes):
+        """Restore next-reset counters, start fresh matches, and return observations."""
+        self._require_open()
+        if self.bridge is None:
+            raise RuntimeError("Bridge is not configured")
+        function = getattr(self.native, "mcsim_set_bridge_reset_episodes", None)
+        if function is None:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge reset episode counters")
+        if isinstance(episodes, (list, tuple)):
+            if (len(episodes) != self.count or any(
+                    isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
+                    or not 0 <= int(value) < 2**64 - 1 for value in episodes)):
+                raise ValueError("Bridge reset episodes must be nonnegative integers below uint64 max, one per world")
+            raw = np.asarray(episodes, dtype=np.uint64)
+        else:
+            raw = np.asarray(episodes)
+        if (raw.shape != (self.count,) or raw.dtype.kind not in "iu"
+                or np.any(raw < 0) or np.any(raw == np.iinfo(np.uint64).max)):
+            raise ValueError("Bridge reset episodes must be nonnegative integers below uint64 max, one per world")
+        values = np.ascontiguousarray(raw, dtype=np.uint64)
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        self._check(function(self._handle, values.ctypes.data, self.count))
+        return self.observe()
+
+    def bridge_kits(self, player):
+        """Return privileged per-world kit state for one player index."""
+        self._require_open()
+        if self.bridge is None:
+            raise RuntimeError("Bridge is not configured")
+        if self.build_info.get("bridge_host_batch_version", 0) < 2:
+            raise RuntimeError("Rebuild minecraft_sim_training for Bridge kit diagnostics")
+        if type(player) is not int or player not in (0, 1):
+            raise ValueError("Bridge player must be 0 or 1")
+        function = self.native.mcsim_bridge_kits
+        function.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        function.restype = ctypes.c_char_p
+        result = function(self._handle, player)
+        if result is None:
+            raise RuntimeError(self.native.mcsim_last_error().decode("utf-8", errors="replace"))
+        return json.loads(result)
 
     @contextmanager
     def profile_collection(self, timer):
@@ -263,6 +490,393 @@ class Environment:
         self._check(self.native.mcsim_observe(self._handle, self._observations.ctypes.data))
         return self._observations.copy()
 
+    def observe_base_cuda(self):
+        """Return synchronized raw 22-feature CUDA observations, without policy projection."""
+        self._require_open()
+        if self.device != "cuda":
+            raise ValueError("Base CUDA observations require a CUDA environment")
+        function = getattr(self.native, "mcsim_observe_base_cuda_sync", None)
+        if function is None or self.build_info.get("cuda_base_observation_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for base CUDA observations")
+        import torch
+
+        observations = torch.empty((self.count, 2, 22), dtype=torch.float32, device="cuda")
+        stream = torch.cuda.current_stream(observations.device)
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        function.restype = ctypes.c_int
+        self._check(function(self._handle, observations.data_ptr(), observations.numel(), stream.cuda_stream))
+        return observations
+
+    def register_cuda_observations(self, output=None):
+        """Register a reusable CUDA tensor for configured asynchronous observations."""
+        self._require_open()
+        if self.device != "cuda":
+            raise ValueError("CUDA observations require a CUDA environment")
+        function = getattr(self.native, "mcsim_register_cuda_observations", None)
+        if function is None or self.build_info.get("cuda_async_observation_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for asynchronous CUDA observations")
+        import torch
+
+        if output is None:
+            output = torch.empty((self.count, 2, self.observation_dim), dtype=torch.float32, device="cuda")
+        if (not isinstance(output, torch.Tensor) or output.device.type != "cuda" or output.dtype != torch.float32
+                or output.shape != (self.count, 2, self.observation_dim) or not output.is_contiguous()
+                or output.requires_grad):
+            raise ValueError("CUDA observation buffer must be a contiguous float32 tensor with the configured shape")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        previous_thread = self._cuda_observation_thread
+        self._cuda_observation_thread = threading.get_ident()
+        try:
+            with torch.cuda.device(output.device):
+                self._check(function(self._handle, output.data_ptr(), output.numel()))
+        except BaseException:
+            self._cuda_observation_thread = previous_thread
+            raise
+        self._cuda_observations = output
+        self._cuda_observation_pointer = output.data_ptr()
+        self._cuda_observation_device = output.device
+        return output
+
+    def observe_cuda_async(self):
+        """Enqueue configured observations on the current stream into the registered tensor."""
+        self._require_open()
+        output = self._cuda_observations
+        if output is None:
+            raise RuntimeError("Register a CUDA observation buffer before use")
+        import torch
+
+        if (output.data_ptr() != self._cuda_observation_pointer or output.device != self._cuda_observation_device
+                or output.dtype != torch.float32 or output.shape != (self.count, 2, self.observation_dim)
+                or not output.is_contiguous() or output.requires_grad):
+            raise RuntimeError("Registered CUDA observation buffer changed; register it again")
+        function = self.native.mcsim_observe_cuda_async
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        function.restype = ctypes.c_int
+        with torch.cuda.device(output.device):
+            if self._cuda_bridge_observations is None:
+                stream = torch.cuda.current_stream(output.device)
+                output.record_stream(stream)
+            else:
+                stream = self._resident_stream()
+            self._check(function(self._handle, stream.cuda_stream))
+        return output if self._cuda_bridge_observations is None else self._cuda_bridge_observations
+
+    def wait_cuda_observations(self):
+        """Wait for the latest registered CUDA observation and report errors."""
+        self._require_open()
+        if self._cuda_observations is None:
+            raise RuntimeError("Register a CUDA observation buffer before use")
+        import torch
+
+        function = self.native.mcsim_wait_cuda_observations
+        function.argtypes = [ctypes.c_void_p]
+        function.restype = ctypes.c_int
+        with torch.cuda.device(self._cuda_observation_device):
+            self._check(function(self._handle))
+
+    def register_cuda_actions(self, actions=None):
+        """Register a reusable int32 CUDA tensor for asynchronous action decoding."""
+        self._require_open()
+        if self.device != "cuda":
+            raise ValueError("CUDA actions require a CUDA environment")
+        if self._cuda_observations is None:
+            raise RuntimeError("Register a CUDA observation buffer before CUDA actions")
+        function = getattr(self.native, "mcsim_register_cuda_actions", None)
+        if function is None or self.build_info.get("cuda_action_decode_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for CUDA action decoding")
+        import torch
+
+        if actions is None:
+            actions = torch.empty((self.count, 2, self.action_count), dtype=torch.int32,
+                                  device=self._cuda_observation_device)
+        if (not isinstance(actions, torch.Tensor) or actions.device != self._cuda_observation_device
+                or actions.dtype != torch.int32 or actions.shape != (self.count, 2, self.action_count)
+                or not actions.is_contiguous()):
+            raise ValueError("CUDA action buffer must be a contiguous int32 tensor with the configured shape and device")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        with torch.cuda.device(actions.device):
+            self._check(function(self._handle, actions.data_ptr(), actions.numel()))
+        self._cuda_actions = actions
+        self._cuda_action_pointer = actions.data_ptr()
+        self._cuda_action_device = actions.device
+        return actions
+
+    def decode_cuda_actions_async(self):
+        """Enqueue batch-atomic action validation and decoding on the current stream."""
+        self._require_open()
+        actions = self._cuda_actions
+        if actions is None:
+            raise RuntimeError("Register a CUDA action buffer before use")
+        import torch
+
+        if (actions.data_ptr() != self._cuda_action_pointer or actions.device != self._cuda_action_device
+                or actions.dtype != torch.int32 or actions.shape != (self.count, 2, self.action_count)
+                or not actions.is_contiguous()):
+            raise RuntimeError("Registered CUDA action buffer changed; register it again")
+        function = self.native.mcsim_decode_cuda_actions_async
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        function.restype = ctypes.c_int
+        with torch.cuda.device(actions.device):
+            stream = torch.cuda.current_stream(actions.device)
+            actions.record_stream(stream)
+            self._check(function(self._handle, stream.cuda_stream))
+
+    def wait_cuda_actions(self):
+        """Wait for CUDA action decoding and raise if the sticky status is invalid."""
+        self._require_open()
+        if self._cuda_actions is None:
+            raise RuntimeError("Register a CUDA action buffer before use")
+        import torch
+
+        function = self.native.mcsim_cuda_action_status
+        function.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        function.restype = ctypes.c_int
+        status = ctypes.c_int()
+        with torch.cuda.device(self._cuda_action_device):
+            self._check(function(self._handle, ctypes.byref(status)))
+        if status.value & 1:
+            raise ValueError("Invalid CUDA action index or selected slot; clear the action status before reuse")
+        if status.value & 2:
+            raise ValueError("CUDA batch contains a finished world; clear the action status and reset it before reuse")
+        if status.value & 4:
+            raise ValueError("Invalid CUDA reset mask; clear the action status before reuse")
+        if status.value & 8:
+            raise ValueError("Invalid CUDA Bridge observation; clear the action status before reuse")
+        if status.value & 16:
+            raise ValueError("CUDA reset episode counter cannot be incremented; clear the action status before reuse")
+
+    def clear_cuda_action_status(self):
+        """Clear the sticky CUDA action error after it has been inspected."""
+        self._require_open()
+        if self._cuda_actions is None:
+            raise RuntimeError("Register a CUDA action buffer before use")
+        import torch
+
+        function = self.native.mcsim_clear_cuda_action_status
+        function.argtypes = [ctypes.c_void_p]
+        function.restype = ctypes.c_int
+        with torch.cuda.device(self._cuda_action_device):
+            self._check(function(self._handle))
+
+    def register_cuda_resident(self, bridge_descriptor=None, behavior_events=False, bridge_events=False):
+        """Register fixed-reset CUDA step outputs; host-state operations become unavailable."""
+        self._require_open()
+        if self._cuda_resident_buffers is not None and (behavior_events or bridge_events or self._cuda_behavior_events):
+            raise RuntimeError("CUDA resident behavior buffers already registered; recreate the environment")
+        if behavior_events and self.bridge is not None:
+            raise ValueError("Resident behavior events require a duel environment")
+        if behavior_events and (self.build_info.get("cuda_resident_behavior_version") != 1
+                                or getattr(self.native, "mcsim_register_cuda_behavior_events", None) is None):
+            raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident behavior events")
+        if bridge_events and self.bridge is None:
+            raise ValueError("Resident Bridge events require a Bridge environment")
+        if bridge_events and (self.build_info.get("cuda_resident_bridge_events_version") != 1
+                              or getattr(self.native, "mcsim_register_cuda_bridge_events", None) is None):
+            raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident Bridge events")
+        if self.bridge is not None:
+            if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] not in (3, 4, 5):
+                raise ValueError("CUDA resident Bridge requires a portable observation descriptor")
+            if bridge_descriptor["version"] == 4 and self.build_info.get("bridge_respawn_age_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge respawn age")
+            if bridge_descriptor["version"] == 5 and self.build_info.get("bridge_placement_voxels_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge placement voxels")
+            if self._cuda_resident_buffers is not None:
+                raise RuntimeError("CUDA resident Bridge buffers already registered; recreate the environment")
+            if (self.build_info.get("cuda_resident_bridge_version") != 1
+                    or getattr(self.native, "mcsim_register_cuda_bridge_buffers", None) is None):
+                raise RuntimeError("CUDA resident Bridge collection is not implemented")
+        elif bridge_descriptor is not None:
+            raise ValueError("Bridge observations require a Bridge environment")
+        if self.device != "cuda":
+            raise ValueError("CUDA resident stepping requires a CUDA environment")
+        if self._cuda_observations is None or self._cuda_actions is None:
+            raise RuntimeError("Register CUDA observation and action buffers before resident stepping")
+        if self.build_info.get("cuda_resident_step_version") != 1:
+            raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident stepping")
+        import torch
+
+        device = self._cuda_observation_device
+        buffers = {
+            "rewards": torch.empty((self.count, 2), dtype=torch.float32, device=device),
+            "terminated": torch.empty((self.count,), dtype=torch.uint8, device=device),
+            "truncated": torch.empty((self.count,), dtype=torch.uint8, device=device),
+            "losses": torch.empty((self.count, 2), dtype=torch.uint8, device=device),
+            "contributions": torch.empty((self.count, 2, len(REWARD_NAMES)), dtype=torch.float64, device=device),
+            "reset_mask": torch.empty((self.count,), dtype=torch.uint8, device=device),
+        }
+        if bridge_descriptor is not None:
+            buffers.update({
+                "bridge_match": torch.empty((self.count, 2, len(bridge_descriptor["match_features"])), dtype=torch.float32, device=device),
+                "bridge_voxels": torch.empty((self.count, 2, 5, 9, 9), dtype=torch.uint8, device=device),
+                "bridge_scored": torch.empty((self.count, 2), dtype=torch.uint8, device=device),
+                "bridge_reward_terms": torch.empty((self.count, 2, 4), dtype=torch.float64, device=device),
+            })
+        if behavior_events:
+            buffers["behavior_events"] = torch.empty((self.count, 2, 3), dtype=torch.float32, device=device)
+        if bridge_events:
+            buffers["bridge_events"] = torch.empty((self.count, 2, 5), dtype=torch.uint8, device=device)
+        self._cuda_resident_buffers = buffers
+        self._cuda_resident_pointers = {name: output.data_ptr() for name, output in buffers.items()}
+        self._cuda_resident_ready = False
+        register = self.native.mcsim_register_cuda_step_outputs
+        register.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_size_t]
+        register.restype = ctypes.c_int
+        reset = self.native.mcsim_register_cuda_reset_mask
+        reset.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        reset.restype = ctypes.c_int
+        if bridge_descriptor is not None:
+            register_bridge = self.native.mcsim_register_cuda_bridge_buffers
+            register_bridge.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            register_bridge.restype = ctypes.c_int
+        with torch.cuda.device(device):
+            self._check(register(self._handle, buffers["rewards"].data_ptr(), buffers["terminated"].data_ptr(),
+                                 buffers["truncated"].data_ptr(), buffers["losses"].data_ptr(),
+                                 buffers["contributions"].data_ptr(), self.count))
+            if bridge_descriptor is not None:
+                self._check(register_bridge(self._handle, buffers["bridge_match"].data_ptr(), buffers["bridge_match"].numel(),
+                    buffers["bridge_voxels"].data_ptr(), buffers["bridge_voxels"].numel(),
+                    buffers["bridge_scored"].data_ptr(), buffers["bridge_scored"].numel(),
+                    buffers["bridge_reward_terms"].data_ptr(), buffers["bridge_reward_terms"].numel(),
+                    4 if bridge_descriptor["version"] == 5 else 3 if bridge_descriptor["version"] == 4 else 2))
+            if behavior_events:
+                register_behavior = self.native.mcsim_register_cuda_behavior_events
+                register_behavior.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+                register_behavior.restype = ctypes.c_int
+                self._check(register_behavior(self._handle, buffers["behavior_events"].data_ptr(),
+                                              buffers["behavior_events"].numel()))
+                self._cuda_behavior_events = True
+            if bridge_events:
+                register_events = self.native.mcsim_register_cuda_bridge_events
+                register_events.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+                register_events.restype = ctypes.c_int
+                self._check(register_events(self._handle, buffers["bridge_events"].data_ptr(),
+                                             buffers["bridge_events"].numel()))
+            self._check(reset(self._handle, buffers["reset_mask"].data_ptr(), self.count))
+        self._cuda_resident_ready = True
+        if bridge_descriptor is not None:
+            self._cuda_bridge_match_width = len(bridge_descriptor["match_features"])
+            self._cuda_bridge_observations = {"scalar": self._cuda_observations, "match": buffers["bridge_match"],
+                                              "voxels": buffers["bridge_voxels"]}
+        return buffers
+
+    def _resident_stream(self):
+        self._require_open()
+        if not self._cuda_resident_ready:
+            raise RuntimeError("Register CUDA resident buffers before use")
+        import torch
+
+        buffers = self._cuda_resident_buffers
+        shapes = {"rewards": (self.count, 2), "terminated": (self.count,), "truncated": (self.count,),
+                  "losses": (self.count, 2), "contributions": (self.count, 2, len(REWARD_NAMES)),
+                  "reset_mask": (self.count,)}
+        dtypes = {"rewards": torch.float32, "terminated": torch.uint8, "truncated": torch.uint8,
+                  "losses": torch.uint8, "contributions": torch.float64, "reset_mask": torch.uint8}
+        if self._cuda_behavior_events:
+            shapes["behavior_events"] = (self.count, 2, 3)
+            dtypes["behavior_events"] = torch.float32
+        if self._cuda_bridge_observations is not None:
+            shapes.update({"bridge_match": (self.count, 2, self._cuda_bridge_match_width), "bridge_voxels": (self.count, 2, 5, 9, 9),
+                           "bridge_scored": (self.count, 2), "bridge_reward_terms": (self.count, 2, 4)})
+            dtypes.update({"bridge_match": torch.float32, "bridge_voxels": torch.uint8,
+                           "bridge_scored": torch.uint8, "bridge_reward_terms": torch.float64})
+            if "bridge_events" in self._cuda_resident_pointers:
+                shapes["bridge_events"] = (self.count, 2, 5)
+                dtypes["bridge_events"] = torch.uint8
+            structured = self._cuda_bridge_observations
+            if (set(structured) != {"scalar", "match", "voxels"}
+                    or structured["scalar"] is not self._cuda_observations
+                    or structured["match"] is not buffers.get("bridge_match")
+                    or structured["voxels"] is not buffers.get("bridge_voxels")):
+                raise RuntimeError("Registered CUDA Bridge observations changed; recreate the environment")
+        if set(buffers) != set(shapes):
+            raise RuntimeError("Registered CUDA resident buffers changed; recreate the environment")
+        for name, output in buffers.items():
+            if (not isinstance(output, torch.Tensor) or output.data_ptr() != self._cuda_resident_pointers[name]
+                    or output.device != self._cuda_observation_device or output.dtype != dtypes[name]
+                    or output.shape != shapes[name] or not output.is_contiguous() or output.requires_grad):
+                raise RuntimeError("Registered CUDA resident buffer changed; recreate the environment")
+        if (self._cuda_actions.data_ptr() != self._cuda_action_pointer
+                or self._cuda_actions.device != self._cuda_action_device or self._cuda_actions.dtype != torch.int32
+                or self._cuda_actions.shape != (self.count, 2, self.action_count) or not self._cuda_actions.is_contiguous()
+                or self._cuda_observations.data_ptr() != self._cuda_observation_pointer
+                or self._cuda_observations.device != self._cuda_observation_device
+                or self._cuda_observations.dtype != torch.float32
+                or self._cuda_observations.shape != (self.count, 2, self.observation_dim)
+                or not self._cuda_observations.is_contiguous() or self._cuda_observations.requires_grad):
+            raise RuntimeError("Registered CUDA action or observation buffer changed; register it again")
+        stream = torch.cuda.current_stream(self._cuda_observation_device)
+        for output in buffers.values():
+            output.record_stream(stream)
+        self._cuda_actions.record_stream(stream)
+        self._cuda_observations.record_stream(stream)
+        return stream
+
+    def step_cuda_resident_async(self):
+        """Enqueue one fixed-reset resident step into the registered CUDA buffers."""
+        self._require_open()
+        if not self._cuda_resident_ready:
+            raise RuntimeError("Register CUDA resident buffers before use")
+        import torch
+
+        with torch.cuda.device(self._cuda_observation_device):
+            stream = self._resident_stream()
+            function = self.native.mcsim_step_cuda_resident_async
+            function.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            function.restype = ctypes.c_int
+            self._check(function(self._handle, stream.cuda_stream))
+        observations = self._cuda_observations if self._cuda_bridge_observations is None else self._cuda_bridge_observations
+        return observations, self._cuda_resident_buffers
+
+    def reset_cuda_resident_async(self):
+        """Reset worlds selected by the registered CUDA reset mask."""
+        self._require_open()
+        if not self._cuda_resident_ready:
+            raise RuntimeError("Register CUDA resident buffers before use")
+        import torch
+
+        with torch.cuda.device(self._cuda_observation_device):
+            stream = self._resident_stream()
+            function = self.native.mcsim_reset_cuda_resident_async
+            function.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            function.restype = ctypes.c_int
+            self._check(function(self._handle, stream.cuda_stream))
+        return self._cuda_observations if self._cuda_bridge_observations is None else self._cuda_bridge_observations
+
+    def cuda_reset_episodes(self):
+        """Read fixed-reset episode counters at a checkpoint boundary."""
+        self._require_open()
+        if not self._cuda_resident_ready or self.build_info.get("cuda_resident_episode_version") != 1:
+            raise RuntimeError("CUDA resident episode counters are unavailable")
+        import torch
+
+        episodes = np.empty(self.count, dtype=np.uint64)
+        function = self.native.mcsim_cuda_reset_episodes
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        with torch.cuda.device(self._cuda_observation_device):
+            self._check(function(self._handle, episodes.ctypes.data, self.count))
+        return torch.from_numpy(episodes.view(np.int64))
+
+    def set_cuda_reset_episodes(self, episodes):
+        """Restore fixed-reset episode counters at a checkpoint boundary."""
+        self._require_open()
+        if not self._cuda_resident_ready or self.build_info.get("cuda_resident_episode_version") != 1:
+            raise RuntimeError("CUDA resident episode counters are unavailable")
+        import torch
+
+        if not isinstance(episodes, torch.Tensor) or episodes.dtype != torch.int64 or episodes.shape != (self.count,):
+            raise ValueError("CUDA reset episodes must be an int64 tensor with one entry per world")
+        values = episodes.cpu().contiguous().numpy().view(np.uint64)
+        function = self.native.mcsim_set_cuda_reset_episodes
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        with torch.cuda.device(self._cuda_observation_device):
+            self._check(function(self._handle, values.ctypes.data, self.count))
+
     def reward_totals(self):
         self._require_open()
         function = getattr(self.native, "mcsim_reward_totals", None)
@@ -283,6 +897,8 @@ class Environment:
 
     def step_reward_totals(self, mask=None):
         self._require_open()
+        if self.bridge is not None and self.build_info.get("bridge_shared_reward_version") != 1:
+            return None
         selected = None
         if mask is not None:
             raw = np.asarray(mask)
@@ -384,9 +1000,15 @@ class Environment:
         result = function(self._handle, environment)
         if result is None:
             raise RuntimeError(self.native.mcsim_last_error().decode("utf-8", errors="replace"))
-        return {**json.loads(result), "reward_weights": self.weights.copy(), "max_ticks": self.max_ticks}
+        scenario = json.loads(result)
+        if self.bridge is None or any(self.weights.values()):
+            scenario["reward_weights"] = self.weights.copy()
+        return {**scenario, "max_ticks": self.max_ticks}
 
     def set_max_ticks(self, max_ticks):
+        self._require_open()
+        if self.bridge is not None:
+            raise RuntimeError("Bridge external cutoff is fixed at configuration time")
         if type(max_ticks) is not int or not 1 <= max_ticks <= MAX_MAX_TICKS:
             raise ValueError("Episode limit must be an integer in [1,1000000]")
         function = getattr(self.native, "mcsim_set_max_ticks", None)
@@ -399,7 +1021,16 @@ class Environment:
         self.set_rewards(self.weights)
 
     def set_rewards(self, weights):
-        resolved = resolve_reward_weights({}, weights)
+        self._require_open()
+        defaults = {"reward_weights": dict.fromkeys(REWARD_NAMES, 0.0)} if self.bridge is not None else {}
+        resolved = resolve_reward_weights(defaults, weights)
+        if self.bridge is not None:
+            if any(resolved[name] for name in BRIDGE_UNSUPPORTED_REWARDS):
+                raise ValueError("Bridge does not support duel win rewards")
+            if resolved["win_speed"] and self.build_info.get("bridge_outcome_reward_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge draw and win-speed rewards")
+            if self.build_info.get("bridge_shared_reward_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge shared rewards")
         if not all(np.isfinite(value) for value in resolved.values()):
             raise ValueError("Reward weights must be finite")
         effective = {name: value / self.max_ticks if name in SHAPING_REWARD_NAMES else value
@@ -434,11 +1065,39 @@ class Environment:
 
     def close(self):
         if self._handle:
-            self.native.mcsim_destroy(self._handle)
+            self._require_open()
+        try:
+            if self._handle:
+                device = getattr(self, "_cuda_observation_device", None)
+                if device is None:
+                    self.native.mcsim_destroy(self._handle)
+                else:
+                    import torch
+
+                    with torch.cuda.device(device):
+                        try:
+                            self.wait_cuda_observations()
+                            if self._cuda_actions is not None:
+                                self.wait_cuda_actions()
+                        finally:
+                            self.native.mcsim_destroy(self._handle)
+        finally:
             self._handle = None
-        directory = getattr(self.native, "_dll_directory", None)
-        if directory is not None:
-            directory.close()
+            self._cuda_observations = None
+            self._cuda_observation_pointer = None
+            self._cuda_observation_device = None
+            self._cuda_observation_thread = None
+            self._cuda_actions = None
+            self._cuda_action_pointer = None
+            self._cuda_action_device = None
+            self._cuda_resident_buffers = None
+            self._cuda_resident_pointers = None
+            self._cuda_resident_ready = False
+            self._cuda_bridge_observations = None
+            self._cuda_behavior_events = False
+            directory = getattr(self.native, "_dll_directory", None)
+            if directory is not None:
+                directory.close()
 
     def __enter__(self):
         return self

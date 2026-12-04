@@ -1,12 +1,22 @@
 #include "minecraft_sim/core.hpp"
+#include "minecraft_sim/bridge_observation.hpp"
+#include "minecraft_sim/bridge_terrain_generation.hpp"
 #include "minecraft_sim/comparison.hpp"
 #include "minecraft_sim/constants_mace.hpp"
+#include "minecraft_sim/terrain.hpp"
+#include "minecraft_sim/objective_progress.hpp"
+#include "../apps/configuration.hpp"
 #include "../apps/observation.hpp"
+#include "../apps/rewards.hpp"
 #include "../apps/replay.hpp"
+#include "bridge_match_checks.hpp"
+#include "golden_apple_checks.hpp"
+#include "terrain_checks.hpp"
 #include <fstream>
 
 #if defined(MCSIM_HAS_CUDA)
 #include "minecraft_sim/cuda_backend.hpp"
+#include <cuda_runtime_api.h>
 #endif
 
 #include <array>
@@ -38,6 +48,633 @@ void near(double actual, double expected, double tolerance, const char* message)
                << ", expected=" << expected << ", tolerance=" << tolerance;
         throw std::runtime_error(detail.str());
     }
+}
+
+void checkObjectiveProgress() {
+    using namespace minecraft_sim;
+    ObjectiveProgress progress;
+    progress.reset({0, 0, 0}, {0, 0, 10});
+    auto delta = progress.advance({0, 0, 2}, false, false);
+    near(delta.toward, 2, 1e-12, "objective closer");
+    delta = progress.advance({0, 0, 1}, false, false);
+    near(delta.away, 1, 1e-12, "objective farther");
+    delta = progress.advance({0, 0, 2}, false, false);
+    near(delta.toward, 0, 1e-12, "objective revisit");
+    delta = progress.advance({0, 0, 0}, true, false);
+    near(delta.away, 0, 1e-12, "objective respawn");
+    delta = progress.advance({0, 0, 2}, false, false);
+    near(delta.toward, 0, 1e-12, "objective respawn revisit");
+    delta = progress.advance({0, 0, 0}, true, true);
+    near(delta.toward, 0, 1e-12, "objective completion teleport");
+    delta = progress.advance({0, 0, 2}, false, false);
+    near(delta.toward, 2, 1e-12, "new objective progress");
+}
+
+void checkBridgeRewards() {
+    using namespace minecraft_sim;
+    PlayerState players[2]{};
+    WorldState world{};
+    BridgeMatchRules rules;
+    rules.goals_to_win = 1;
+    rules.max_ticks = 100;
+    BridgeMatchState match;
+    match.ticks = 100;
+    match.scores[0] = 1;
+    BridgeTickEvents events;
+    events.scored[0] = true;
+    events.died[1] = true;
+    events.attacks[0].health_lost = 4;
+    events.terminated = true;
+    events.outcome = BridgeOutcome::team0;
+    app::DuelRewardSettings settings;
+    settings.max_ticks = 100;
+    settings.weights[0] = 20;
+    settings.weights[1] = -20;
+    settings.weights[3] = -3;
+    settings.weights[4] = -4;
+    settings.weights[5] = -2;
+    app::BridgeTaskRewardSettings task{2, -1, 0.25F, 0.1F, -5};
+    app::DuelRewardState reward_state;
+    ObjectiveProgress objectives[2];
+    for (auto& objective : objectives) objective.reset({}, {0, 0, 10});
+    const auto winning = app::bridgeRewards(players, world, {}, rules, match, events, settings, task,
+                                             10, -5, reward_state, objectives);
+    require(winning.shared.terminated && !winning.shared.truncated, "bridge win takes precedence over cutoff");
+    require(!winning.shared.lost[0] && winning.shared.lost[1], "bridge team0 win marks team1 loss");
+    near(winning.rewards[0], 16, 1e-6, "bridge winner reward");
+    near(winning.rewards[1], -13, 1e-6, "bridge loser reward");
+    near(winning.shared.contributions[1][3], -3, 1e-6, "bridge death contribution");
+    require(reward_state.dealt_damage[0] && !reward_state.dealt_damage[1], "bridge damage state survives tick");
+
+    settings.weights[8] = 0.2F;
+    match.ticks = 50;
+    const auto fast_win = app::bridgeRewards(players, world, {}, rules, match, events, settings, task,
+                                              10, -5, reward_state, objectives);
+    near(fast_win.shared.contributions[0][8], 0.1, 1e-6, "bridge win speed contribution");
+    near(fast_win.shared.contributions[1][8], 0, 1e-6, "bridge loser has no speed bonus");
+    settings.weights[8] = 0;
+    match.ticks = 100;
+
+    events.outcome = BridgeOutcome::team1;
+    const auto opposite_win = app::bridgeRewards(players, world, {}, rules, match, events, settings, task,
+                                                  10, -5, reward_state, objectives);
+    require(opposite_win.shared.lost[0] && !opposite_win.shared.lost[1], "bridge team1 win marks team0 loss");
+
+    events = BridgeTickEvents{};
+    match.scores[0] = 0;
+    match.ticks = 20;
+    settings.max_ticks = 20;
+    const auto cutoff = app::bridgeRewards(players, world, {}, rules, match, events, settings, task,
+                                            10, -5, reward_state, objectives);
+    require(!cutoff.shared.terminated && cutoff.shared.truncated, "bridge external cutoff truncates");
+    require(!cutoff.shared.lost[0] && !cutoff.shared.lost[1], "bridge truncation has no match loser");
+    near(cutoff.rewards[0], -4, 1e-6, "bridge timeout after damage");
+    near(cutoff.rewards[1], -6, 1e-6, "bridge timeout without damage");
+
+    events.terminated = true;
+    events.outcome = BridgeOutcome::draw;
+    match.ticks = 100;
+    const auto draw = app::bridgeRewards(players, world, {}, rules, match, events, settings, task,
+                                          10, -5, reward_state, objectives);
+    require(draw.shared.terminated && !draw.shared.truncated, "bridge match clock ends as termination");
+    require(!draw.shared.lost[0] && !draw.shared.lost[1], "bridge draw has no match loser");
+    near(draw.rewards[0], -9, 1e-6, "bridge draw timeout after damage");
+    near(draw.rewards[1], -11, 1e-6, "bridge draw timeout without damage");
+    match.ticks = 50;
+    const auto early_draw = app::bridgeRewards(players, world, {}, rules, match, events, settings, task,
+                                                10, -5, reward_state, objectives);
+    near(early_draw.rewards[0], -5, 1e-6, "bridge early draw reward");
+    near(early_draw.rewards[1], -5, 1e-6, "bridge early draw reward for both players");
+}
+
+void checkBridgeMatchFeatures() {
+    using namespace minecraft_sim;
+    BridgeMatchRules rules;
+    rules.goals_to_win = 4;
+    rules.max_ticks = 100;
+    rules.cage_ticks = 20;
+    rules.arrow_refill_ticks = 8;
+    BridgeMatchState state;
+    state.scores[0] = 3;
+    state.scores[1] = 1;
+    state.ticks = 25;
+    state.cage_remaining = 5;
+    state.kits[0].blocks = 32;
+    state.kits[0].golden_apples = 16;
+    state.kits[0].arrows = 1;
+    state.kits[0].arrow_refill_elapsed = 4;
+    state.kits[0].selected_slot = 6;
+    state.kits[1].blocks = 8;
+    float features[bridge_match_feature_count_v1]{};
+    require(bridgeMatchFeaturesV1(rules, state, 0, features), "encode bridge match features");
+    const float expected[bridge_match_feature_count_v1]{0.75F, 0.25F, 0.75F, 0.25F, 0.5F,
+                                                        0.25F, 1.0F / 64, 0.5F, 1.0F, 0.75F};
+    for (int index = 0; index < bridge_match_feature_count_v1; ++index) {
+        near(features[index], expected[index], 1e-7, "bridge match feature value");
+    }
+    rules.cage_ticks = 0;
+    rules.arrow_refill_ticks = 0;
+    state.cage_remaining = 0;
+    state.ticks = 110;
+    require(bridgeMatchFeaturesV1(rules, state, 1, features), "encode opposite bridge seat");
+    near(features[0], 0.25, 1e-7, "opposite own score");
+    near(features[1], 0.75, 1e-7, "opposite opponent score");
+    near(features[2], 0, 1e-7, "expired bridge clock");
+    near(features[4], 0.125, 1e-7, "opposite block count");
+    near(features[8], 0, 1e-7, "disabled arrow refill");
+    require(!bridgeMatchFeaturesV1(rules, state, 2, features), "reject invalid bridge seat");
+    rules.goals_to_win = 0;
+    require(!bridgeMatchFeaturesV1(rules, state, 0, features), "reject invalid bridge goal limit");
+}
+
+void checkBridgeMatchFeaturesV2() {
+    using namespace minecraft_sim;
+    BridgeMatchRules rules;
+    rules.goals[1] = {{9, -1, -1}, {11, 1, 1}};
+    BridgeMatchState state;
+    state.kits[0].building.break_progress = 0.5F;
+    state.kits[0].building.use_delay = 2;
+    state.kits[0].building.break_delay = 5;
+    PlayerState actor;
+    actor.golden_apple_use_ticks = 16;
+    actor.yaw = 90;
+    actor.pitch = 45;
+    float features[bridge_match_feature_count_v2]{};
+    require(bridgeMatchFeaturesV2(actor, rules, state, 0, features), "encode v2 bridge features");
+    near(features[10], 0.5, 1e-7, "bridge eating progress");
+    near(features[11], 0.5, 1e-7, "bridge mining progress");
+    near(features[12], -1, 1e-7, "bridge objective yaw wrap");
+    near(features[13], -0.5, 1e-7, "bridge objective pitch");
+    near(features[14], 0.2, 1e-7, "bridge objective distance");
+    near(features[15], 0.5, 1e-7, "bridge use delay");
+    near(features[16], 1, 1e-7, "bridge mining delay");
+    actor.position = {10, 0, 0};
+    require(bridgeMatchFeaturesV2(actor, rules, state, 0, features), "encode zero-distance objective");
+    near(features[12], 0, 1e-7, "zero-distance objective yaw");
+    near(features[13], 0, 1e-7, "zero-distance objective pitch");
+    near(features[14], 0, 1e-7, "zero-distance objective distance");
+    state.kits[0].building.use_delay = 5;
+    features[0] = 123;
+    require(!bridgeMatchFeaturesV2(actor, rules, state, 0, features), "reject invalid bridge item delay");
+    near(features[0], 123, 0, "invalid bridge features leave output untouched");
+}
+
+void checkBridgeMatchFeaturesV3() {
+    using namespace minecraft_sim;
+    BridgeMatchRules rules;
+    BridgeMatchState state;
+    PlayerState actor;
+    float features[bridge_match_feature_count_v3]{};
+    state.respawn_age[0] = 37;
+    state.respawn_age[1] = 125;
+    require(bridgeMatchFeaturesV3(actor, rules, state, 0, features), "encode own respawn age");
+    near(features[17], 0.37, 1e-7, "first own respawn age");
+    require(bridgeMatchFeaturesV3(actor, rules, state, 1, features), "encode other own respawn age");
+    near(features[17], 1, 0, "respawn age cap");
+    state.respawn_age[0] = -1;
+    features[0] = 123;
+    require(!bridgeMatchFeaturesV3(actor, rules, state, 0, features), "reject invalid respawn age");
+    near(features[0], 123, 0, "invalid age leaves output untouched");
+}
+
+void checkBridgeTerrainGeneration() {
+    using namespace minecraft_sim;
+    std::array<Block, 7 * 3 * 12> base{};
+    BlockWorldView view{base.data(), 7, 3, 12, -3, 0, -6};
+    for (int z = -6; z < 6; ++z) base[view.cellIndex(0, 0, z)] = Block::solid;
+    TerrainOverlays terrain(view, 3);
+    const BridgeTerrainGeneration config{0, 0, -5, 5, 4};
+    require(generateBridgeTerrain(terrain.view(0), config, 42), "generate bridge terrain");
+    require(generateBridgeTerrain(terrain.view(1), config, 42), "repeat bridge terrain");
+    require(generateBridgeTerrain(terrain.view(2), config, 43), "alternate bridge terrain");
+    int placed = 0;
+    bool differs = false;
+    for (int z = -6; z < 6; ++z) {
+        for (int x = -3; x <= 3; ++x) {
+            for (int y = 0; y < 3; ++y) {
+                const auto index = view.cellIndex(x, y, z);
+                const auto value = terrain.view(0).overlay[index];
+                require(value == terrain.view(1).overlay[index], "bridge terrain seed repeatability");
+                differs |= value != terrain.view(2).overlay[index];
+                if (value == PlacedBlock::empty) continue;
+                ++placed;
+                require(z >= -5 && z < 5 && x != 0 && x >= -2 && x <= 2 && y <= 1,
+                        "bridge terrain stays within side structures");
+                if (y == 1) require(terrain.view(0).solid(x, 0, z), "bridge rail has floor support");
+                if (x == -2 || x == 2) require(terrain.view(0).solid(x / 2, 0, z), "bridge extension is connected");
+            }
+        }
+    }
+    require(placed > 0 && differs, "bridge terrain varies across seeds");
+    const BridgeTerrainGeneration invalid{0, 0, -7, 5, 4};
+    require(!generateBridgeTerrain(terrain.view(0), invalid, 42), "reject invalid bridge terrain region");
+
+    TerrainOverlays patterned(view, 3);
+    BridgeTerrainGeneration patterns{0, 0, -5, 5, 0};
+    patterns.bridge_end_x = 1;
+    patterns.pattern_count = 3;
+    patterns.patterns[0] = {0, 0, 0, 2, 1 << 24};
+    patterns.patterns[1] = {1, 1, 1, 1, 1 << 24};
+    patterns.patterns[2] = {0, 2, 0, 2, 1 << 24};
+    require(generateBridgeTerrain(patterned.view(0), patterns, 42), "generate patterned bridge terrain");
+    require(generateBridgeTerrain(patterned.view(1), patterns, 42), "repeat patterned bridge terrain");
+    require(generateBridgeTerrain(patterned.view(2), patterns, 43), "alternate patterned bridge terrain");
+    bool pattern_differs = false;
+    for (int z = -5; z < 5; ++z) {
+        require(patterned.view(0).solid(-1, 0, z) && patterned.view(0).solid(1, 0, z),
+                "constant side pattern touches the bridge");
+        for (int x = -3; x <= 3; ++x) {
+            for (int y = 0; y < 3; ++y) {
+                const auto index = view.cellIndex(x, y, z);
+                require(patterned.view(0).overlay[index] == patterned.view(1).overlay[index],
+                        "pattern seed repeatability");
+                pattern_differs |= patterned.view(0).overlay[index] != patterned.view(2).overlay[index];
+            }
+        }
+    }
+    require(patterned.view(0).solid(0, 2, -1), "half-sine adds blocks near the middle");
+    require(pattern_differs, "patterned terrain varies across seeds");
+    LegacyRandom pattern_random;
+    for (int position = 0; position < 5; ++position) {
+        const int expected[]{0, 1, 2, 1, 0};
+        require(bridgePatternExtent(patterns.patterns[2], position, 5, pattern_random) == expected[position],
+                "half-sine endpoints and midpoint");
+    }
+    BridgeTerrainGeneration noise{0, 0, -5, 5, 0};
+    noise.bridge_end_x = 1;
+    noise.pattern_count = 1;
+    noise.patterns[0] = {0, 0, 0, 2, 3 * (1 << 22)};
+    TerrainOverlays random_terrain(view, 2);
+    require(generateBridgeTerrain(random_terrain.view(0), noise, 42), "generate random top pattern");
+    require(generateBridgeTerrain(random_terrain.view(1), noise, 43), "generate alternate random top pattern");
+    bool different_shape = false;
+    for (int z = -5; z < 5; ++z) {
+        for (int y = 1; y <= 2; ++y) {
+            different_shape |= random_terrain.view(0).solid(0, y, z) != random_terrain.view(1).solid(0, y, z);
+        }
+    }
+    require(different_shape, "random top geometry varies across seeds");
+    patterns.patterns[0].probability = 0;
+    patterns.pattern_count = 1;
+    TerrainOverlays empty(view, 1);
+    require(generateBridgeTerrain(empty.view(0), patterns, 42), "zero probability pattern is valid");
+    require(!empty.view(0).solid(0, 1, 0), "zero probability leaves the lane clear");
+}
+
+void checkBridgeLocalVoxels() {
+    using namespace minecraft_sim;
+    std::array<Block, 75> base{};
+    base[37] = Block::solid;
+    base[0] = Block::solid;
+    TerrainOverlays terrain({base.data(), 5, 3, 5, -2, -1, -2}, 1);
+    const auto world = terrain.view(0);
+    require(world.setPlacedBlock(1, 0, 2, PlacedBlock::team0)
+        && world.setPlacedBlock(-1, 1, -2, PlacedBlock::team1), "voxel fixture placements");
+    std::array<std::uint8_t, bridge_local_voxel_count> output{}, expected{};
+    const auto index = [](int up, int right, int forward) { return (up * 9 + right) * 9 + forward; };
+    for (int up = 0; up < 5; ++up) {
+        for (int right = 0; right < 9; ++right) {
+            for (int forward = 0; forward < 9; ++forward) {
+                expected[index(up, right, forward)] = up >= 1 && up <= 3
+                    && right >= 2 && right <= 6 && forward >= 2 && forward <= 6 ? 0 : 4;
+            }
+        }
+    }
+    expected[index(2, 4, 4)] = 1;
+    expected[index(1, 2, 2)] = 1;
+    expected[index(2, 5, 6)] = 2;
+    expected[index(3, 3, 2)] = 3;
+    for (float yaw : {0.0F, -45.0F, 360.0F, -360.0F,
+                      std::nextafter(45.0F, 0.0F), std::nextafter(-45.0F, 0.0F),
+                      (std::numeric_limits<float>::max)(), -(std::numeric_limits<float>::max)()}) {
+        require(bridgeLocalVoxels(world, {0.5, 0.5, 0.5}, yaw, 0, output.data())
+            && output == expected, "voxel zero-turn grid and yaw tie");
+    }
+    expected[index(2, 5, 6)] = 3;
+    expected[index(3, 3, 2)] = 2;
+    require(bridgeLocalVoxels(world, {0.5, 0.5, 0.5}, 0.0F, 1, output.data())
+        && output == expected, "voxel team-relative ownership");
+    expected[index(2, 5, 6)] = 0;
+    expected[index(3, 3, 2)] = 0;
+    expected[index(1, 2, 2)] = 0;
+    expected[index(1, 2, 6)] = 1;
+    expected[index(2, 6, 3)] = 2;
+    expected[index(3, 2, 5)] = 3;
+    for (float yaw : {45.0F, 90.0F, 450.0F, -315.0F, 0x1p102F,
+                      std::nextafter(45.0F, (std::numeric_limits<float>::infinity)())}) {
+        require(bridgeLocalVoxels(world, {0.5, 0.5, 0.5}, yaw, 0, output.data())
+            && output == expected, "voxel quarter-turn grid and yaw tie");
+    }
+    require(bridgeLocalVoxels(world, {-0.01, -0.01, -0.01}, 0.0F, 0, output.data())
+        && output[index(3, 5, 5)] == 1 && output[index(2, 3, 3)] == 1
+        && output[index(3, 6, 7)] == 2 && output[index(4, 4, 3)] == 3
+        && output[index(2, 2, 4)] == 4 && output[index(2, 3, 4)] == 0,
+        "voxel negative floor and boundary");
+    for (float yaw : {-0x1p102F, -90.0F,
+                      std::nextafter(-45.0F, -(std::numeric_limits<float>::infinity)())}) {
+        require(bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, yaw, 0, output.data())
+            && output[index(2, 2, 5)] == 2 && output[index(3, 6, 3)] == 3,
+            "voxel negative yaw uses nonnegative modulo");
+    }
+    require(bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, 0x1p105F, 0, output.data())
+        && output[index(2, 3, 2)] == 2 && output[index(3, 5, 6)] == 3,
+        "voxel huge yaw half-turn");
+    for (double coordinate : {(std::numeric_limits<double>::max)(), -(std::numeric_limits<double>::max)()}) {
+        for (Vec3 feet : {Vec3{coordinate, 0.0, 0.0}, Vec3{0.0, coordinate, 0.0}, Vec3{0.0, 0.0, coordinate}}) {
+            require(bridgeLocalVoxels(world, feet, (std::numeric_limits<float>::max)(), 0, output.data()),
+                "voxel extreme finite input accepted");
+            for (auto value : output) require(value == 4, "voxel extreme coordinates remain outside");
+        }
+    }
+    const Block edge_cells[2]{Block::solid, Block::air};
+    const BlockWorldView upper{edge_cells, 2, 1, 1, (std::numeric_limits<int>::max)() - 1, 0, 0};
+    require(bridgeLocalVoxels(upper, {double((std::numeric_limits<int>::max)()), 0.0, 0.0}, 0.0F, 0, output.data())
+        && output[index(2, 3, 4)] == 1 && output[index(2, 4, 4)] == 0 && output[index(2, 5, 4)] == 4,
+        "voxel upper integer edge");
+    require(bridgeLocalVoxels(upper, {double((std::numeric_limits<int>::max)()) + 4.0, 0.0, 0.0},
+                              0.0F, 0, output.data())
+        && output[index(2, 0, 4)] == 0 && output[index(2, 1, 4)] == 4,
+        "voxel window reaches upper integer edge from outside");
+    const BlockWorldView lower{edge_cells, 2, 1, 1, (std::numeric_limits<int>::min)(), 0, 0};
+    require(bridgeLocalVoxels(lower, {double((std::numeric_limits<int>::min)()) - 0.5, 0.0, 0.0}, 0.0F, 0, output.data())
+        && output[index(2, 4, 4)] == 4 && output[index(2, 5, 4)] == 1 && output[index(2, 6, 4)] == 0,
+        "voxel lower integer edge and negative floor");
+    require(bridgeLocalVoxels(lower, {double((std::numeric_limits<int>::min)()) - 4.0, 0.0, 0.0},
+                              0.0F, 0, output.data())
+        && output[index(2, 7, 4)] == 4 && output[index(2, 8, 4)] == 1,
+        "voxel window reaches lower integer edge from outside");
+    require(!bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, (std::numeric_limits<float>::infinity)(), 0, output.data())
+        && !bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, (std::numeric_limits<float>::quiet_NaN)(), 0, output.data())
+        && !bridgeLocalVoxels(world, {0.0, -(std::numeric_limits<double>::infinity)(), 0.0}, 0.0F, 0, output.data())
+        && !bridgeLocalVoxels(world, {(std::numeric_limits<double>::quiet_NaN)(), 0.0, 0.0}, 0.0F, 0, output.data())
+        && !bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, 0.0F, 2, output.data())
+        && !bridgeLocalVoxels({}, {0.0, 0.0, 0.0}, 0.0F, 0, output.data())
+        && !bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, 0.0F, 0, nullptr), "voxel invalid input rejected");
+    const int maximum = (std::numeric_limits<int>::max)();
+    const int minimum = (std::numeric_limits<int>::min)();
+    require(!bridgeLocalVoxels({edge_cells, 2, 1, 1, maximum, 0, 0}, {0.0, 0.0, 0.0}, 0.0F, 0, output.data())
+        && !bridgeLocalVoxels({edge_cells, maximum, maximum, maximum, minimum, minimum, minimum},
+                              {0.0, 0.0, 0.0}, 0.0F, 0, output.data()),
+        "voxel unrepresentable terrain bounds or index rejected");
+    world.overlay[37] = PlacedBlock::team0;
+    require(!bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, 0.0F, 0, output.data()),
+        "voxel invalid protected overlay rejected");
+    world.overlay[37] = PlacedBlock::empty;
+    world.overlay[38] = static_cast<PlacedBlock>(3);
+    require(!bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, 0.0F, 0, output.data()),
+        "voxel unknown ownership rejected");
+    world.overlay[38] = PlacedBlock::empty;
+    base[38] = static_cast<Block>(2);
+    require(!bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, 0.0F, 0, output.data()),
+        "voxel unknown base state rejected");
+}
+
+void checkGoldenAppleBoundary() {
+    using namespace minecraft_sim;
+    PlayerState players[2]{}, initial[2]{};
+    initial[0].position = {0.0, 10.0, 0.0};
+    initial[1].position = {5.0, 10.0, 0.0};
+    Controls queued[2]{}, held[2]{};
+    WorldState world_state;
+    WorldView world(players, queued, held, &world_state, 2, {}, {testTable().data()});
+    ProjectileWorldState projectiles;
+    BridgeMatchRules rules;
+    rules.cage_ticks = 0;
+    rules.void_y = -10000.0;
+    rules.goals[0] = {{-100.0, -10000.0, -1.0}, {-99.0, 100.0, 1.0}};
+    rules.goals[1] = {{100.0, -10000.0, -1.0}, {101.0, 100.0, 1.0}};
+    rules.kits[0].explicit_hotbar = true;
+    rules.kits[0].slot_count = 1;
+    rules.kits[0].slots[0] = BridgeHotbarItem::golden_apple;
+    rules.kits[0].golden_apples = 2;
+    BridgeMatchState match;
+    resetBridgeMatch(world, projectiles, initial, rules, match, 1);
+    players[0].health = 10.0F;
+    for (int tick = 0; tick < 31; ++tick) {
+        queued[0].use_item = true;
+        processBridgeWorldTick(world, projectiles, initial, rules, match);
+    }
+    require(match.kits[0].golden_apples == 2 && players[0].golden_apple_use_ticks == 1
+        && players[0].absorption == 0.0F, "apple remains unconsumed before tick 32");
+    queued[0].use_item = true;
+    processBridgeWorldTick(world, projectiles, initial, rules, match);
+    require(match.kits[0].golden_apples == 1 && players[0].golden_apple_use_ticks == 0
+        && players[0].absorption == 4.0F && players[0].health == 10.0F
+        && players[0].golden_apple_regeneration_ticks == 100, "apple completes on tick 32");
+    queued[0].use_item = false;
+    processBridgeWorldTick(world, projectiles, initial, rules, match);
+    require(players[0].health == 11.0F && players[0].golden_apple_regeneration_ticks == 99
+        && match.kits[0].golden_apples == 1, "regeneration starts on next tick");
+}
+
+void checkStandaloneItemTick() {
+    using namespace minecraft_sim;
+    Block cells[7 * 4 * 7]{};
+    PlacedBlock overlay[7 * 4 * 7]{};
+    BlockWorldView blocks{cells, 7, 4, 7, -3, 0, -3, overlay};
+    for (int z = -3; z < 4; ++z) {
+        for (int x = -3; x < 4; ++x) cells[blocks.cellIndex(x, 0, z)] = Block::solid;
+    }
+    cells[blocks.cellIndex(0, 2, 1)] = Block::solid;
+    PlayerState players[2]{};
+    players[0].position = {0.5, 1.0, -1.5};
+    players[1].position = {-2.5, 1.0, 1.5};
+    players[0].on_ground = players[1].on_ground = true;
+    Controls queued[2]{}, held[2]{};
+    WorldState world_state;
+    WorldView world(players, queued, held, &world_state, 2, blocks, {testTable().data()});
+    ProjectileWorldState projectiles;
+    ItemKitConfig configs[2]{};
+    configs[0].explicit_hotbar = true;
+    configs[0].slot_count = 3;
+    configs[0].slots[0] = ItemHotbarItem::blocks;
+    configs[0].slots[1] = ItemHotbarItem::pickaxe;
+    configs[0].slots[2] = ItemHotbarItem::golden_apple;
+    ItemKitState kits[2]{};
+    kits[0].blocks = 1;
+    kits[0].golden_apples = 1;
+    ItemBuildRules building;
+    building.enabled = true;
+    building.zone_count = 1;
+    building.zones[0] = {{-3, 0, -3}, {4, 4, 4}};
+    building.hardness = 1;
+    building.mining_speed = 15;
+    queued[0].select_weapon = true;
+    queued[0].selected_slot = 0;
+    queued[0].use_item = true;
+    auto events = processItemWorldTick(world, projectiles, configs, building, kits);
+    require(events.placed[0] && kits[0].blocks == 0, "standalone item placement");
+    queued[0] = {};
+    queued[0].select_weapon = true;
+    queued[0].selected_slot = 1;
+    queued[0].attack = true;
+    const auto mining = queued[0];
+    processItemWorldTick(world, projectiles, configs, building, kits);
+    queued[0] = mining;
+    processItemWorldTick(world, projectiles, configs, building, kits);
+    near(itemProgressState(players[0], kits[0]).mining_progress, 0.5, 1e-6, "standalone mining progress");
+    queued[0] = mining;
+    events = processItemWorldTick(world, projectiles, configs, building, kits);
+    require(events.broke[0] && itemProgressState(players[0], kits[0]).mining_delay == 5,
+            "standalone mining completion");
+    queued[0] = {};
+    queued[0].select_weapon = true;
+    queued[0].selected_slot = 2;
+    queued[0].use_item = true;
+    const auto eating = queued[0];
+    processItemWorldTick(world, projectiles, configs, building, kits);
+    require(itemProgressState(players[0], kits[0]).eating_remaining == 31, "standalone eating progress");
+    for (int tick = 0; tick < 31; ++tick) {
+        queued[0] = eating;
+        processItemWorldTick(world, projectiles, configs, building, kits);
+    }
+    require(kits[0].golden_apples == 0 && itemProgressState(players[0], kits[0]).eating_remaining == 0,
+            "standalone eating completion");
+}
+
+void checkMutableTerrain() {
+    using namespace minecraft_sim;
+    std::array<Block, 8> base{Block::solid, Block::solid, Block::solid, Block::solid,
+                              Block::air, Block::air, Block::air, Block::air};
+    const BlockWorldView static_world{base.data(), 4, 2, 1, -2, 0, 0};
+    TerrainOverlays terrain(static_world, 2);
+    const auto first = terrain.view(0), second = terrain.view(1);
+    require(terrain_checks::orderedEditsAndResets(first), "ordered terrain edits and reset policy");
+    const Vec3 origin{-2.0, 1.5, 0.5}, delta{4.0, 0.0, 0.0};
+    const Aabb first_cell{{0.1, 1.1, 0.1}, {0.9, 1.9, 0.9}};
+    near(blockRayFraction(first, origin, delta), 1.0, 0.0, "initial first-world ray");
+    near(blockRayFraction(second, origin, delta), 1.0, 0.0, "initial second-world ray");
+    require(first.setPlacedBlock(0, 1, 0, PlacedBlock::team0), "first-world placement");
+    require(!noBlockCollision(first, first_cell), "first-world placed collision");
+    require(noBlockCollision(second, first_cell), "second world remains empty");
+    require(noBlockCollision(static_world, first_cell), "static world remains empty");
+    near(blockRayFraction(first, origin, delta), 0.5, 0.0, "first-world placed ray");
+    near(blockRayFraction(second, origin, delta), 1.0, 0.0, "second-world isolated ray");
+    require(second.setPlacedBlock(1, 1, 0, PlacedBlock::team1), "second-world placement");
+    near(blockRayFraction(second, origin, delta), 0.75, 0.0, "second-world placed ray");
+    require(!first.setPlacedBlock(0, 0, 0, PlacedBlock::team0), "protected base cannot be edited");
+    require(!first.setPlacedBlock(2, 1, 0, PlacedBlock::team0), "outside edit rejected");
+    require(!static_world.setPlacedBlock(0, 1, 0, PlacedBlock::team0), "static edit rejected");
+    require(!first.setPlacedBlock(0, 1, 0, static_cast<PlacedBlock>(3)), "invalid team rejected");
+    const std::array<std::uint8_t, 2> reset_mask{1, 0};
+    terrain.reset(reset_mask.data(), TerrainReset::player_respawn, false);
+    require(first.solid(0, 1, 0) && second.solid(1, 1, 0), "respawn preserves overlays");
+    terrain.reset(reset_mask.data(), TerrainReset::round);
+    require(first.solid(0, 1, 0) && second.solid(1, 1, 0), "default goal reset preserves overlays");
+    terrain.reset(reset_mask.data(), TerrainReset::round, false);
+    require(!first.solid(0, 1, 0) && second.solid(1, 1, 0), "goal clear affects only selected overlay");
+    require(first.setPlacedBlock(0, 1, 0, PlacedBlock::team0), "replace first-world block");
+    terrain.reset(reset_mask.data());
+    near(blockRayFraction(first, origin, delta), 1.0, 0.0, "selected reset clears first ray");
+    near(blockRayFraction(second, origin, delta), 0.75, 0.0, "selected reset preserves second ray");
+    require(noBlockCollision(first, first_cell) && second.overlay[7] == PlacedBlock::team1,
+            "selected reset preserves other world identity");
+    require(first.solid(0, 0, 0) && second.solid(0, 0, 0), "protected base survives reset");
+    require(second.setPlacedBlock(1, 1, 0, PlacedBlock::empty), "placed block removal");
+    near(blockRayFraction(second, origin, delta), 1.0, 0.0, "removed block no longer occludes ray");
+    bool overflow_rejected = false;
+    try {
+        TerrainOverlays oversized({base.data(), (std::numeric_limits<int>::max)(),
+            (std::numeric_limits<int>::max)(), 3}, 2);
+    } catch (const std::invalid_argument&) {
+        overflow_rejected = true;
+    }
+    require(overflow_rejected, "terrain index overflow rejected before allocation");
+        const auto maximum = (std::numeric_limits<std::size_t>::max)();
+        require(checkedTerrainProduct(maximum, 1) == maximum && checkedTerrainSum(maximum - 1, 1) == maximum,
+            "terrain size arithmetic accepts the exact representable limit");
+        bool product_overflow_rejected = false, sum_overflow_rejected = false;
+        try { (void)checkedTerrainProduct(maximum, 2); }
+        catch (const std::invalid_argument&) { product_overflow_rejected = true; }
+        try { (void)checkedTerrainSum(maximum, 1); }
+        catch (const std::invalid_argument&) { sum_overflow_rejected = true; }
+        require(product_overflow_rejected && sum_overflow_rejected,
+            "terrain size multiplication and addition reject overflow");
+    TerrainOverlays exact_budget(static_world, 2, 24);
+    bool budget_rejected = false;
+    try {
+        TerrainOverlays exceeds_budget(static_world, 2, 23);
+    } catch (const std::invalid_argument&) {
+        budget_rejected = true;
+    }
+    require(budget_rejected, "terrain budget rejects allocation over the limit");
+    require(parseTerrainBudget(nullptr) == default_terrain_budget_bytes && parseTerrainBudget("24") == 24,
+            "terrain budget accepts default and positive decimal values");
+    for (const char* value : {"", "0", "-1", "+1", "1x", "9223372036854775808"}) {
+        bool invalid_rejected = false;
+        try { (void)parseTerrainBudget(value); } catch (const std::invalid_argument&) { invalid_rejected = true; }
+        require(invalid_rejected, "invalid terrain budget rejected");
+    }
+}
+
+void checkCompositeWorldConsumers() {
+    using namespace minecraft_sim;
+    constexpr int environments = 3;
+    std::array<Block, 3 * 4 * 5> base{};
+    for (int z = 0; z < 5; ++z) {
+        for (int x = 0; x < 3; ++x) base[z * 12 + x] = Block::solid;
+    }
+    TerrainOverlays terrain({base.data(), 3, 4, 5, -1, 0, 0}, environments);
+    std::array<PlayerState, environments * 2> players{};
+    std::array<Controls, environments * 2> queued{}, held{};
+    std::array<WorldState, environments> worlds{};
+    std::array<ProjectileWorldState, environments> projectiles{};
+    std::array<ArrowState, environments> arrows{};
+    BatchView batch{players.data(), queued.data(), held.data(), worlds.data(), environments, 2,
+                    terrain.data(), {testTable().data()}, projectiles.data()};
+    app::DuelRewardSettings settings;
+    settings.max_ticks = 100;
+    settings.shaping_weights[0] = 1.0F;
+    settings.shaping_weights[3] = 1.0F;
+    for (int environment = 0; environment < environments; ++environment) {
+        players[environment * 2].position = {0.5, 1.0, 0.5};
+        players[environment * 2].velocity.z = 0.6;
+        players[environment * 2 + 1].position = {0.5, 1.0, 2.5};
+        queued[environment * 2].attack = true;
+        arrows[environment].position = {0.5, 2.5, 0.5};
+        arrows[environment].velocity = {0.0, 0.0, 1.0};
+        arrows[environment].owner = 0;
+        arrows[environment].active = true;
+        projectiles[environment].arrows = &arrows[environment];
+        projectiles[environment].arrow_capacity = 1;
+        if (environment != 1) {
+            const auto team = environment == 0 ? PlacedBlock::team0 : PlacedBlock::team1;
+            require(terrain.view(environment).setPlacedBlock(0, 1, 1, team)
+                && terrain.view(environment).setPlacedBlock(0, 2, 1, team), "place composite wall");
+        }
+    }
+    for (int environment = 0; environment < environments; ++environment) {
+        const bool blocked = environment != 1;
+        float observation[22]{};
+        app::baseWorldObservation(players[environment * 2], players[environment * 2 + 1],
+                                  terrain.view(environment), observation);
+        near(observation[10], blocked ? 0.01 : 1.0, 1.0e-7, "per-world observation ray");
+        app::DuelRewardState reward_state;
+        const auto reward = app::duelRewards(players.data() + environment * 2, worlds[environment],
+            terrain.view(environment), projectiles[environment], settings, reward_state);
+        near(reward.rewards[0], blocked ? 0.0 : 2.0, 0.0, "per-world aim reward visibility");
+        require(batch.world(environment).pickAttackTarget(0) == (blocked ? -1 : 1),
+                "per-world melee targeting");
+        processWorldTick(batch.world(environment), projectiles[environment]);
+        const auto& player = players[environment * 2];
+        require(player.last_attack.target == (blocked ? -1 : 1)
+            && player.last_attack.hit_block == blocked, "per-world attack tick");
+        require(blocked ? player.position.z < 0.71 : player.position.z > 1.0,
+                "per-world movement collision");
+        require(arrows[environment].in_ground == blocked, "per-world projectile collision");
+        if (blocked) near(arrows[environment].position.z, 1.0 - double(0.05F), 1.0e-12,
+                          "placed-block projectile impact");
+    }
+    const std::array<std::uint8_t, environments> mask{1, 0, 0};
+    terrain.reset(mask.data());
+    require(!terrain.view(0).solid(0, 2, 1) && terrain.view(2).solid(0, 2, 1)
+        && terrain.view(0).solid(0, 0, 1), "selective reset preserves other overlay and protected base");
+    const auto remaining = terrain.view(2);
+    const auto index = remaining.cellIndex(0, 2, 1);
+    require(remaining.overlay[index] == PlacedBlock::team1
+        && remaining.setPlacedBlock(0, 2, 1, PlacedBlock::empty)
+        && remaining.setPlacedBlock(0, 2, 1, PlacedBlock::team0)
+        && remaining.overlay[index] == PlacedBlock::team0, "ordered edits preserve team identity");
 }
 
 void checkPolicyFixtures() {
@@ -101,6 +738,8 @@ void checkPolicyFixtures() {
         require(actual.size() == expected.size(), "expanded observation projection size");
         for (std::size_t index = 0; index < actual.size(); ++index) {
             near(actual[index], expected[index], tolerance, sample.at("name").get_ref<const std::string&>().c_str());
+            near(app::projectObservation(catalogue.data(), encoded.projection(index)), expected[index], tolerance,
+                "shared device-compatible projection");
         }
     }
     auto oversized = fixture.at("policy");
@@ -117,6 +756,18 @@ void checkPolicyFixtures() {
     const std::array<Controls, 2> controls{control, control};
     const auto decoded = app::replayFrame(0, actors.data(), controls.data(), true).at("actors").at(0).at("controls");
     require(decoded == fixture.at("controls"), "shared semantic action decoding");
+    Controls unchanged;
+    unchanged.jump = true;
+    auto invalid_action = action;
+    invalid_action[0] = -1;
+    require(!app::decodeAction(layout.packed_actions.data(), static_cast<int>(layout.packed_actions.size()),
+        invalid_action.data(), slots[0].data(), static_cast<int>(slots[0].size()), unchanged)
+        && unchanged.jump, "invalid action leaves controls unchanged");
+    invalid_action = action;
+    invalid_action[0] = static_cast<std::int32_t>(layout.packed_actions[0].count);
+    require(!app::decodeAction(layout.packed_actions.data(), static_cast<int>(layout.packed_actions.size()),
+        invalid_action.data(), slots[0].data(), static_cast<int>(slots[0].size()), unchanged)
+        && unchanged.jump, "out-of-range action leaves controls unchanged");
     for (const auto& invalid : fixture.at("invalid")) {
         auto descriptor = fixture.at("policy");
         descriptor[nlohmann::json::json_pointer(invalid.at("pointer").get<std::string>())] = invalid.at("value");
@@ -177,7 +828,92 @@ void checkEquipmentObservation() {
     near(feature("self.weapon_damage_fraction"), 0.1, 1e-6, "selected unarmed base attack damage");
     near(feature("self.weapon_speed_fraction"), 1, 0, "selected unarmed base attack speed");
     for (int index = 0; index < 33; ++index) near(catalogue[index], -1, 0, "legacy equipment observations remain untouched");
+    PlayerState shielded, opponent;
+    shielded.weapon = WeaponItem::iron_axe;
+    shielded.using_shield = true;
+    shielded.shield_use_ticks = 3;
+    shielded.shield_cooldown = 75;
+    shielded.attack_strength_ticks = 100;
+    opponent.weapon = WeaponItem::diamond_sword;
+    catalogue.fill(-1.0F);
+    app::legacyEquipmentObservation(catalogue.data(), shielded, opponent, 99);
+    const std::array<float, 9> expected{1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 1.0F, 0.75F, 1.0F, 0.6F};
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        near(catalogue[22 + index], expected[index], 1e-6, "legacy equipment observation");
+    }
+    require(catalogue[21] == -1.0F && catalogue[31] == -1.0F, "legacy encoder touches only its own fields");
+    app::legacyEquipmentObservation(catalogue.data(), opponent, shielded, 0);
+    require(catalogue[22] == 0.0F && catalogue[23] == 1.0F && catalogue[24] == 0.0F
+        && catalogue[25] == 1.0F && catalogue[26] == 0.0F && catalogue[27] == 0.0F
+        && catalogue[30] == 0.0F, "legacy equipment observation follows actor perspective");
     std::cout << "PASS: descriptor equipment fractions, own hotbar, empty slots and legacy isolation\n";
+}
+
+void checkShapingReward() {
+    using namespace minecraft_sim;
+    PlayerState source, target;
+    source.position = {0.0, 0.0, 0.0};
+    target.position = {0.0, 0.0, 5.0};
+    const std::array<float, 5> weights{2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+    std::array<float, 5> actual{};
+    app::shapingRewards(source, target, 0, {}, weights.data(), actual.data());
+    near(actual[0], 2.0, 1e-6, "aim reward for centered target");
+    near(actual[1], 15.0 / 7.0, 1e-6, "proximity reward for five-block distance");
+    near(actual[2], 4.0, 1e-6, "pitch reward for horizontal aim");
+    near(actual[3], 5.0, 1e-6, "aim-hold reward for centered target");
+    near(actual[4], 0.0, 0.0, "no extreme-pitch reward below threshold");
+    source.pitch = 61.0F;
+    target.position = source.position;
+    app::shapingRewards(source, target, 0, {}, weights.data(), actual.data());
+    near(actual[0], 0.0, 0.0, "coincident targets do not produce aim reward");
+    near(actual[1], 3.0, 0.0, "proximity reward clamps at one");
+    near(actual[2], 4.0 * 29.0 / 90.0, 1e-6, "pitch reward follows pitch magnitude");
+    near(actual[3], 0.0, 0.0, "coincident targets do not produce aim-hold reward");
+    near(actual[4], 6.0, 0.0, "extreme-pitch threshold uses a strict comparison");
+}
+
+void checkDuelRewards() {
+    using namespace minecraft_sim;
+    std::array<PlayerState, 2> players{};
+    players[0].position = {0.5, 1.0, 0.5};
+    players[1].position = {0.5, 1.0, 2.5};
+    WorldState world;
+    world.tick = 25;
+    ProjectileWorldState projectiles;
+    const BlockWorldView bounds{nullptr, 8, 8, 8, -4, 0, -4};
+    app::DuelRewardSettings settings;
+    settings.max_ticks = 100;
+    settings.weights[0] = 20.0F;
+    settings.weights[1] = -10.0F;
+    settings.weights[2] = 2.0F;
+    settings.weights[3] = -3.0F;
+    settings.weights[4] = -0.5F;
+    settings.weights[5] = -0.25F;
+    settings.weights[8] = 4.0F;
+    players[0].last_attack.health_lost = 5.0F;
+    players[1].health = 0.0F;
+    app::DuelRewardState state;
+    const auto win = app::duelRewards(players.data(), world, bounds, projectiles, settings, state);
+    require(win.terminated && !win.truncated && !win.lost[0] && win.lost[1], "duel loss ends the episode");
+    near(win.rewards[0], 10.0, 0.0, "damage, win and speed rewards combine");
+    near(win.rewards[1], -5.5, 0.0, "damage taken and loss rewards combine");
+    near(win.contributions[0][0], 5.0, 0.0, "damage contribution uses health removed");
+    near(win.contributions[0][8], 3.0, 0.0, "speed contribution uses elapsed ticks");
+    require(state.dealt_damage[0] && !state.dealt_damage[1], "damage history updates for the attacker only");
+    players[1].health = 20.0F;
+    players[0].last_attack = {};
+    world.tick = 100;
+    const auto timeout = app::duelRewards(players.data(), world, bounds, projectiles, settings, state);
+    require(!timeout.terminated && timeout.truncated, "timeout truncates a surviving duel");
+    near(timeout.rewards[0], -0.5, 0.0, "timeout preserves prior damage history");
+    near(timeout.rewards[1], -0.75, 0.0, "timeout adds the no-damage penalty");
+    players[0].position.y = -4.01;
+    players[1].position.x = 4.0;
+    const auto draw = app::duelRewards(players.data(), world, bounds, projectiles, settings, state);
+    require(draw.terminated && !draw.truncated && draw.lost[0] && draw.lost[1],
+            "simultaneous exits terminate as a double loss, not a timeout");
+    near(draw.rewards[0], -3.0, 0.0, "first actor receives loss reward");
+    near(draw.rewards[1], -3.0, 0.0, "second actor receives loss reward");
 }
 
 void checkComparisonStatistics() {
@@ -1611,6 +2347,50 @@ void checkReplay() {
     }
 
 #if defined(MCSIM_HAS_CUDA)
+void checkCudaStreamStep() {
+    using namespace minecraft_sim;
+    Fixture fixture;
+    CudaBatch device(fixture.batch);
+    Controls controls;
+    controls.forward = true;
+    controls.yaw_delta = 45.0F;
+    fixture.world().player(0).setInputs(controls);
+    cudaStream_t stream = nullptr;
+    require(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess, "create nonblocking CUDA stream");
+    PlayerState* snapshot = nullptr;
+    require(cudaMallocHost(reinterpret_cast<void**>(&snapshot), sizeof(PlayerState)) == cudaSuccess,
+        "allocate pinned CUDA snapshot");
+    const auto view = device.deviceView();
+    require(cudaMemcpyAsync(view.queued_controls, fixture.queued.data(), sizeof(Controls), cudaMemcpyHostToDevice, stream)
+        == cudaSuccess, "queue stream controls");
+    device.stepOnStream(3, stream);
+    require(cudaMemcpyAsync(snapshot, view.players, sizeof(PlayerState), cudaMemcpyDeviceToHost, stream)
+        == cudaSuccess, "queue stream snapshot");
+    require(cudaStreamSynchronize(stream) == cudaSuccess, "synchronize CUDA stream");
+    for (int tick = 0; tick < 3; ++tick) fixture.world().processTick();
+    const auto& expected = fixture.players[0];
+    near(snapshot->position.x, expected.position.x, 1.0E-12, "stream step X diverged");
+    near(snapshot->position.y, expected.position.y, 1.0E-12, "stream step Y diverged");
+    near(snapshot->position.z, expected.position.z, 1.0E-12, "stream step Z diverged");
+    require(snapshot->tick == expected.tick && snapshot->yaw == expected.yaw,
+        "stream step tick or look diverged");
+        cudaGraph_t graph = nullptr;
+        require(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+            "begin explicit stream capture");
+        device.stepOnStream(3, stream);
+        require(cudaStreamEndCapture(stream, &graph) == cudaSuccess, "end explicit stream capture");
+        std::size_t node_count = 0;
+        require(cudaGraphGetNodes(graph, nullptr, &node_count) == cudaSuccess && node_count == 3,
+            "each physics tick must be enqueued on the supplied stream");
+        require(cudaGraphDestroy(graph) == cudaSuccess, "destroy captured CUDA graph");
+    bool rejected = false;
+    try { device.stepOnStream(0, stream); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "stream step rejects a nonpositive tick count");
+    require(cudaFreeHost(snapshot) == cudaSuccess, "free pinned CUDA snapshot");
+    require(cudaStreamDestroy(stream) == cudaSuccess, "destroy CUDA stream");
+}
+
 void checkCudaWindStorage() {
     using namespace minecraft_sim;
     constexpr int environments = 16;
@@ -1688,6 +2468,7 @@ int checkCudaReplay() {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
+    checkCudaStreamStep();
     checkCudaWindStorage();
     constexpr int environments = 137;
     constexpr int players_per_world = 2;
@@ -1872,8 +2653,37 @@ int main(int argc, char** argv) {
 #endif
             throw std::invalid_argument("Unsupported check mode");
         }
+        require(bridge_match_checks::outcomes(), "Bridge match outcome ordering");
+        require(bridge_match_checks::respawnAge(), "Bridge respawn age lifecycle");
+        require(bridge_match_checks::lifecycle(), "Bridge match lifecycle resets");
+        require(bridge_match_checks::selectedWorldReset(), "Bridge match selective world reset");
+        require(bridge_match_checks::tick({testTable().data()}), "Bridge cage and world tick");
+        require(bridge_match_checks::completeMatch({testTable().data()}), "Bridge full internal match");
+        require(bridge_match_checks::kitsAndRefill({testTable().data()}), "Bridge kit and arrow refill lifecycle");
+        const int pickaxe_check = bridge_match_checks::pickaxeCombat({testTable().data()});
+        if (pickaxe_check != 0) throw std::runtime_error("Bridge pickaxe check " + std::to_string(pickaxe_check));
+        require(bridge_match_checks::building({testTable().data()}), "Bridge block targeting, placement and breaking");
+        require(bridge_match_checks::placementVoxels({testTable().data()}), "Bridge placement voxel snapshot");
+        require(bridge_match_checks::simultaneousBuilding({testTable().data()}), "Bridge ordered simultaneous building");
+        require(bridge_match_checks::externalCutoff({testTable().data()}), "Bridge external cutoff retains final state");
+        checkGoldenAppleBoundary();
+        checkStandaloneItemTick();
+        const int apple_check = golden_apple_checks::run({testTable().data()});
+        if (apple_check != 0) throw std::runtime_error("Golden apple shared check " + std::to_string(apple_check));
+        require(terrain_checks::blockTargeting(), "full-cube block target faces and boundaries");
+        checkMutableTerrain();
+        checkBridgeLocalVoxels();
+        checkBridgeTerrainGeneration();
+        checkObjectiveProgress();
+        checkBridgeRewards();
+        checkBridgeMatchFeatures();
+        checkBridgeMatchFeaturesV2();
+        checkBridgeMatchFeaturesV3();
+        checkCompositeWorldConsumers();
         checkPolicyFixtures();
         checkEquipmentObservation();
+        checkShapingReward();
+        checkDuelRewards();
         checkComparisonStatistics();
         checkMeleeTargeting();
         checkWindExplosion();

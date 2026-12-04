@@ -1,16 +1,119 @@
 package net.cambium;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 import net.minecraft.world.phys.Vec3;
 
 public final class ReplayAnalysisChecks {
 
 	public static void main(String[] args) throws Exception {
+		if (args.length == 2 && args[0].equals("--bridge")) {
+			try (BridgePolicyClient policy = new BridgePolicyClient(Integer.parseInt(args[1]))) {
+				JsonObject info = policy.info().get(5, java.util.concurrent.TimeUnit.SECONDS);
+				policy.requireLiveSupport();
+				JsonObject descriptor = info.getAsJsonObject("bridge_observation");
+				int version = SimulationContract.integer(descriptor.get("version"));
+				require(policy.matchEncoderVersion() == (version == 1 ? 1 : version == 4 ? 3 : 2)
+						&& policy.matchFeatureCount() == (version == 1 ? 10 : version == 4 ? 18 : 17), "Bridge version must select its approved encoder layout");
+				try (BridgePolicyClient invalid = new BridgePolicyClient(Integer.parseInt(args[1]))) {
+					JsonObject modified = info.deepCopy();
+					JsonObject modifiedDescriptor = modified.getAsJsonObject("bridge_observation");
+					JsonArray features = modifiedDescriptor.getAsJsonArray("match_features");
+					var firstFeature = features.get(0);
+					features.set(0, features.get(1));
+					features.set(1, firstFeature);
+					modified.addProperty("bridge_observation_hash", BridgePolicyClient.descriptorFingerprint(modifiedDescriptor));
+					boolean rejected = false;
+					try { invalid.negotiate(modified); } catch (IllegalArgumentException error) { rejected = true; }
+					require(rejected, "Reordered features must fail even with a recomputed descriptor hash");
+					modified = info.deepCopy();
+					modified.addProperty("bridge_observation_hash", "0".repeat(64));
+					rejected = false;
+					try { invalid.negotiate(modified); } catch (IllegalArgumentException error) { rejected = true; }
+					require(rejected, "An incorrect advertised descriptor hash must be rejected");
+					modifiedDescriptor = descriptor.deepCopy();
+					modifiedDescriptor.addProperty("version", 999);
+					String futureHash = BridgePolicyClient.descriptorFingerprint(modifiedDescriptor);
+					rejected = false;
+					try { BridgePolicyClient.descriptorEncoder(modifiedDescriptor, futureHash,
+							java.util.Map.of(999, futureHash), java.util.Map.of(1, 1, 2, 2, 3, 2)); }
+					catch (IllegalArgumentException error) { rejected = true; }
+					require(rejected, "A registered future descriptor must not imply live encoder support");
+					JsonObject broken = info.deepCopy();
+					broken.getAsJsonObject("environment").getAsJsonObject("experimental_bridge")
+							.getAsJsonObject("match").addProperty("cage_ticks", -1);
+					rejected = false;
+					try { invalid.negotiate(broken); } catch (IllegalArgumentException error) { rejected = true; }
+					require(rejected, "Invalid checkpoint match rules must fail negotiation");
+					rejected = false;
+					try { invalid.newMatch(Vec3.ZERO); } catch (IllegalStateException error) { rejected = true; }
+					require(rejected, "Failed negotiation must not publish a Bridge match");
+					rejected = false;
+					try { invalid.act("failed", 0, new int[]{0}, new float[1][0], new float[1][0], new byte[1][5][9][9]); }
+					catch (IllegalArgumentException error) { rejected = true; }
+					require(rejected, "Failed negotiation must not permit inference");
+					JsonObject invalidTerrain = info.deepCopy();
+					JsonObject bridge = invalidTerrain.getAsJsonObject("environment").getAsJsonObject("experimental_bridge");
+					if (bridge.has("terrain_generation")) {
+						bridge.getAsJsonObject("terrain_generation").addProperty("segments", 0);
+						rejected = false;
+						try { invalid.negotiate(invalidTerrain); } catch (IllegalArgumentException error) { rejected = true; }
+						require(rejected, "Invalid generated terrain must fail negotiation before a match is created");
+					}
+					JsonObject unsupported = info.deepCopy();
+					unsupported.getAsJsonObject("contract").getAsJsonArray("observations").get(0).getAsJsonObject()
+							.addProperty("feature", "opponent.weapon_slot");
+					invalid.negotiate(unsupported);
+					rejected = false;
+					try { invalid.requireLiveSupport(); } catch (IllegalArgumentException error) { rejected = true; }
+					require(rejected, "Live Bridge must reject observations that are not implemented for its runtime");
+				}
+				BridgeMatch match = policy.newMatch(new Vec3(100, 50, -20));
+				require(match.ticks() == 0 && match.cageRemaining() == info.getAsJsonObject("environment")
+						.getAsJsonObject("experimental_bridge").getAsJsonObject("match").get("cage_ticks").getAsInt(),
+						"Bridge client must construct a fresh match from the checkpoint rules");
+				if (info.getAsJsonObject("environment").getAsJsonObject("experimental_bridge").has("terrain_generation")) {
+					var terrain = policy.initialTerrain(42);
+					require(!terrain.isEmpty() && terrain.equals(policy.initialTerrain(42)),
+							"Bridge client must generate the negotiated starting terrain deterministically");
+				}
+				for (int[] seats : new int[][]{{0, 1}, {0}, {1}}) {
+					float[][] matchInputs = new float[seats.length][policy.matchFeatureCount()];
+					if (version == 4) {
+						for (int index = 0; index < seats.length; index++) {
+							matchInputs[index][17] = seats[index] == 0 ? 0.37F : 1.0F;
+						}
+					}
+					var response = policy.act("java-bridge-check", 42, seats, new float[seats.length][policy.observationCount()],
+							matchInputs, new byte[seats.length][5][9][9])
+							.get(5, java.util.concurrent.TimeUnit.SECONDS);
+					require(policy.actions(response, "java-bridge-check", 42, seats).length == seats.length,
+							"Structured Python inference must return valid controls for each seat");
+					boolean rejected = false;
+					try { policy.actions(response, "java-bridge-check", 43, seats); }
+					catch (IllegalArgumentException error) { rejected = true; }
+					require(rejected, "Bridge responses from stale ticks must be rejected");
+				}
+			}
+			try (LivePolicy legacy = new LivePolicy(Integer.parseInt(args[1]))) {
+				boolean rejected = false;
+				try { legacy.info().get(5, java.util.concurrent.TimeUnit.SECONDS); }
+				catch (java.util.concurrent.ExecutionException error) {
+					rejected = error.getCause() instanceof IllegalArgumentException
+							&& error.getCause().getMessage().contains("does not yet support");
+				}
+				require(rejected, "Ordinary duel connections must reject the Bridge protocol before starting");
+			}
+			System.out.println("PASS: Java structured HTTP -> Python Bridge checkpoint -> both seat actions");
+			return;
+		}
 		if (args.length == 2 && args[0].equals("--replay")) {
 			checkReplay(Path.of(args[1]));
 			return;
@@ -74,6 +177,14 @@ public final class ReplayAnalysisChecks {
 		checkLivePolicy();
 		checkDescriptiveContract();
 		checkBowContract();
+		checkArenaLimits();
+		checkBridgeVoxels();
+		checkBridgeTerrainGeneration();
+		checkBridgeArena();
+		checkBridgeKit();
+		checkBridgeFeatures();
+		checkBridgeMatch();
+		checkBridgeInferenceTiming();
 		checkBowReplay();
 		BoundaryContractChecks.check();
 		checkPolicyFixtures();
@@ -126,6 +237,41 @@ public final class ReplayAnalysisChecks {
 		}
 	}
 
+	private static void checkBridgeInferenceTiming() {
+		BridgeInference<String> inference = new BridgeInference<>();
+		String initialEpoch = inference.epoch();
+		var first = new java.util.concurrent.CompletableFuture<String>();
+		inference.submit(first, 10, 1_000_000_000L);
+		require(inference.poll(11, 1_050_000_000L) == null && inference.pending(), "Pending inference must not block or repeat an action");
+		first.complete("action");
+		var accepted = inference.poll(12, 1_250_000_000L);
+		require(accepted != null && accepted.value().equals("action") && accepted.tick() == 10
+				&& accepted.epoch().equals(initialEpoch) && inference.poll(12, 1_250_000_000L) == null,
+				"A response at the latency limits must be applied at most once");
+		for (int index = 0; index < 5; index++) {
+			inference.submit(java.util.concurrent.CompletableFuture.completedFuture("old"), index, 0);
+			boolean rejected = false;
+			try { require(inference.poll(index + 3, 0) == null, "Stale response must be discarded"); }
+			catch (IllegalStateException error) { rejected = true; }
+			require(rejected == (index == 4), "Five consecutive stale responses must fail safely");
+		}
+		inference.cancel();
+		require(!inference.epoch().equals(initialEpoch) && inference.stale() == 0, "Lifecycle cancellation must change epoch and clear stale count");
+		inference.submit(java.util.concurrent.CompletableFuture.completedFuture("late"), 0, 0);
+		require(inference.poll(1, 250_000_001L) == null, "Responses older than 250 ms must be discarded");
+		var pending = new java.util.concurrent.CompletableFuture<String>();
+		inference.submit(pending, 2, 300_000_000L);
+		inference.cancel();
+		require(pending.isCancelled() && inference.poll(3, 350_000_000L) == null, "Cancelled requests must never produce actions");
+		var failed = new java.util.concurrent.CompletableFuture<String>();
+		failed.completeExceptionally(new IllegalStateException("HTTP failed"));
+		inference.submit(failed, 4, 400_000_000L);
+		boolean rejected = false;
+		try { inference.poll(4, 400_000_000L); } catch (java.util.concurrent.CompletionException error) { rejected = true; }
+		require(rejected, "Inference failures must be surfaced to the controller");
+		System.out.println("PASS: Bridge inference latency, lifecycle and failure handling");
+	}
+
 	private static void checkRosieLauncher() throws Exception {
 		Path root = Path.of(System.getProperty("java.io.tmpdir")).resolve("Minecraft with spaces").toAbsolutePath();
 		JsonObject config = new JsonObject();
@@ -158,9 +304,18 @@ public final class ReplayAnalysisChecks {
 		var bundledDuel = BundledInference.helper(root.resolve("runtime.exe"), root, "local-world", "").command();
 		require(bundledDuel.get(1).equals("local") && bundledDuel.contains("--duel"), "Bundled world duels must use local inference");
 		for (var command : java.util.List.of(RosieLauncher.helper(config, root, "local-policy", "latest", checkpoint).command(),
-				BundledInference.helper(root.resolve("runtime.exe"), root, "local-policy", checkpoint).command())) {
+				BundledInference.helper(root.resolve("runtime.exe"), root, "local-policy", checkpoint).command(),
+				RosieLauncher.helper(config, root, "local-bridge", "latest", checkpoint).command(),
+				BundledInference.helper(root.resolve("runtime.exe"), root, "local-bridge", checkpoint).command())) {
 			require(command.contains("--offline") && !command.contains("--duel") && !command.contains("--connect")
 					&& command.get(command.indexOf("--checkpoint") + 1).equals(checkpoint), "Player helper must use a literal local checkpoint");
+		}
+		String opponent = root.resolve("other policy;test.pt").toString();
+		for (var command : java.util.List.of(RosieLauncher.helper(config, root, "local-bridge-duel", checkpoint, opponent).command(),
+				BundledInference.helper(root.resolve("runtime.exe"), root, "local-bridge-duel", checkpoint, opponent).command())) {
+			require(command.contains("--offline") && !command.contains("--connect") && !command.contains("--duel")
+					&& command.get(command.indexOf("--checkpoint") + 1).equals(checkpoint)
+					&& command.get(command.indexOf("--opponent-checkpoint") + 1).equals(opponent), "Bridge duel must pass both literal checkpoint paths offline");
 		}
 		JsonObject supported = JsonParser.parseString("""
 				{"format":"minecraft_sim_policy","version":1,"minecraft":"26.3","ticks_per_action":1,
@@ -315,6 +470,25 @@ public final class ReplayAnalysisChecks {
 				 "actions":[{"name":"weapon","values":[0,2]}]}
 				""").getAsJsonObject());
 			JsonObject first = library.policyFighter(entry, environment);
+			JsonObject bridgeEntry = entry.deepCopy();
+			bridgeEntry.addProperty("protocol", 2);
+			require(DuelLibrary.bridgePolicy(bridgeEntry) && library.checkpointPath(bridgeEntry).equals(checkpoint),
+					"A structured Bridge checkpoint must resolve to its cached file");
+			boolean bridgeRejected = false;
+			try { library.policyFighter(bridgeEntry, environment); } catch (java.io.IOException expected) {
+				bridgeRejected = expected.getMessage().contains("Bridge mode");
+			}
+			require(bridgeRejected, "Ordinary duels must direct structured checkpoints to Bridge mode");
+			require(java.util.Arrays.equals(library.bridgeCheckpoints(bridgeEntry, bridgeEntry), new Path[]{checkpoint, checkpoint}),
+					"Bridge duels must resolve both cached checkpoints");
+			boolean invalidBridge = false;
+			try { library.bridgeCheckpoints(bridgeEntry, entry); } catch (java.io.IOException expected) { invalidBridge = true; }
+			require(invalidBridge, "Bridge duels must reject scalar fighters");
+			JsonObject incompatibleBridge = bridgeEntry.deepCopy();
+			incompatibleBridge.addProperty("contract_hash", "b".repeat(64));
+			invalidBridge = false;
+			try { library.bridgeCheckpoints(bridgeEntry, incompatibleBridge); } catch (java.io.IOException expected) { invalidBridge = true; }
+			require(invalidBridge, "Bridge duels must reject mismatched policy layouts");
 			JsonObject meleeOptions = new JsonObject();
 			meleeOptions.addProperty("attack_interval", 5);
 			meleeOptions.addProperty("strafe", true);
@@ -391,6 +565,7 @@ public final class ReplayAnalysisChecks {
 			JsonArray environments = new JsonArray();
 			environment.addProperty("id", "fixture:latest.pt");
 			environment.addProperty("name", "Fixture / latest environment");
+			environment.addProperty("run", "fixture");
 			environment.add("environment", JsonParser.parseString("""
 				{"name":"Shared arena","max_ticks":200,"arena":{"width":5},"loadout":{"weapon":"sword"}}
 				"""));
@@ -398,6 +573,7 @@ public final class ReplayAnalysisChecks {
 			JsonObject duplicate = environment.deepCopy();
 			duplicate.addProperty("id", "another:snapshots/early.pt");
 			duplicate.addProperty("name", "Another policy / early environment");
+			duplicate.addProperty("run", "another");
 			duplicate.getAsJsonObject("environment").addProperty("name", "Another label");
 			environments.add(duplicate);
 			for (String field : java.util.List.of("max_ticks", "arena", "loadout", "contract_hash")) {
@@ -421,11 +597,33 @@ public final class ReplayAnalysisChecks {
 			require(compatibleChoices.size() == 4 && compatibleChoices.stream().allMatch(choice -> choice.get("contract_hash").getAsString().equals("a".repeat(64))),
 					"Environment candidates must be filtered by selected policy layouts");
 			require(choices.getFirst().get("id").getAsString().equals("another:snapshots/early.pt"), "Grouping must preserve an already selected duplicate's identity");
+			require(DuelLibrary.environmentFromRun(choices.getFirst(), "fixture") && DuelLibrary.environmentFromRun(choices.getFirst(), "another"),
+					"Legacy duplicate environments must remain available under every source run");
 			require(choices.getFirst().get("name").getAsString().equals("Another label"), "Environment choices must use environment names rather than checkpoint labels");
 			require(choices.stream().map(choice -> choice.get("name").getAsString()).distinct().count() == choices.size(), "Different setups sharing an environment name must retain distinguishable source labels");
 			require(reopened.environments.getFirst().get("name").getAsString().equals("Fixture / latest environment"), "Selector grouping must not modify cached display names");
 			require(reopened.runs.size() == 1 && reopened.versions("fixture").size() == 2, "Legacy libraries must group downloaded versions by run");
 			require(reopened.versions("fixture").getFirst().get("id").getAsString().endsWith(":latest.pt"), "Latest must appear before named policy versions");
+			require(reopened.versionsByUpdate("fixture").getFirst().get("id").getAsString().endsWith(":latest.pt")
+					&& reopened.versionsByUpdate("fixture").getLast().get("update").getAsLong() == 200,
+					"Checkpoint slider ordering must follow update numbers, not checkpoint names");
+			reopened.find(reopened.policies, "fixture:latest.pt").addProperty("update", 200);
+			require(reopened.versionsByUpdate("fixture").getLast().get("id").getAsString().endsWith(":latest.pt"),
+					"Latest and snapshots at the same update must remain distinct and deterministic");
+			require(ControlPanel.checkpointIndex(0, 3) == 0 && ControlPanel.checkpointIndex(1, 3) == 2
+					&& ControlPanel.checkpointIndex(0.5, 3) == 1 && ControlPanel.checkpointPosition(0, 1) == 0,
+					"Checkpoint slider endpoints, midpoint and single-entry positions must be stable");
+			for (int checkpointIndex = 0; checkpointIndex < 250; checkpointIndex++) {
+				require(ControlPanel.checkpointIndex(ControlPanel.checkpointPosition(checkpointIndex, 250), 250) == checkpointIndex,
+						"Every checkpoint must be reachable by its discrete slider position");
+			}
+			reopened.toggleFavorite("fixture:snapshots/early.pt");
+			DuelLibrary.write(library.root.resolve("library.json"), index);
+			DuelLibrary withFavorite = new DuelLibrary(game);
+			require(withFavorite.isFavorite("fixture:snapshots/early.pt") && withFavorite.favoriteVersions().size() == 1,
+					"Favorites must survive a library index rewrite and reopening");
+			withFavorite.toggleFavorite("fixture:snapshots/early.pt");
+			require(!new DuelLibrary(game).isFavorite("fixture:snapshots/early.pt"), "Removing a favorite must persist");
 			JsonObject compact = environment.deepCopy();
 			compact.add("sources", JsonParser.parseString("""
 				[{"id":"fixture:latest.pt","name":"Fixture / latest environment","run":"fixture"},
@@ -444,6 +642,9 @@ public final class ReplayAnalysisChecks {
 			DuelLibrary.write(library.root.resolve("library.json"), index);
 			DuelLibrary compactLibrary = new DuelLibrary(game);
 			var compactChoices = compactLibrary.environmentChoices("another:snapshots/early.pt");
+			require(DuelLibrary.environmentFromRun(compactChoices.getFirst(), "another")
+					&& !DuelLibrary.environmentFromRun(compactChoices.getLast(), "another"),
+					"Run grouping must include shared environment sources without mixing unrelated variants");
 			JsonObject selectedCompact = compactChoices.stream()
 					.filter(choice -> choice.get("id").getAsString().equals("another:snapshots/early.pt")).findFirst().orElseThrow();
 			require(compactChoices.size() == 2,
@@ -843,6 +1044,341 @@ public final class ReplayAnalysisChecks {
 		System.out.println("PASS: complete bow descriptors, finite arrows, capability gating and legacy shield alias");
 	}
 
+	private static void checkArenaLimits() throws Exception {
+		JsonObject environment = JsonParser.parseString("""
+			{"format":"minecraft_sim_environment","version":1,"minecraft":"26.3",
+			 "bounds":{"min":[0,0,0],"size":[32,48,96]},"blocks":[],
+			 "players":[{"position":[2,1,2],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":false},
+			            {"position":[8,1,2],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":false}]}
+			""").getAsJsonObject();
+		require(new ReplayTrace.Environment(environment, 1327104).cells.length == 147456,
+				"Bridge-sized terrain fits the exact portable budget");
+		boolean rejected = false;
+		try { new ReplayTrace.Environment(environment, 1327103); } catch (java.io.IOException expected) { rejected = true; }
+		require(rejected, "Terrain above the portable budget must fail");
+		for (String size : new String[]{"[129,1,1]", "[128,128,17]", "[9223372036854775807,1,1]"}) {
+			environment.getAsJsonObject("bounds").add("size", JsonParser.parseString(size));
+			rejected = false;
+			try { new ReplayTrace.Environment(environment, Long.MAX_VALUE); } catch (java.io.IOException expected) { rejected = true; }
+			require(rejected, "Invalid arena dimensions must fail");
+		}
+		environment.getAsJsonObject("bounds").add("size", JsonParser.parseString("[32,48,96]"));
+		JsonArray fills = new JsonArray();
+		for (int index = 0; index < 257; index++) fills.add(new JsonObject());
+		environment.add("blocks", fills);
+		rejected = false;
+		try { new ReplayTrace.Environment(environment, Long.MAX_VALUE); } catch (java.io.IOException expected) { rejected = true; }
+		require(rejected, "More than 256 fill regions must fail");
+		require(ReplayTrace.Environment.terrainBudgetBytes(null) == 536870912L
+				&& ReplayTrace.Environment.terrainBudgetBytes("24") == 24, "Valid terrain budgets must parse");
+		for (String value : new String[]{"", "0", "-1", "+1", "1x", "9223372036854775808"}) {
+			rejected = false;
+			try { ReplayTrace.Environment.terrainBudgetBytes(value); } catch (java.io.IOException expected) { rejected = true; }
+			require(rejected, "Invalid terrain budgets must fail");
+		}
+		System.out.println("PASS: live arena dimensions, fill limit and terrain budget");
+	}
+
+	private static void checkBridgeVoxels() throws Exception {
+		JsonObject definition = JsonParser.parseString("""
+			{"format":"minecraft_sim_environment","version":1,"minecraft":"26.3",
+			 "bounds":{"min":[-2,-1,-2],"size":[5,3,5]},
+			 "blocks":[{"from":[0,0,0],"to":[0,0,0],"block":"minecraft:stone"},
+			           {"from":[-2,-1,-2],"to":[-2,-1,-2],"block":"minecraft:stone"}],
+			 "players":[{"position":[0,0,0],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":false},
+			            {"position":[1,0,0],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":false}]}
+			""").getAsJsonObject();
+		ReplayTrace.Environment environment = new ReplayTrace.Environment(definition);
+		int own = ReplayTrace.bridgeCell(JsonParser.parseString("[1,0,2]"), environment);
+		int other = ReplayTrace.bridgeCell(JsonParser.parseString("[-1,1,-2]"), environment);
+		var overlay = java.util.Map.of(own, 1, other, 2);
+		double[] feet = {0.5, 0.5, 0.5};
+		byte[][][] grid = BridgeObservationEncoder.voxels(environment, overlay, feet, 0, 0);
+		require(grid[2][4][4] == 1 && grid[1][2][2] == 1 && grid[2][5][6] == 2
+				&& grid[3][3][2] == 3 && grid[0][4][4] == 4, "Bridge voxels must match native team-zero geometry");
+		grid = BridgeObservationEncoder.voxels(environment, overlay, feet, 0, 1);
+		require(grid[2][5][6] == 3 && grid[3][3][2] == 2, "Bridge voxels must reverse team ownership by seat");
+		grid = BridgeObservationEncoder.voxels(environment, overlay, feet, 45, 0);
+		require(grid[2][6][3] == 2 && grid[3][2][5] == 3 && grid[1][2][6] == 1,
+				"Bridge voxels must use the native positive yaw tie");
+		grid = BridgeObservationEncoder.voxels(environment, overlay, feet, -45, 0);
+		require(grid[2][5][6] == 2 && grid[3][3][2] == 3, "Bridge voxels must use the native negative yaw tie");
+		grid = BridgeObservationEncoder.voxels(environment, overlay, new double[]{-0.01, -0.01, -0.01}, 0, 0);
+		require(grid[3][5][5] == 1 && grid[2][3][3] == 1 && grid[3][6][7] == 2 && grid[4][4][3] == 3,
+				"Bridge voxel origins must floor negative coordinates");
+		boolean rejected = false;
+		try { BridgeObservationEncoder.voxels(environment, overlay, feet, Float.NaN, 0); }
+		catch (IllegalArgumentException expected) { rejected = true; }
+		require(rejected, "Nonfinite Bridge observation inputs must fail");
+		System.out.println("PASS: native-compatible Bridge voxel geometry and both perspectives");
+	}
+
+	private static void checkBridgeTerrainGeneration() throws Exception {
+		JsonObject definition = JsonParser.parseString("""
+			{"format":"minecraft_sim_environment","version":1,"minecraft":"26.3",
+			 "bounds":{"min":[-3,0,-6],"size":[7,3,12]},
+			 "blocks":[{"from":[0,0,-6],"to":[0,0,5],"block":"minecraft:stone"}],
+			 "players":[{"position":[0,1,-1],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":true},
+			            {"position":[0,1,1],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":true}]}
+			""").getAsJsonObject();
+		var environment = new ReplayTrace.Environment(definition);
+		JsonObject generation = JsonParser.parseString("""
+			{"center_x":0,"floor_y":0,"start_z":-5,"end_z":5,"segments":4}
+			""").getAsJsonObject();
+		var generated = BridgeTerrainGenerator.generate(environment, generation, 42);
+		require(BridgeTerrainGenerator.initialPlayerState(1) == 0x5deece66cL,
+				"Initial player RNG state must use the native LegacyRandom seed transform");
+		var expected = java.util.Map.ofEntries(
+				java.util.Map.entry(25, 2), java.util.Map.entry(46, 2), java.util.Map.entry(67, 1),
+				java.util.Map.entry(88, 1), java.util.Map.entry(106, 2), java.util.Map.entry(107, 2),
+				java.util.Map.entry(109, 1), java.util.Map.entry(127, 2), java.util.Map.entry(128, 2),
+				java.util.Map.entry(130, 1), java.util.Map.entry(148, 2), java.util.Map.entry(149, 2),
+				java.util.Map.entry(151, 1), java.util.Map.entry(156, 1), java.util.Map.entry(170, 1),
+				java.util.Map.entry(177, 1), java.util.Map.entry(191, 1), java.util.Map.entry(198, 1),
+				java.util.Map.entry(212, 1), java.util.Map.entry(219, 1));
+		require(generated.equals(expected), "Generated Bridge cells and ownership must match the native seed-42 fixture");
+		require(!generated.isEmpty() && generated.equals(BridgeTerrainGenerator.generate(environment, generation, 42))
+				&& !generated.equals(BridgeTerrainGenerator.generate(environment, generation, 43)),
+				"Bridge terrain must be deterministic and vary by seed");
+		for (var entry : generated.entrySet()) {
+			int index = entry.getKey();
+			int x = index % 7 - 3;
+			int y = index / 7 % 3;
+			int z = index / 21 - 6;
+			require(x != 0 && Math.abs(x) <= 2 && y <= 1 && z >= -5 && z < 5
+					&& (entry.getValue() == 1 || entry.getValue() == 2), "Generated Bridge cells must be valid team overlays");
+		}
+		generation.addProperty("start_z", -7);
+		boolean rejected = false;
+		try { BridgeTerrainGenerator.generate(environment, generation, 42); }
+		catch (IllegalArgumentException error) { rejected = true; }
+		require(rejected, "Generated Bridge terrain must stay inside the arena");
+		JsonObject patterns = JsonParser.parseString("""
+			{"bridge":{"min":[0,0,-5],"max":[1,1,5]},"patterns":[
+			 {"location":"top","type":"constant","value":1,"percent":0.12},
+			 {"location":"side","type":"random","min":1,"max":2,"percent":0.25}]}
+			""").getAsJsonObject();
+		require(!BridgeTerrainGenerator.generate(environment, patterns, 42).isEmpty(),
+				"Bridge pattern terrain must support CBridge2 generation");
+		JsonObject obstacles = JsonParser.parseString("""
+			{"bridge":{"min":[0,0,-5],"max":[1,1,5]},"patterns":[
+			 {"location":"top","type":"constant","value":1,"percent":0.22},
+			 {"location":"top","type":"random","min":0,"max":2,"percent":0.35},
+			 {"location":"side","type":"random","min":0,"max":2,"percent":0.35},
+			 {"location":"top","type":"function","function":"half-sine","min":0,"max":2,"percent":0.25}]}
+			""").getAsJsonObject();
+		var native42 = java.util.Map.ofEntries(
+				java.util.Map.entry(43, 1), java.util.Map.entry(44, 1), java.util.Map.entry(52, 1),
+				java.util.Map.entry(59, 1), java.util.Map.entry(67, 2), java.util.Map.entry(73, 2),
+				java.util.Map.entry(85, 2), java.util.Map.entry(86, 2), java.util.Map.entry(106, 1),
+				java.util.Map.entry(107, 1), java.util.Map.entry(130, 1), java.util.Map.entry(136, 1),
+				java.util.Map.entry(143, 1), java.util.Map.entry(148, 1), java.util.Map.entry(149, 1),
+				java.util.Map.entry(157, 1), java.util.Map.entry(164, 1), java.util.Map.entry(178, 2),
+				java.util.Map.entry(214, 2));
+		var native43 = java.util.Map.ofEntries(
+				java.util.Map.entry(67, 2), java.util.Map.entry(68, 2), java.util.Map.entry(73, 2),
+				java.util.Map.entry(85, 2), java.util.Map.entry(86, 2), java.util.Map.entry(88, 1),
+				java.util.Map.entry(130, 1), java.util.Map.entry(136, 2), java.util.Map.entry(151, 1),
+				java.util.Map.entry(157, 1), java.util.Map.entry(169, 1), java.util.Map.entry(170, 1),
+				java.util.Map.entry(178, 2), java.util.Map.entry(185, 2), java.util.Map.entry(211, 2),
+				java.util.Map.entry(212, 2));
+		require(BridgeTerrainGenerator.generate(environment, obstacles, 42).equals(native42)
+				&& BridgeTerrainGenerator.generate(environment, obstacles, 43).equals(native43),
+				"Bridge pattern geometry and ownership must match native seed fixtures");
+		JsonObject invalidPatterns = obstacles.deepCopy();
+		invalidPatterns.getAsJsonArray("patterns").get(0).getAsJsonObject().addProperty("percent", 1.1);
+		rejected = false;
+		try { BridgeTerrainGenerator.generate(environment, invalidPatterns, 42); }
+		catch (IllegalArgumentException error) { rejected = true; }
+		require(rejected, "Invalid Bridge pattern probabilities must be rejected");
+		invalidPatterns = obstacles.deepCopy();
+		invalidPatterns.getAsJsonObject("bridge").getAsJsonArray("max").set(2, ReplayAnalysis.JSON.toJsonTree(7));
+		rejected = false;
+		try { BridgeTerrainGenerator.generate(environment, invalidPatterns, 42); }
+		catch (IllegalArgumentException error) { rejected = true; }
+		require(rejected, "Bridge pattern bounds must stay inside the arena");
+		System.out.println("PASS: deterministic bounded Bridge terrain generation");
+	}
+
+	private static void checkBridgeArena() throws Exception {
+		JsonObject definition = JsonParser.parseString("""
+			{"format":"minecraft_sim_environment","version":1,"minecraft":"26.3",
+			 "bounds":{"min":[-2,0,-2],"size":[5,3,5]},
+			 "blocks":[{"from":[0,0,0],"to":[0,0,0],"block":"minecraft:stone"}],
+			 "players":[{"position":[0,1,-1],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":true},
+			            {"position":[0,1,1],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":true}]}
+			""").getAsJsonObject();
+		var environment = new ReplayTrace.Environment(definition);
+		JsonObject rules = JsonParser.parseString("""
+			{"zones":[{"min":[-1,0,-1],"max":[2,2,2]}],"block_range":4.5,"entity_range":3,
+			 "hardness":1,"mining_speed":15,"correct_tool":true}
+			""").getAsJsonObject();
+		var clicked = new net.minecraft.world.phys.BlockHitResult(new Vec3(0.5, 0.5, 0.5),
+				net.minecraft.core.Direction.UP, net.minecraft.core.BlockPos.ZERO, false);
+		require(LiveBridge.humanPlacementWithinReach(new Vec3(0.5, 2, 0.5), clicked, 4.5)
+				&& !LiveBridge.humanPlacementWithinReach(new Vec3(0.5, 6, 0.5), clicked, 4.5),
+				"Human block clicks must use the clicked position and obey the Bridge reach limit");
+		var arena = new BridgeArena(environment, rules, java.util.Map.of());
+		var players = new net.minecraft.world.phys.AABB[]{new net.minecraft.world.phys.AABB(0, 1, -1, 0.6, 2.8, -0.4),
+				new net.minecraft.world.phys.AABB(0, 1, 1, 0.6, 2.8, 1.6)};
+		require(arena.place(0, 0, 0, 0, 1, 0, 0, 1, players), "Place adjacent to protected base inside the zone");
+		require(arena.overlay().get(arena.cell(1, 0, 0)) == 1, "Placement records team ownership");
+		require(!arena.place(1, 0, 0, 0, 1, 0, 0, 1, players)
+				&& !arena.place(1, 1, 0, 0, 2, 0, 0, 1, players)
+				&& !arena.place(1, 0, 0, 0, 0, 1, 0, 1, new net.minecraft.world.phys.AABB[]{players[0], new net.minecraft.world.phys.AABB(0, 1, 0, 1, 2, 1)})
+				&& !arena.place(1, 1, 0, 0, 0, 0, 0, 1, players), "Occupied, out-of-zone, player-intersecting and base placements must fail");
+		require(!arena.mine(0, 0, 0, 0, true), "Protected base blocks must not be mined");
+		require(!arena.mine(0, 1, 0, 0, true) && arena.miningProgress(0) == 0
+				&& !arena.mine(0, 1, 0, 0, true) && arena.miningProgress(0) == 0.5F
+				&& arena.mine(0, 1, 0, 0, true) && arena.miningDelay(0) == 5,
+				"Mining begins without progress, completes after two increments, and starts a five-tick delay");
+		require(arena.overlay().isEmpty() && arena.place(1, 0, 0, 0, 1, 0, 0, 1, players), "Mined space can be placed by the other team");
+		for (int count = 0; count < 5; count++) require(!arena.mine(0, 1, 0, 0, true), "Mining delay must suppress five attempts");
+		require(!arena.mine(0, 1, 0, 0, false) && !arena.mine(0, 1, 0, 0, false)
+				&& Math.abs(arena.miningProgress(0) - 0.1F) < 0.00001F, "Airborne mining must advance at one-fifth speed");
+		arena.cancelMining(0);
+		require(arena.miningProgress(0) == 0 && arena.overlay().get(arena.cell(1, 0, 0)) == 2, "Cancellation clears progress without changing blocks");
+		int edited = arena.cell(1, 0, 0);
+		arena.editBase(edited, true);
+		require(!arena.overlay().containsKey(edited) && environment.cells[edited] == 1
+				&& BridgeObservationEncoder.voxels(environment, arena.overlay(), new double[]{0, 0, 0}, 0, 0)[2][5][4] == 1,
+				"Observer edits must replace team terrain and appear in Bridge observations");
+		arena.editBase(edited, false);
+		require(environment.cells[edited] == 0 && arena.place(0, 0, 0, 0, 1, 0, 0, 1, players),
+				"Observer removal must make the edited cell available for bot placement");
+		arena.editBase(edited, true);
+		arena.restoreBase();
+		require(environment.cells[edited] == 0 && environment.cells[arena.cell(0, 0, 0)] == 1,
+				"Closing or resetting a Bridge arena must restore its original model cells");
+		System.out.println("PASS: Bridge base protection, ownership, placement and mining rules");
+	}
+
+	private static void checkBridgeKit() {
+		JsonObject loadout = JsonParser.parseString("""
+			{"weapons":["minecraft:diamond_sword","minecraft:bow","minecraft:air","minecraft:air","minecraft:air","minecraft:air"]}
+			""").getAsJsonObject();
+		JsonObject definition = JsonParser.parseString("""
+			{"slots":["sword","bow","pickaxe","blocks","golden_apple","empty"],"blocks":64,"golden_apples":2}
+			""").getAsJsonObject();
+		BridgeKit kit = new BridgeKit(definition, loadout);
+		require(kit.slot(2).equals("pickaxe") && kit.slot(3).equals("blocks") && kit.index("golden_apple") == 4
+				&& kit.slot(9).equals("empty"), "Bridge semantic slots must preserve distinct air-backed items");
+		definition.getAsJsonArray("slots").set(3, ReplayAnalysis.JSON.toJsonTree("pickaxe"));
+		boolean rejected = false;
+		try { new BridgeKit(definition, loadout); } catch (IllegalArgumentException error) { rejected = true; }
+		require(rejected, "Duplicate nonempty kit slots must be rejected");
+		System.out.println("PASS: Bridge semantic kit slots and validation");
+	}
+
+	private static void checkBridgeFeatures() {
+		var rules = new BridgeObservationEncoder.MatchRules(5, 1000, 20, 80);
+		var match = new BridgeObservationEncoder.MatchState(new int[]{1, 3}, 250, 5, new int[]{37, 125});
+		var actor = new BridgeObservationEncoder.ActorState(32, 2, 1, 40, 3, 16, 0.25, 2, 1,
+				new double[]{0, 1, 0}, 0, 0);
+		float[] encoded = BridgeObservationEncoder.features(2, 0, rules, match, actor, new double[]{0, 1, 10});
+		float[] expected = {0.2F, 0.6F, 0.75F, 0.25F, 0.5F, 0.03125F, 0.015625F, 0.5F, 1, 0.375F,
+				0.5F, 0.25F, 0, 0, 0.2F, 0.5F, 0.2F};
+		for (int index = 0; index < expected.length; index++) {
+			require(Math.abs(encoded[index] - expected[index]) < 0.000001F, "Bridge task features must match trainer normalization");
+		}
+		var other = new BridgeObservationEncoder.ActorState(0, 0, 0, 0, 0, 0, 0, 0, 0,
+				new double[]{0, 1, 10}, 180, 0);
+		encoded = BridgeObservationEncoder.features(2, 1, rules, match, other, new double[]{0, 1, 0});
+		require(encoded[0] == 0.6F && encoded[1] == 0.2F && encoded[12] == 0 && encoded[14] == 0.2F,
+				"Bridge score and objective features must use the actor's perspective");
+		require(BridgeObservationEncoder.features(1, 1, rules, match, other, null).length == 10,
+				"Version-one Bridge models must retain their ten-feature layout");
+		float[] firstAge = BridgeObservationEncoder.features(3, 0, rules, match, actor, new double[]{0, 1, 10});
+		float[] otherAge = BridgeObservationEncoder.features(3, 1, rules, match, other, new double[]{0, 1, 0});
+		require(firstAge.length == 18 && firstAge[17] == 0.37F && otherAge[17] == 1.0F,
+				"Respawn age must be actor-local and capped");
+		boolean rejected = false;
+		try { BridgeObservationEncoder.features(2, 0, rules, match, actor, new double[]{Double.NaN, 0, 0}); }
+		catch (IllegalArgumentException error) { rejected = true; }
+		require(rejected, "Nonfinite Bridge objective state must fail");
+		System.out.println("PASS: Bridge match, kit and objective features for both seats");
+	}
+
+	private static void checkBridgeMatch() throws Exception {
+		var goals = new net.minecraft.world.phys.AABB[]{new net.minecraft.world.phys.AABB(0, 0, 0, 1, 2, 1),
+				new net.minecraft.world.phys.AABB(10, 0, 0, 11, 2, 1)};
+		var inFirstGoal = new BridgeMatch.Player(true, 0, new net.minecraft.world.phys.AABB(0.1, 0, 0.1, 0.9, 1.8, 0.9));
+		var inSecondGoal = new BridgeMatch.Player(true, 0, new net.minecraft.world.phys.AABB(10.1, 0, 0.1, 10.9, 1.8, 0.9));
+		var outside = new BridgeMatch.Player(true, 0, new net.minecraft.world.phys.AABB(5, 0, 0, 5.6, 1.8, 0.6));
+		var fallen = new BridgeMatch.Player(true, -4, inSecondGoal.bounds());
+		BridgeMatch match = new BridgeMatch(goals, -3, 2, 10, 2);
+		var controls = new ReplayTrace.Controls(true, false, false, false, true, true, true, true, 5, -2);
+		require(!match.controls(controls).forward() && !match.controls(controls).attack()
+				&& match.controls(controls).yaw_delta() == 5, "Cages must filter controls but preserve look");
+		var event = match.advance(new BridgeMatch.Player[]{fallen, outside});
+		require(event.died()[0] && event.respawn()[0] && !event.scored()[0] && !event.roundReset()
+				&& match.cageRemaining() == 1, "A void death must respawn only that actor without scoring");
+		event = match.advance(new BridgeMatch.Player[]{inSecondGoal, outside});
+		require(event.scored()[0] && event.roundReset() && match.score(0) == 1 && match.cageRemaining() == 2,
+				"A nonwinning goal must reset both actors and restart the cage");
+		event = match.advance(new BridgeMatch.Player[]{inSecondGoal, outside});
+		require(event.outcome() == BridgeMatch.Outcome.TEAM0 && !event.roundReset() && match.score(0) == 2,
+				"A winning goal must end the match before respawning");
+		require(!match.advance(new BridgeMatch.Player[]{outside, outside}).advanced(), "Terminal matches must not advance");
+		BridgeMatch simultaneous = new BridgeMatch(goals, -3, 1, 10, 0);
+		require(simultaneous.advance(new BridgeMatch.Player[]{inSecondGoal, inFirstGoal}).outcome() == BridgeMatch.Outcome.DRAW,
+				"Simultaneous winning goals must draw");
+		BridgeMatch timeout = new BridgeMatch(goals, -3, 5, 1, 0);
+		require(timeout.advance(new BridgeMatch.Player[]{outside, outside}).outcome() == BridgeMatch.Outcome.DRAW,
+				"Tied clock expiry must draw");
+		BridgeMatch age = new BridgeMatch(goals, -3, 5, 200, 2);
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		require(age.respawnAge(0) == 0 && age.respawnAge(1) == 0, "Opening tick remains caged");
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{fallen, outside});
+		require(age.respawnAge(0) == 0 && age.respawnAge(1) == 3, "Only the respawned actor resets");
+		age.advance(new BridgeMatch.Player[]{outside, fallen});
+		require(age.respawnAge(0) == 1 && age.respawnAge(1) == 0, "Both seats have independent ages");
+		age.advance(new BridgeMatch.Player[]{inSecondGoal, outside});
+		require(age.respawnAge(0) == 0 && age.respawnAge(1) == 0, "Goal resets both ages");
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{outside, outside});
+		age.advance(new BridgeMatch.Player[]{fallen, outside}, true);
+		require(age.respawnAge(0) == 1 && age.respawnAge(1) == 1, "Cutoff preserves pre-reset final ages");
+		require(BridgeMatch.refill(1, 0, 0, 2).equals(new BridgeMatch.Refill(0, 0))
+				&& BridgeMatch.refill(0, 0, 0, 2).equals(new BridgeMatch.Refill(0, 1))
+				&& BridgeMatch.refill(0, 0, 1, 2).equals(new BridgeMatch.Refill(1, 0)),
+				"Arrow refill must start after the shot tick and complete at the configured delay");
+		BridgeMatch.Refill refill = BridgeMatch.refill(1, 0, 0, 80);
+		for (int tick = 0; tick < 79; tick++) refill = BridgeMatch.refill(0, refill.arrows(), refill.elapsed(), 80);
+		require(refill.equals(new BridgeMatch.Refill(0, 79)) && LiveBridge.arrowStatus(0, 79, 80).equals("Arrow 0:01"),
+				"CBridge2 arrow refill must count down the configured 80 empty ticks");
+		refill = BridgeMatch.refill(0, refill.arrows(), refill.elapsed(), 80);
+		require(refill.equals(new BridgeMatch.Refill(1, 0)) && LiveBridge.arrowStatus(1, 0, 80).equals("Arrows 1")
+				&& BridgeMatch.refill(0, 0, 0, 0).equals(new BridgeMatch.Refill(0, 0)),
+				"Arrow refill must restore one arrow and remain disabled when the delay is zero");
+		JsonObject definition = JsonParser.parseString("""
+			{"format":"minecraft_sim_environment","version":1,"minecraft":"26.3",
+			 "bounds":{"min":[-3,0,-3],"size":[7,4,7]},"blocks":[],
+			 "players":[{"position":[0,1,-1],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":false},
+			            {"position":[0,1,1],"velocity":[0,0,0],"yaw":0,"pitch":0,"on_ground":false}],
+			 "experimental_bridge":{"mode":{"name":"bridge","version":1},"void_y":-2,
+			   "goals":[{"min":[0,1,-3],"max":[1,3,-2]},{"min":[0,1,2],"max":[1,3,3]}],
+			   "match":{"goals_to_win":2,"max_ticks":100,"cage_ticks":2}}}
+			""").getAsJsonObject();
+		var environment = new ReplayTrace.Environment(definition);
+		BridgeMatch translated = BridgeMatch.fromEnvironment(environment, new Vec3(100, 50, -20));
+		var translatedGoal = new BridgeMatch.Player(true, 51, new net.minecraft.world.phys.AABB(100.1, 51, -17.9, 100.9, 52.8, -17.1));
+		var translatedVoid = new BridgeMatch.Player(true, 47, new net.minecraft.world.phys.AABB(100.1, 51, -22.9, 100.9, 52.8, -22.1));
+		var translatedEvent = translated.advance(new BridgeMatch.Player[]{translatedGoal, translatedVoid});
+		require(translatedEvent.scored()[0] && translatedEvent.died()[1] && !translatedEvent.scored()[1],
+				"Bridge goals and void must translate from arena-local to world coordinates");
+		definition.getAsJsonObject("experimental_bridge").getAsJsonArray("goals").get(0).getAsJsonObject()
+				.add("max", JsonParser.parseString("[0,3,-2]"));
+		boolean rejected = false;
+		try { BridgeMatch.fromEnvironment(environment, Vec3.ZERO); }
+		catch (IllegalArgumentException error) { rejected = true; }
+		require(rejected, "Invalid Bridge goal geometry must be rejected before starting a match");
+		System.out.println("PASS: Bridge death, goals, cage, simultaneous outcome and arrow refill ordering");
+	}
+
 	private static void checkBowReplay() throws Exception {
 		Path folder = Files.createTempDirectory("cambium-bow-replay-");
 		try {
@@ -889,6 +1425,63 @@ public final class ReplayAnalysisChecks {
 					&& trace.frames.get(1).actors().getFirst().bow_using()
 					&& trace.frames.get(1).actors().getFirst().bow_draw_ticks() == 5,
 				"Envelope-3 reader must preserve projectile ownership and actual bow draw state");
+			JsonObject bridgeHeader = header.deepCopy();
+			bridgeHeader.addProperty("version", 4);
+			bridgeHeader.add("bridge", JsonParser.parseString("""
+				{"mode":{"name":"bridge","version":1},"goals":[{"min":[0,1,0],"max":[1,3,1]},
+				 {"min":[14,1,14],"max":[15,3,15]}],"void_y":-3,
+				 "match":{"goals_to_win":3,"max_ticks":100,"cage_ticks":0,"persist_blocks_on_goal":true,"arrow_refill_ticks":0}}
+				"""));
+			JsonObject bridgeFirst = first.deepCopy();
+			JsonObject bridgeSecond = second.deepCopy();
+			bridgeFirst.add("bridge", JsonParser.parseString("""
+				{"scores":[0,0],"ticks":0,"cage_remaining":0,"outcome":"ongoing","terminated":false,"truncated":false,
+				 "scored":[false,false],"died":[false,false],"placed":[false,false],"broke":[false,false],
+				 "respawn":[false,false],"round_reset":false,"clear_overlay":false,"terrain_edits":[],
+				 "initial_terrain":[{"player":0,"position":[1,1,1]}]}
+				"""));
+			bridgeSecond.add("bridge", JsonParser.parseString("""
+				{"scores":[0,0],"ticks":1,"cage_remaining":0,"outcome":"ongoing","terminated":false,"truncated":false,
+				 "scored":[false,false],"died":[false,false],"placed":[true,false],"broke":[false,false],
+				 "respawn":[false,false],"round_reset":false,"clear_overlay":false,
+				 "terrain_edits":[{"player":0,"action":"place","position":[1,1,2]}]}
+				"""));
+			JsonObject bridgeThird = bowReplayFrame(2, false, false, new JsonArray());
+			bridgeThird.add("bridge", JsonParser.parseString("""
+				{"scores":[1,0],"ticks":2,"cage_remaining":0,"outcome":"ongoing","terminated":false,"truncated":false,
+				 "scored":[true,false],"died":[false,false],"placed":[false,false],"broke":[false,true],
+				 "respawn":[true,true],"round_reset":true,"clear_overlay":true,
+				 "terrain_edits":[{"player":1,"action":"remove","position":[1,1,1]}]}
+				"""));
+			Path bridgeReplay = folder.resolve("bridge.jsonl");
+			Files.writeString(bridgeReplay, ReplayAnalysis.JSON.toJson(bridgeHeader) + "\n" + ReplayAnalysis.JSON.toJson(bridgeFirst)
+					+ "\n" + ReplayAnalysis.JSON.toJson(bridgeSecond) + "\n" + ReplayAnalysis.JSON.toJson(bridgeThird) + "\n");
+			ReplayTrace bridgeTrace = ReplayTrace.read(bridgeReplay);
+			ReplayTrace.BridgeTerrain terrain = new ReplayTrace.BridgeTerrain(bridgeTrace.environment);
+			int initialCell = ReplayTrace.bridgeCell(JsonParser.parseString("[1,1,1]"), bridgeTrace.environment);
+			int placedCell = ReplayTrace.bridgeCell(JsonParser.parseString("[1,1,2]"), bridgeTrace.environment);
+			require(terrain.apply(bridgeTrace.frames.get(0)).equals(java.util.Map.of(initialCell, 1)), "Initial terrain must be applied");
+			require(terrain.apply(bridgeTrace.frames.get(1)).equals(java.util.Map.of(placedCell, 1)), "Placement must be applied");
+			require(terrain.apply(bridgeTrace.frames.get(2)).equals(java.util.Map.of(initialCell, 0, placedCell, 0)),
+					"Removal and round clearing must both restore air");
+			require(new ReplayTrace.BridgeTerrain(bridgeTrace.environment).apply(bridgeTrace.frames.getFirst()).equals(java.util.Map.of(initialCell, 1)),
+					"Restart must rebuild initial terrain");
+			checkBridgeReplayKits(folder, bridgeHeader, bridgeFirst, bridgeSecond);
+			net.minecraft.SharedConstants.tryDetectVersion();
+			net.minecraft.server.Bootstrap.bootStrap();
+			for (String color : java.util.List.of("blue", "red")) {
+				var block = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:" + color + "_wool"));
+				require(block != null && block != net.minecraft.world.level.block.Blocks.AIR, "Bridge terrain color must exist in the block registry");
+			}
+			JsonObject invalidBridge = bridgeSecond.deepCopy();
+			invalidBridge.getAsJsonObject("bridge").getAsJsonArray("terrain_edits").get(0).getAsJsonObject()
+					.add("position", JsonParser.parseString("[16,1,2]"));
+			Files.writeString(bridgeReplay, ReplayAnalysis.JSON.toJson(bridgeHeader) + "\n" + ReplayAnalysis.JSON.toJson(bridgeFirst)
+					+ "\n" + ReplayAnalysis.JSON.toJson(invalidBridge) + "\n");
+			boolean invalidBridgeRejected = false;
+			try { ReplayTrace.read(bridgeReplay); } catch (java.io.IOException expected) { invalidBridgeRejected = true; }
+			require(invalidBridgeRejected, "Bridge edits outside the arena must be rejected");
+			System.out.println("PASS: Bridge initial terrain, edits, reset, restart and bounds validation");
 			JsonObject thrownHeader = header.deepCopy();
 			thrownHeader.getAsJsonObject("environment").getAsJsonArray("players").get(0).getAsJsonObject().add("loadout",
 					JsonParser.parseString("{\"weapons\":[\"minecraft:snowball\",\"minecraft:egg\"],\"snowballs\":1,\"eggs\":2}"));
@@ -976,6 +1569,161 @@ public final class ReplayAnalysisChecks {
 				for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
 			}
 		}
+	}
+
+	private static void checkBridgeReplayKits(Path folder, JsonObject header, JsonObject first, JsonObject second) throws Exception {
+		JsonObject kitHeader = header.deepCopy();
+		kitHeader.getAsJsonObject("bridge").add("kits", JsonParser.parseString("""
+			[{"slots":["bow","pickaxe","blocks","golden_apple","empty"],"blocks":2,"golden_apples":2,"pickaxe_material":"copper"},
+			 {"slots":["bow","pickaxe","blocks","golden_apple","empty"],"blocks":1,"golden_apples":2}]
+			"""));
+		for (JsonElement player : kitHeader.getAsJsonObject("environment").getAsJsonArray("players")) {
+			player.getAsJsonObject().getAsJsonObject("loadout").add("weapons",
+					JsonParser.parseString("[\"minecraft:bow\",\"minecraft:air\",\"minecraft:air\",\"minecraft:air\",\"minecraft:air\"]"));
+		}
+		JsonObject place = second.deepCopy();
+		replayKitSlot(place, 0, 2);
+		replayKitSlot(place, 1, 1);
+		JsonObject exhaust = place.deepCopy();
+		exhaust.addProperty("tick", 2);
+		exhaust.getAsJsonObject("bridge").addProperty("ticks", 2);
+		exhaust.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[true,true]"));
+		exhaust.getAsJsonObject("bridge").add("terrain_edits", JsonParser.parseString("""
+			[{"player":0,"action":"place","position":[1,1,3]},{"player":1,"action":"place","position":[1,1,4]}]
+			"""));
+		replayKitSlot(exhaust, 1, 2);
+		JsonObject respawn = exhaust.deepCopy();
+		respawn.addProperty("tick", 3);
+		respawn.getAsJsonObject("bridge").addProperty("ticks", 3);
+		respawn.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[false,false]"));
+		respawn.getAsJsonObject("bridge").add("terrain_edits", new JsonArray());
+		respawn.getAsJsonObject("bridge").add("died", JsonParser.parseString("[true,false]"));
+		respawn.getAsJsonObject("bridge").add("respawn", JsonParser.parseString("[true,false]"));
+		replayKitSlot(respawn, 0, 0);
+		JsonObject reset = respawn.deepCopy();
+		reset.addProperty("tick", 4);
+		reset.getAsJsonObject("bridge").addProperty("ticks", 4);
+		reset.getAsJsonObject("bridge").add("died", JsonParser.parseString("[false,false]"));
+		reset.getAsJsonObject("bridge").add("respawn", JsonParser.parseString("[true,true]"));
+		reset.getAsJsonObject("bridge").addProperty("round_reset", true);
+		reset.getAsJsonObject("bridge").addProperty("clear_overlay", true);
+		reset.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[true,false]"));
+		reset.getAsJsonObject("bridge").add("terrain_edits", JsonParser.parseString("""
+			[{"player":0,"action":"place","position":[1,1,5]}]
+			"""));
+		replayKitSlot(reset, 1, 0);
+		JsonObject after = reset.deepCopy();
+		after.addProperty("tick", 5);
+		after.getAsJsonObject("bridge").addProperty("ticks", 5);
+		after.getAsJsonObject("bridge").add("respawn", JsonParser.parseString("[false,false]"));
+		after.getAsJsonObject("bridge").addProperty("round_reset", false);
+		after.getAsJsonObject("bridge").addProperty("clear_overlay", false);
+		after.getAsJsonObject("bridge").add("placed", JsonParser.parseString("[false,false]"));
+		after.getAsJsonObject("bridge").add("terrain_edits", new JsonArray());
+		replayKitSlot(after, 0, 2);
+		replayKitSlot(after, 1, 2);
+		JsonObject unknown = after.deepCopy();
+		unknown.addProperty("tick", 6);
+		unknown.getAsJsonObject("bridge").addProperty("ticks", 6);
+		replayKitSlot(unknown, 0, 1);
+		unknown.getAsJsonArray("actors").get(0).getAsJsonObject().remove("weapon_slot");
+		replayKitSlot(unknown, 1, 3);
+		Path path = folder.resolve("bridge-kits.jsonl");
+		var lines = new ArrayList<String>();
+		for (JsonObject value : List.of(kitHeader, first, place, exhaust, respawn, reset, after, unknown)) {
+			lines.add(ReplayAnalysis.JSON.toJson(value));
+		}
+		Files.writeString(path, String.join("\n", lines) + "\n");
+		ReplayTrace trace = ReplayTrace.read(path);
+		BridgeReplayKits kits = new BridgeReplayKits(trace.header.getAsJsonObject("bridge"), trace.environment.loadouts);
+		kits.apply(trace.frames.get(0));
+		kits.apply(trace.frames.get(1));
+		require(kits.display(trace.frames.get(1).actors().get(0)).equals(new BridgeReplayKits.Display("minecraft:blue_wool", 1))
+				&& kits.display(trace.frames.get(1).actors().get(1)).equals(new BridgeReplayKits.Display("minecraft:diamond_pickaxe", 1)),
+				"Bridge replay must visualize the selected air-backed item using its kit and recorded slot");
+		kits.apply(trace.frames.get(2));
+		require(kits.display(trace.frames.get(2).actors().get(0)) == null && kits.display(trace.frames.get(2).actors().get(1)) == null,
+				"Successful placements must deplete each player's own block stack");
+		kits.apply(trace.frames.get(3));
+		require(kits.display(trace.frames.get(5).actors().get(0)).count() == 2
+				&& kits.display(trace.frames.get(3).actors().get(1)) == null,
+				"A death respawn must refill only the affected player's kit");
+		kits.apply(trace.frames.get(4));
+		kits.apply(trace.frames.get(5));
+		require(kits.display(trace.frames.get(5).actors().get(0)).equals(new BridgeReplayKits.Display("minecraft:blue_wool", 2))
+				&& kits.display(trace.frames.get(5).actors().get(1)).equals(new BridgeReplayKits.Display("minecraft:red_wool", 1)),
+				"Round reset must restore both stacks after that tick's placements");
+		kits.apply(trace.frames.get(6));
+		require(kits.display(trace.frames.get(6).actors().get(0)) == null && kits.display(trace.frames.get(6).actors().get(1)) == null,
+				"Unknown slot identity and unrecorded apple counts must not be guessed");
+		JsonObject empty = after.getAsJsonArray("actors").get(1).getAsJsonObject().deepCopy();
+		empty.addProperty("weapon_slot", 4);
+		require(kits.display(ReplayAnalysis.JSON.fromJson(empty, ReplayTrace.Actor.class)) == null,
+				"An actual empty kit slot must not display a special item");
+		JsonObject ambiguous = trace.frames.get(5).bridge().deepCopy();
+		ambiguous.add("placed", JsonParser.parseString("[true,false]"));
+		kits.apply(new ReplayTrace.Frame(7, trace.frames.get(5).actors(), List.of(), ambiguous));
+		require(kits.display(trace.frames.get(5).actors().get(0)) == null, "Uncorroborated placements must make the block count unknown");
+		ambiguous.addProperty("round_reset", true);
+		kits.apply(new ReplayTrace.Frame(8, trace.frames.get(5).actors(), List.of(), ambiguous));
+		require(kits.display(trace.frames.get(5).actors().get(0)).count() == 2, "A reset must recover an unknown block count");
+		BridgeReplayKits restarted = new BridgeReplayKits(trace.header.getAsJsonObject("bridge"), trace.environment.loadouts);
+		restarted.apply(trace.frames.get(0));
+		restarted.apply(trace.frames.get(1));
+		require(restarted.display(trace.frames.get(1).actors().get(0)).count() == 1, "Restart must reconstruct the same inventory");
+		JsonObject spawnHeader = kitHeader.deepCopy();
+		spawnHeader.getAsJsonObject("environment").getAsJsonArray("players").get(0).getAsJsonObject()
+				.getAsJsonObject("loadout").addProperty("selected", 1);
+		JsonObject spawnFirst = first.deepCopy();
+		replayKitSlot(spawnFirst, 0, 1);
+		Files.writeString(path, ReplayAnalysis.JSON.toJson(spawnHeader) + "\n" + ReplayAnalysis.JSON.toJson(spawnFirst)
+				+ "\n" + ReplayAnalysis.JSON.toJson(place) + "\n");
+		ReplayTrace spawnTrace = ReplayTrace.read(path);
+		BridgeReplayKits spawnKits = new BridgeReplayKits(spawnTrace.header.getAsJsonObject("bridge"), spawnTrace.environment.loadouts);
+		require(spawnKits.display(spawnTrace.frames.getFirst().actors().get(0)).item().equals("minecraft:copper_pickaxe"),
+				"The configured Bridge pickaxe must be visible at frame zero");
+		JsonObject legacyHeader = kitHeader.deepCopy();
+		legacyHeader.getAsJsonObject("bridge").remove("kits");
+		Files.writeString(path, ReplayAnalysis.JSON.toJson(legacyHeader) + "\n" + ReplayAnalysis.JSON.toJson(first)
+				+ "\n" + ReplayAnalysis.JSON.toJson(place) + "\n");
+		ReplayTrace legacy = ReplayTrace.read(path);
+		require(new BridgeReplayKits(legacy.header.getAsJsonObject("bridge"), legacy.environment.loadouts)
+				.display(legacy.frames.get(1).actors().get(1)) == null,
+				"Historical Bridge headers without kits must remain playable without inferred equipment");
+		JsonArray invalidEntry = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidEntry.set(0, com.google.gson.JsonNull.INSTANCE);
+		JsonArray invalidSlots = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidSlots.get(1).getAsJsonObject().add("slots", com.google.gson.JsonNull.INSTANCE);
+		JsonArray invalidCount = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidCount.get(1).getAsJsonObject().addProperty("blocks", 65);
+		JsonArray invalidLoadout = kitHeader.getAsJsonObject("bridge").getAsJsonArray("kits").deepCopy();
+		invalidLoadout.get(1).getAsJsonObject().getAsJsonArray("slots").set(1, ReplayAnalysis.JSON.toJsonTree("bow"));
+		for (JsonElement invalid : List.of(com.google.gson.JsonNull.INSTANCE, JsonParser.parseString("{}"),
+				JsonParser.parseString("[]"), JsonParser.parseString("[{}]"), invalidEntry, invalidSlots, invalidCount, invalidLoadout)) {
+			JsonObject invalidHeader = kitHeader.deepCopy();
+			invalidHeader.getAsJsonObject("bridge").add("kits", invalid);
+			Files.writeString(path, ReplayAnalysis.JSON.toJson(invalidHeader) + "\n" + ReplayAnalysis.JSON.toJson(first)
+					+ "\n" + ReplayAnalysis.JSON.toJson(place) + "\n");
+			boolean rejected = false;
+			try {
+				ReplayTrace.read(path);
+			} catch (java.io.IOException error) {
+				rejected = error.getMessage().contains("Bridge replay kit")
+						&& (invalid != invalidSlots && invalid != invalidCount && invalid != invalidLoadout
+								|| error.getMessage().contains("actor 1"));
+			}
+			require(rejected, "Supplied malformed Bridge kits must be rejected with a clear error");
+		}
+		System.out.println("PASS: Bridge replay kit visualization, counts, resets, legacy and invalid descriptors");
+	}
+
+	private static void replayKitSlot(JsonObject frame, int actor, int slot) {
+		JsonObject state = frame.getAsJsonArray("actors").get(actor).getAsJsonObject();
+		state.addProperty("weapon", slot == 0 ? "minecraft:bow" : "minecraft:air");
+		state.addProperty("weapon_slot", slot);
+		state.addProperty("bow_using", false);
+		state.addProperty("bow_draw_ticks", 0);
+		state.addProperty("bow_power", 0);
 	}
 
 	private static JsonObject bowReplayFrame(int tick, boolean bowUsing, boolean useItem, JsonArray projectiles) {

@@ -6,6 +6,8 @@ cd "$ROOT"
 DRY_RUN=false
 LOCAL=false
 PROFILE_EVERY=0
+ROLLOUT_BACKEND=host
+BACKEND_EXPLICIT=false
 SHARED_GPU=false
 MAX_PARALLEL=0
 LINE_MODE=false
@@ -14,12 +16,42 @@ RESUME=""
 START_STAGE=""
 SAVE_EVERY=10
 LEARNER_OVERRIDES=()
+TRUST_ARGS=()
+TRAINER_ARGS=()
+MODEL_OPTIONS_JSON='{}'
+HIDDEN_OVERRIDE=""
 while (( $# )); do
     case "$1" in
         --dry-run) DRY_RUN=true; shift ;;
         --local) LOCAL=true; shift ;;
         --line-mode) LINE_MODE=true; shift ;;
         --shared-gpu) SHARED_GPU=true; shift ;;
+        --trusted-model-module|--trusted-trainer-module)
+            if (( $# < 2 )); then printf 'Expected a module after %s.\n' "$1" >&2; exit 1; fi
+            TRUST_ARGS+=("$1" "$2")
+            shift 2 ;;
+        --trainer|--trainer-version|--trainer-options)
+            if (( $# < 2 )); then printf 'Expected a value after %s.\n' "$1" >&2; exit 1; fi
+            TRAINER_ARGS+=("$1" "$2")
+            shift 2 ;;
+        --model-options)
+            if (( $# < 2 )); then printf 'Expected a JSON object after %s.\n' "$1" >&2; exit 1; fi
+            MODEL_OPTIONS_JSON="$2"
+            shift 2 ;;
+        --hidden-dim)
+            if [[ ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+                printf 'Expected a positive integer after --hidden-dim.\n' >&2; exit 1
+            fi
+            HIDDEN_OVERRIDE="$2"
+            shift 2 ;;
+        --rollout-backend)
+            if [[ "${2:-}" != host && "${2:-}" != cuda-resident && "${2:-}" != auto ]]; then
+                printf 'Expected host, cuda-resident, or auto after --rollout-backend.\n' >&2
+                exit 1
+            fi
+            ROLLOUT_BACKEND="$2"
+            BACKEND_EXPLICIT=true
+            shift 2 ;;
         --initialize|--resume|--start-stage|--save-every)
             if (( $# < 2 )); then printf 'Expected a value after %s.\n' "$1" >&2; exit 1; fi
             case "$1" in
@@ -56,12 +88,20 @@ while (( $# )); do
             shift 2 ;;
         -h|--help)
             printf 'Usage: bash rosie/submit.sh [--local] [--dry-run] [--line-mode] [--profile-every N] [--shared-gpu [--max-parallel N]] [--resume CHECKPOINT] [--initialize CHECKPOINT] [--start-stage NAME] [--save-every N]\n--local builds and trains on this WSL/Linux host; use a local checkout with CUDA installed.\nInteractive settings: Up/Down to navigate, type to edit, Enter on Submit.\nUse comma-separated values in one field for a single-variable sweep.\n--line-mode retains sequential prompts (also used for piped input).\n--initialize loads compatible weights into a new run; --resume restores optimizer and curriculum progress.\n--start-stage skips earlier stages in a new run; it cannot be combined with --resume.\n--save-every sets the rolling checkpoint cadence in optimizer updates (default 10).\nPPO overrides: --gamma, --gae-lambda, --clip-eps, --vf-coef, --ent-coef, --max-grad-norm VALUE.\nA comma-separated override also works in line mode.\n--shared-gpu runs training-setting trials in one allocation, all concurrently by default.\nVerbose timing profiling defaults to off (0); its interval applies to every submitted job.\n'
+            printf '%s\n' '--rollout-backend selects host (default), cuda-resident, or auto; shared-GPU sweeps use host.'
+            printf '%s\n' '--trusted-model-module MODULE explicitly imports a trusted registration; --model-options JSON overrides its plan options.'
+            printf '%s\n' '--hidden-dim N overrides legacy width or a declared hidden_dim.'
+            printf '%s\n' '--trainer NAME [--trainer-version N] [--trainer-options JSON] selects a trusted registered trainer.'
             exit 0 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; exit 1 ;;
     esac
 done
 if ! "$SHARED_GPU" && (( MAX_PARALLEL != 0 )); then
     printf -- '--max-parallel requires --shared-gpu.\n' >&2
+    exit 1
+fi
+if "$SHARED_GPU" && [[ "$ROLLOUT_BACKEND" != host ]]; then
+    printf -- '--rollout-backend is not supported with --shared-gpu.\n' >&2
     exit 1
 fi
 if "$LOCAL" && "$SHARED_GPU"; then
@@ -87,7 +127,9 @@ read_form_values() {
                 SWEEP_VARIABLE="$value" ;;
             SWEEP_LABEL) SWEEP_LABEL="$value" ;;
             SWEEP_VALUE) SWEEP_VALUES+=("$value") ;;
-            JOB_NAME|TIME|ENVS|UPDATES|ROLLOUT|HIDDEN|EPOCHS|MINIBATCH|LR|CPUS|MEMORY|THREADS|REPLAY|PROFILE_EVERY|SAVE_EVERY|RESUME|INITIALIZE|START_STAGE|DEPENDENCY|GAMMA|GAE_LAMBDA|CLIP_EPS|VF_COEF|ENT_COEF|MAX_GRAD_NORM)
+            MODEL_OPTIONS_JSON) MODEL_OPTIONS_JSON="$value" ;;
+            WORKLOAD_PRESET|DURATION_PRESET) : ;;
+            JOB_NAME|ROLLOUT_BACKEND|TIME|ENVS|UPDATES|ROLLOUT|HIDDEN|EPOCHS|MINIBATCH|LR|CPUS|MEMORY|THREADS|REPLAY|PROFILE_EVERY|SAVE_EVERY|RESUME|INITIALIZE|START_STAGE|DEPENDENCY|GAMMA|GAE_LAMBDA|CLIP_EPS|VF_COEF|ENT_COEF|MAX_GRAD_NORM)
                 printf -v "$key" '%s' "$value" ;;
             *) printf 'Unexpected form setting; nothing submitted.\n' >&2; exit 1 ;;
         esac
@@ -175,26 +217,6 @@ else
     esac
 fi
 
-shopt -s nullglob globstar
-PLANS=(simulator/setups/curricula/**/*.json)
-if (( ${#PLANS[@]} == 0 )); then
-    printf 'No training plans found.\n' >&2
-    exit 1
-fi
-DEFAULT_PLAN=1
-printf '\nTraining plans:\n'
-for index in "${!PLANS[@]}"; do
-    printf '  %d) %s\n' "$((index + 1))" "${PLANS[index]#simulator/setups/curricula/}"
-    if [[ "${PLANS[index]##*/}" == shield-axe-curriculum.json ]]; then
-        DEFAULT_PLAN=$((index + 1))
-    fi
-done
-while true; do
-    prompt PLAN_INDEX 'Plan number' "$DEFAULT_PLAN" '^[1-9][0-9]{0,3}$'
-    if (( PLAN_INDEX <= ${#PLANS[@]} )); then break; fi
-    printf 'Choose one of the listed plans.\n' >&2
-done
-PLAN="${PLANS[PLAN_INDEX - 1]}"
 PYTHON="$ROOT/.venv-rosie/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
     PYTHON="$(command -v python3 || true)"
@@ -203,10 +225,42 @@ if [[ -z "$PYTHON" ]]; then
     printf 'Python 3 with the training requirements is required to validate training plans.\n' >&2
     exit 1
 fi
-printf '\nValidating selected training plan: %s\n' "$PLAN"
-if ! "$PYTHON" -m simulator.training.validate_plans "$PLAN"; then
-    printf 'Selected training plan validation failed; nothing submitted.\n' >&2
-    exit 1
+validate_selected_plan() {
+    printf '\nValidating selected training plan: %s\n' "$PLAN"
+    if ! "$PYTHON" -m simulator.training.validate_plans "$PLAN"; then
+        printf 'Selected training plan validation failed; nothing submitted.\n' >&2
+        return 1
+    fi
+}
+if [[ -t 0 && -t 2 ]] && ! "$LINE_MODE"; then
+    while true; do
+        if ! PLAN="$("$PYTHON" -B -m simulator.training.submit_form --choose-plan)"; then exit 1; fi
+        if validate_selected_plan; then break; fi
+        prompt RETRY_PLAN 'Choose another plan? (y/n)' y '^[yYnN]$'
+        if [[ "$RETRY_PLAN" != [yY] ]]; then exit 1; fi
+    done
+else
+    shopt -s nullglob globstar
+    PLANS=(simulator/setups/curricula/**/*.json)
+    if (( ${#PLANS[@]} == 0 )); then
+        printf 'No training plans found.\n' >&2
+        exit 1
+    fi
+    DEFAULT_PLAN=1
+    printf '\nTraining plans:\n'
+    for index in "${!PLANS[@]}"; do
+        printf '  %d) %s\n' "$((index + 1))" "${PLANS[index]#simulator/setups/curricula/}"
+        if [[ "${PLANS[index]##*/}" == shield-axe-curriculum.json ]]; then
+            DEFAULT_PLAN=$((index + 1))
+        fi
+    done
+    while true; do
+        prompt PLAN_INDEX 'Plan number' "$DEFAULT_PLAN" '^[1-9][0-9]{0,3}$'
+        if (( PLAN_INDEX <= ${#PLANS[@]} )); then break; fi
+        printf 'Choose one of the listed plans.\n' >&2
+    done
+    PLAN="${PLANS[PLAN_INDEX - 1]}"
+    if ! validate_selected_plan; then exit 1; fi
 fi
 if "$LOCAL" && ! "$DRY_RUN"; then
     for tool in cmake nvcc flock nvidia-smi; do
@@ -222,44 +276,115 @@ if "$LOCAL" && ! "$DRY_RUN"; then
     nvidia-smi --query-gpu=name --format=csv,noheader
 fi
 if ! DEFAULTS="$("$PYTHON" - "$PLAN" "$START_STAGE" <<'PY'
-import json
 import sys
-from simulator.training.compiler import LEARNER_DEFAULTS
+from simulator.training.plans import load_plan
+from simulator.training.submit_form import replay_default
 
-with open(sys.argv[1], encoding="utf-8") as stream:
-    plan = json.load(stream)
-if plan.get("format") != "minecraft_sim_training_plan" or plan.get("version") != 2:
-    raise SystemExit("Expected a version-2 training plan")
-stages = plan.get("stages", [])
+plan = load_plan(sys.argv[1])
+stages = plan["stages"]
 start_stage = sys.argv[2]
 start_index = next((index for index, stage in enumerate(stages) if stage.get("name") == start_stage), 0)
 budgets = [stage.get("advance", {}).get("updates") for stage in stages[start_index:]]
 updates = sum(budgets) if budgets and all(type(value) is int and value > 0 for value in budgets) else 1500
-learner = {**LEARNER_DEFAULTS, **plan.get("learner", {})}
+learner = plan["learner"]
 keys = ("hidden_dim", "epochs", "minibatch_size", "lr", "gamma", "gae_lambda", "clip_eps", "vf_coef", "ent_coef", "max_grad_norm")
-print(updates, *(learner[key] for key in keys))
+print(updates, *(learner[key] for key in keys), replay_default(plan))
 PY
 )"; then
     printf 'Could not read training plan defaults; nothing submitted.\n' >&2
     exit 1
 fi
-read -r UPDATES_DEFAULT HIDDEN_DEFAULT EPOCHS_DEFAULT MINIBATCH_DEFAULT LR_DEFAULT GAMMA GAE_LAMBDA CLIP_EPS VF_COEF ENT_COEF MAX_GRAD_NORM <<< "$DEFAULTS"
+read -r UPDATES_DEFAULT HIDDEN_DEFAULT EPOCHS_DEFAULT MINIBATCH_DEFAULT LR_DEFAULT GAMMA GAE_LAMBDA CLIP_EPS VF_COEF ENT_COEF MAX_GRAD_NORM REPLAY_DEFAULT <<< "$DEFAULTS"
+if [[ -n "$HIDDEN_OVERRIDE" ]]; then HIDDEN_DEFAULT="$HIDDEN_OVERRIDE"; fi
 
+if ! MODEL_KIND="$("$PYTHON" -B -m simulator.training.submit_form --plan "$PLAN" --model-kind "${TRUST_ARGS[@]}")"; then
+    exit 1
+fi
+if ! PLAN_ALGORITHM="$("$PYTHON" -B -m simulator.training.submit_form --plan "$PLAN" --algorithm-present "${TRUST_ARGS[@]}")"; then
+    exit 1
+fi
+if "$SHARED_GPU" && { [[ "$MODEL_KIND" != legacy || "$MODEL_OPTIONS_JSON" != '{}' || "$PLAN_ALGORITHM" == true ]] || (( ${#TRUST_ARGS[@]} || ${#TRAINER_ARGS[@]} )); }; then
+    printf 'Shared-GPU mode does not yet support model options or trusted plugins.\n' >&2
+    exit 1
+fi
+HIDDEN=""
 FORM_USED=false
-FORM_ARGS=(--plan "$PLAN" --envs-default "$ENVS_DEFAULT" --rollout-default "$ROLLOUT_DEFAULT"
+FORM_ARGS=(--plan "$PLAN" --backend-default "$ROLLOUT_BACKEND" --envs-default "$ENVS_DEFAULT" --rollout-default "$ROLLOUT_DEFAULT"
     --time-default "$TIME_DEFAULT" --max-parallel "$MAX_PARALLEL"
     --profile-every-default "$PROFILE_EVERY" --save-every-default "$SAVE_EVERY"
     --resume-default "$RESUME" --initialize-default "$INITIALIZE" --start-stage-default "$START_STAGE"
-    "${LEARNER_OVERRIDES[@]}")
+    --model-options "$MODEL_OPTIONS_JSON" "${TRUST_ARGS[@]}" "${TRAINER_ARGS[@]}" "${LEARNER_OVERRIDES[@]}")
+REGISTERED_TRAINER=false
+REGISTERED_RESUME=false
+if [[ -n "$RESUME" && -f "$RESUME" ]]; then
+    if ! REGISTERED_RESUME="$("$PYTHON" -B - "$RESUME" <<'PY'
+import sys
+import torch
+checkpoint = torch.load(sys.argv[1], map_location="cpu", weights_only=True)
+print(str(isinstance(checkpoint, dict) and checkpoint.get("format") == "minecraft_sim_agent_training").lower())
+PY
+)"; then
+        printf 'Cannot read resume checkpoint; nothing submitted.\n' >&2
+        exit 1
+    fi
+fi
+if [[ "$MODEL_KIND" == agent || "$PLAN_ALGORITHM" == true ]] || (( ${#TRAINER_ARGS[@]} )) || "$REGISTERED_RESUME"; then
+    REGISTERED_TRAINER=true
+    REPLAY_DEFAULT=0
+    FORM_ARGS+=(--registered-trainer)
+fi
 if "$LOCAL"; then FORM_ARGS+=(--local); fi
+if [[ -n "$HIDDEN_OVERRIDE" ]]; then FORM_ARGS+=(--hidden-width "$HIDDEN_OVERRIDE"); fi
 if [[ -t 0 && -t 2 ]] && ! "$LINE_MODE"; then
     if "$SHARED_GPU"; then FORM_ARGS+=(--shared-gpu); fi
+    if ! "$BACKEND_EXPLICIT" && ! "$SHARED_GPU"; then FORM_ARGS+=(--recommend-backend); fi
     if ! FORM_DATA="$("$PYTHON" -B -m simulator.training.submit_form "${FORM_ARGS[@]}")"; then exit 1; fi
     read_form_values "$FORM_DATA"
     FORM_USED=true
+    HIDDEN_OVERRIDE=""
 elif (( ${#LEARNER_OVERRIDES[@]} )); then
     if ! FORM_DATA="$("$PYTHON" -B -m simulator.training.submit_form "${FORM_ARGS[@]}" --learner-only)"; then exit 1; fi
     read_form_values "$FORM_DATA"
+fi
+
+if ! "$FORM_USED" && [[ "$ROLLOUT_BACKEND" != host ]]; then
+    if ! "$PYTHON" - "$PLAN" "$ROLLOUT_BACKEND" "$REGISTERED_TRAINER" "$RESUME" \
+        "${TRUST_ARGS[@]}" "${TRAINER_ARGS[@]}" "${LEARNER_OVERRIDES[@]}" <<'PY'
+import argparse
+import json
+from simulator.training.plans import load_plan
+from simulator.training.submit_form import (
+    backend_status, parse_values, plan_with_learner_settings, resident_reason, resume_trainer_identity,
+)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("plan")
+parser.add_argument("backend")
+parser.add_argument("registered")
+parser.add_argument("resume")
+parser.add_argument("--trusted-model-module", action="append", default=[])
+parser.add_argument("--trusted-trainer-module", action="append", default=[])
+parser.add_argument("--trainer")
+parser.add_argument("--trainer-version", type=int)
+parser.add_argument("--trainer-options", type=json.loads)
+parser.add_argument("--override", action="append", nargs=2, default=[])
+options = parser.parse_args()
+try:
+    settings, _ = parse_values(dict(options.override))
+    plan = plan_with_learner_settings(load_plan(options.plan), settings)
+    reason = resident_reason(
+        plan, options.registered == "true", modules=options.trusted_model_module,
+        trainer_modules=options.trusted_trainer_module, trainer_name=options.trainer,
+        trainer_version=options.trainer_version, trainer_options=options.trainer_options,
+        saved_identity=resume_trainer_identity(options.resume),
+    )
+except (ValueError, OSError, ImportError) as error:
+    raise SystemExit(f"{error}\nNothing submitted.")
+print(backend_status(options.backend, reason))
+if options.backend == "cuda-resident" and reason:
+    raise SystemExit("Selected rollout backend is incompatible; nothing submitted.")
+PY
+    then exit 1; fi
 fi
 
 if [[ -n "$RESUME" && -n "$INITIALIZE" ]]; then
@@ -301,13 +426,12 @@ then
     printf 'Selected start stage is invalid; nothing submitted.\n' >&2
     exit 1
 fi
-if [[ "$START_STAGE" != "$DEFAULT_START_STAGE" && "$UPDATES" == "$UPDATES_DEFAULT" ]]; then
+if ! "$FORM_USED" && [[ "$START_STAGE" != "$DEFAULT_START_STAGE" && "$UPDATES" == "$UPDATES_DEFAULT" ]]; then
     if ! UPDATED_UPDATES_DEFAULT="$("$PYTHON" - "$PLAN" "$START_STAGE" <<'PY'
-import json
 import sys
+from simulator.training.plans import load_plan
 
-with open(sys.argv[1], encoding="utf-8") as stream:
-    stages = json.load(stream)["stages"]
+stages = load_plan(sys.argv[1])["stages"]
 start_stage = sys.argv[2]
 start_index = next((index for index, stage in enumerate(stages) if stage["name"] == start_stage), 0)
 budgets = [stage.get("advance", {}).get("updates") for stage in stages[start_index:]]
@@ -337,18 +461,18 @@ if "$LOCAL"; then
 prompt ENVS 'Parallel worlds' "$ENVS_DEFAULT" '^[1-9][0-9]{0,5}$' true
 prompt UPDATES 'Maximum optimizer updates' "$UPDATES_DEFAULT" '^[1-9][0-9]{0,8}$' true
 prompt ROLLOUT 'Steps per rollout' "$ROLLOUT_DEFAULT" '^[1-9][0-9]{0,5}$' true
-prompt HIDDEN 'Hidden width' "$HIDDEN_DEFAULT" '^[1-9][0-9]{0,4}$' true
+if [[ "$MODEL_KIND" == legacy ]]; then prompt HIDDEN 'Hidden width' "$HIDDEN_DEFAULT" '^[1-9][0-9]{0,4}$' true; fi
 prompt EPOCHS 'PPO epochs' "$EPOCHS_DEFAULT" '^[1-9][0-9]{0,3}$' true
 prompt MINIBATCH 'Minibatch size' "$MINIBATCH_DEFAULT" '^[1-9][0-9]{0,7}$' true
 prompt LR 'Learning rate' "$LR_DEFAULT" '^([0-9]*\.[0-9]*[1-9][0-9]*|[1-9][0-9]*(\.[0-9]+)?)([eE][+-]?[0-9]+)?$' true
 prompt THREADS 'Trainer CPU threads (auto allowed)' auto '^(auto|[1-9][0-9]{0,2})$' true
-prompt REPLAY 'Replay interval in completed duels (0 disables)' 50000 '^(0|[1-9][0-9]{0,8})$' true
+prompt REPLAY 'Replay interval in completed episodes (0 disables)' "$REPLAY_DEFAULT" '^(0|[1-9][0-9]{0,8})$' true
 else
 prompt TIME 'Wall-time limit (days-HH:MM:SS or HH:MM:SS)' "$TIME_DEFAULT" '^([0-9]+-)?[0-9]+:[0-5][0-9]:[0-5][0-9]$' true
 prompt ENVS 'Parallel worlds' "$ENVS_DEFAULT" '^[1-9][0-9]{0,5}$' true
 prompt UPDATES 'Maximum optimizer updates' "$UPDATES_DEFAULT" '^[1-9][0-9]{0,8}$' true
 prompt ROLLOUT 'Steps per rollout' "$ROLLOUT_DEFAULT" '^[1-9][0-9]{0,5}$' true
-prompt HIDDEN 'Hidden width' "$HIDDEN_DEFAULT" '^[1-9][0-9]{0,4}$' true
+if [[ "$MODEL_KIND" == legacy ]]; then prompt HIDDEN 'Hidden width' "$HIDDEN_DEFAULT" '^[1-9][0-9]{0,4}$' true; fi
 prompt EPOCHS 'PPO epochs' "$EPOCHS_DEFAULT" '^[1-9][0-9]{0,3}$' true
 prompt MINIBATCH 'Minibatch size' "$MINIBATCH_DEFAULT" '^[1-9][0-9]{0,7}$' true
 prompt LR 'Learning rate' "$LR_DEFAULT" '^([0-9]*\.[0-9]*[1-9][0-9]*|[1-9][0-9]*(\.[0-9]+)?)([eE][+-]?[0-9]+)?$' true
@@ -370,12 +494,17 @@ if [[ "$SWEEP_VARIABLE" == CPUS ]]; then
     done
 fi
 prompt THREADS 'Trainer CPU threads' "$(( THREAD_LIMIT < 4 ? THREAD_LIMIT : 4 ))" '^[1-9][0-9]{0,2}$' true "$THREAD_LIMIT"
-prompt REPLAY 'Replay interval in completed duels (0 disables)' 50000 '^(0|[1-9][0-9]{0,8})$' true
+prompt REPLAY 'Replay interval in completed episodes (0 disables)' "$REPLAY_DEFAULT" '^(0|[1-9][0-9]{0,8})$' true
 printf '\nCUDA build directory: simulator/build-rosie-cuda-%s\n' "$ARCH"
 printf 'Builds use a shared lock; each job trains from a private library copy.\n'
 printf 'For jobs submitted with the older launcher, enter their IDs to avoid overlapping an unlocked build.\n'
 prompt DEPENDENCY 'Wait for job IDs (colon-separated), or none' none '^(none|[1-9][0-9]*(:[1-9][0-9]*)*)$'
 fi
+fi
+
+if "$REGISTERED_TRAINER" && [[ "$PROFILE_EVERY" != 0 ]]; then
+    printf 'Registered trainers require profiling disabled.\n' >&2
+    exit 1
 fi
 
 if "$SHARED_GPU"; then
@@ -410,11 +539,13 @@ PY
     printf '\nShared-GPU sweep: %s, %d trials, max parallel=%s (0 means all).\n' "$PARAMETER" "${#SWEEP_VALUES[@]}" "$MAX_PARALLEL"
     printf 'Allocation: %s, CPUs=%s, RAM=%s; GPU memory is shared, not guaranteed per trial.\n' "$GRES" "$CPUS" "$MEMORY"
     printf 'Training threads per trial: %s (or selected values for a thread sweep).\n' "$THREADS"
+    printf 'Review: plan=%s backend=host worlds=%s rollout=%s updates=%s replay interval=%s\n' \
+        "$PLAN" "$ENVS" "$ROLLOUT" "$UPDATES" "$REPLAY"
     printf 'Submission command:\n  '
     printf '%q ' "${SHARED_COMMAND[@]}"
     printf '\n'
     if "$DRY_RUN"; then printf 'Dry run: nothing submitted or written.\n'; exit 0; fi
-    if "$FORM_USED"; then CONFIRM=y; else prompt CONFIRM 'Submit 1 shared-GPU sweep job? (y/n)' n '^[yYnN]$'; fi
+    prompt CONFIRM 'Submit 1 shared-GPU sweep job? (y/n)' n '^[yYnN]$'
     if [[ "$CONFIRM" != [yY] ]]; then printf 'Cancelled; nothing submitted.\n'; exit 0; fi
     if ! command -v sbatch >/dev/null 2>&1; then printf 'sbatch is unavailable.\n' >&2; exit 1; fi
     "${PREPARE[@]}"
@@ -451,8 +582,47 @@ for run_name in "${RUN_NAMES[@]}"; do
         printf 'Run name already exists or is duplicated: %s\nChoose an unused name; nothing submitted.\n' "$run_name" >&2
         exit 1
     fi
+    if [[ -e "simulator/training/submissions/$run_name.json" || -L "simulator/training/submissions/$run_name.json" ]]; then
+        printf 'Submission snapshot already exists for %s; choose an unused name.\n' "$run_name" >&2
+        exit 1
+    fi
     SEEN_RUNS[$run_name]=1
 done
+
+model_arguments() {
+    local index width
+    local -a run_learner
+    MODEL_ARGS=(--plan "$PLAN" --prepare-model --model-options "$MODEL_OPTIONS_JSON"
+                --resume-default "$RESUME" "${TRUST_ARGS[@]}" "${TRAINER_ARGS[@]}")
+    for index in "${!RUN_NAMES[@]}"; do
+        width="$HIDDEN_OVERRIDE"
+        if [[ "$MODEL_KIND" == legacy ]]; then
+            width="$HIDDEN"
+            if [[ "$SWEEP_VARIABLE" == HIDDEN ]]; then width="${SWEEP_VALUES[index]}"; fi
+        fi
+        run_learner=("$EPOCHS" "$MINIBATCH" "$LR" "$GAMMA" "$GAE_LAMBDA" "$CLIP_EPS" "$VF_COEF" "$ENT_COEF" "$MAX_GRAD_NORM")
+        case "$SWEEP_VARIABLE" in
+            EPOCHS) run_learner[0]="${SWEEP_VALUES[index]}" ;;
+            MINIBATCH) run_learner[1]="${SWEEP_VALUES[index]}" ;;
+            LR) run_learner[2]="${SWEEP_VALUES[index]}" ;;
+            GAMMA) run_learner[3]="${SWEEP_VALUES[index]}" ;;
+            GAE_LAMBDA) run_learner[4]="${SWEEP_VALUES[index]}" ;;
+            CLIP_EPS) run_learner[5]="${SWEEP_VALUES[index]}" ;;
+            VF_COEF) run_learner[6]="${SWEEP_VALUES[index]}" ;;
+            ENT_COEF) run_learner[7]="${SWEEP_VALUES[index]}" ;;
+            MAX_GRAD_NORM) run_learner[8]="${SWEEP_VALUES[index]}" ;;
+        esac
+        MODEL_ARGS+=(--run-width "$width" --run-learner "${run_learner[@]}")
+    done
+}
+
+SNAPSHOTS=()
+for index in "${!RUN_NAMES[@]}"; do
+    SNAPSHOTS+=("$ROOT/simulator/training/submissions/${RUN_NAMES[index]}.json")
+done
+model_arguments
+if ! resolved="$("$PYTHON" -B -m simulator.training.submit_form "${MODEL_ARGS[@]}")"; then exit 1; fi
+mapfile -t SNAPSHOT_VALUES <<< "$resolved"
 
 prepare_command() {
     local index="$1" dependency="$2"
@@ -460,13 +630,13 @@ prepare_command() {
         printf -v "$SWEEP_VARIABLE" '%s' "${SWEEP_VALUES[index]}"
     fi
     RUN_OUTPUT="simulator/training/runs/${RUN_NAMES[index]}"
-    EXPORTS="ALL,MCSIM_CUDA_ARCHITECTURES=$ARCH,SIM_PLAN=$PLAN,SIM_OUTPUT=$RUN_OUTPUT,SIM_ENVS=$ENVS,SIM_UPDATES=$UPDATES,SIM_SAVE_EVERY=$SAVE_EVERY,SIM_RESUME=$RESUME,SIM_INITIALIZE=$INITIALIZE,SIM_START_STAGE=$START_STAGE,SIM_ROLLOUT_STEPS=$ROLLOUT,SIM_HIDDEN_DIM=$HIDDEN,SIM_EPOCHS=$EPOCHS,SIM_MINIBATCH_SIZE=$MINIBATCH,SIM_LR=$LR,SIM_THREADS=$THREADS,SIM_REPLAY_EVERY=$REPLAY,SIM_PROFILE_EVERY=$PROFILE_EVERY,SIM_GAMMA=$GAMMA,SIM_GAE_LAMBDA=$GAE_LAMBDA,SIM_CLIP_EPS=$CLIP_EPS,SIM_VF_COEF=$VF_COEF,SIM_ENT_COEF=$ENT_COEF,SIM_MAX_GRAD_NORM=$MAX_GRAD_NORM"
+    EXPORTS="ALL,MCSIM_CUDA_ARCHITECTURES=$ARCH,SIM_PLAN=$PLAN,SIM_OUTPUT=$RUN_OUTPUT,SIM_ENVS=$ENVS,SIM_UPDATES=$UPDATES,SIM_SAVE_EVERY=$SAVE_EVERY,SIM_RESUME=$RESUME,SIM_INITIALIZE=$INITIALIZE,SIM_START_STAGE=$START_STAGE,SIM_ROLLOUT_STEPS=$ROLLOUT,SIM_ROLLOUT_BACKEND=$ROLLOUT_BACKEND,SIM_HIDDEN_DIM=$HIDDEN,SIM_EPOCHS=$EPOCHS,SIM_MINIBATCH_SIZE=$MINIBATCH,SIM_LR=$LR,SIM_THREADS=$THREADS,SIM_REPLAY_EVERY=$REPLAY,SIM_PROFILE_EVERY=$PROFILE_EVERY,SIM_GAMMA=$GAMMA,SIM_GAE_LAMBDA=$GAE_LAMBDA,SIM_CLIP_EPS=$CLIP_EPS,SIM_VF_COEF=$VF_COEF,SIM_ENT_COEF=$ENT_COEF,SIM_MAX_GRAD_NORM=$MAX_GRAD_NORM"
     COMMAND=(sbatch --parsable "--job-name=${RUN_NAMES[index]}" "--partition=$PARTITION" "--gres=$GRES"
         "--time=$TIME" "--cpus-per-gpu=$CPUS" "--mem=$MEMORY" "--export=$EXPORTS")
     if [[ "$dependency" != none ]]; then
         COMMAND+=("--dependency=afterany:$dependency")
     fi
-    COMMAND+=(rosie/train.sbatch)
+    COMMAND+=(rosie/train.sbatch --resolved-options "${SNAPSHOTS[index]}" "${TRUST_ARGS[@]}" "${TRAINER_ARGS[@]}")
 }
 
 prepare_local_command() {
@@ -483,6 +653,7 @@ prepare_local_command() {
         "SIM_UPDATES=$UPDATES"
         "SIM_SAVE_EVERY=$SAVE_EVERY"
         "SIM_ROLLOUT_STEPS=$ROLLOUT"
+        "SIM_ROLLOUT_BACKEND=$ROLLOUT_BACKEND"
         "SIM_HIDDEN_DIM=$HIDDEN"
         "SIM_EPOCHS=$EPOCHS"
         "SIM_MINIBATCH_SIZE=$MINIBATCH"
@@ -503,18 +674,31 @@ prepare_local_command() {
         "SIM_ENT_COEF=$ENT_COEF"
         "SIM_MAX_GRAD_NORM=$MAX_GRAD_NORM"
     )
-    COMMAND=(env "${LOCAL_ENV[@]}" bash rosie/train-local.sh)
+    COMMAND=(env "${LOCAL_ENV[@]}" bash rosie/train-local.sh --resolved-options "${SNAPSHOTS[index]}" "${TRUST_ARGS[@]}" "${TRAINER_ARGS[@]}")
 }
 
 if "$LOCAL"; then
-    printf '\nLocal working directory: %s\nFresh run; inherited SIM_* settings are replaced.\n' "$ROOT"
+    printf '\nLocal working directory: %s\nInherited SIM_* settings are replaced.\n' "$ROOT"
+    printf 'Hardware: local CUDA architecture=%s, threads=%s\n' "$ARCH" "$THREADS"
 else
-    printf '\nWorking directory: %s\nFresh run; existing SIM_* settings and SBATCH_* overrides will not be inherited.\n' "$ROOT"
+    printf '\nWorking directory: %s\nExisting SIM_* settings and SBATCH_* overrides will not be inherited.\n' "$ROOT"
+    printf 'Hardware: %s on %s, CUDA architecture=%s, CPUs=%s, RAM=%s, wall-time=%s\n' \
+        "$GRES" "$PARTITION" "$ARCH" "$CPUS" "$MEMORY" "$TIME"
+fi
+printf 'Review: plan=%s backend=%s worlds=%s rollout=%s updates=%s replay interval=%s\n' \
+    "$PLAN" "$ROLLOUT_BACKEND" "$ENVS" "$ROLLOUT" "$UPDATES" "$REPLAY"
+REVIEW_STAGE="${START_STAGE:-first}"
+if [[ -n "$RESUME" ]]; then REVIEW_STAGE=checkpoint; fi
+printf 'Checkpoint: resume=%s initialize=%s start-stage=%s save-every=%s\n' \
+    "${RESUME:-none}" "${INITIALIZE:-none}" "$REVIEW_STAGE" "$SAVE_EVERY"
+if [[ "$ROLLOUT_BACKEND" == auto ]]; then
+    printf 'Auto backend may fall back to host after GPU-node capability checks.\n'
 fi
 if [[ -n "$SWEEP_VARIABLE" ]]; then
     printf 'Sweep: %s (%d jobs). Jobs can train concurrently; shared builds are locked.\n' "$SWEEP_LABEL" "${#RUN_NAMES[@]}"
 fi
 for index in "${!RUN_NAMES[@]}"; do
+    printf 'Resolved model (%s): %s\n' "${RUN_NAMES[index]}" "${SNAPSHOT_VALUES[index]}"
     if "$LOCAL"; then
         prepare_local_command "$index"
         printf 'Local command (%s):\n  ' "${RUN_NAMES[index]}"
@@ -529,9 +713,7 @@ if "$DRY_RUN"; then
     if "$LOCAL"; then printf 'Dry run: nothing built or launched.\n'; else printf 'Dry run: nothing submitted.\n'; fi
     exit 0
 fi
-if "$FORM_USED"; then
-    CONFIRM=y
-elif "$LOCAL"; then
+if "$LOCAL"; then
     prompt CONFIRM "Start ${#RUN_NAMES[@]} local run(s)? (y/n)" n '^[yYnN]$'
 else
     prompt CONFIRM "Submit ${#RUN_NAMES[@]} job(s)? (y/n)" n '^[yYnN]$'
@@ -539,6 +721,19 @@ fi
 if [[ "$CONFIRM" != [yY] ]]; then
     if "$LOCAL"; then printf 'Cancelled; nothing launched.\n'; else printf 'Cancelled; nothing submitted.\n'; fi
     exit 0
+fi
+if ! "$LOCAL" && ! command -v sbatch >/dev/null 2>&1; then
+    printf 'sbatch is unavailable; run this script on Rosie.\n' >&2
+    exit 1
+fi
+
+model_arguments
+for index in "${!RUN_NAMES[@]}"; do
+    MODEL_ARGS+=(--expect-snapshot "${SNAPSHOT_VALUES[index]}" --snapshot "${SNAPSHOTS[index]}")
+done
+if ! "$PYTHON" -B -m simulator.training.submit_form "${MODEL_ARGS[@]}" >/dev/null; then
+    printf 'Could not freeze submission snapshot; no jobs launched.\n' >&2
+    exit 1
 fi
 
 if "$LOCAL"; then
@@ -552,11 +747,6 @@ if "$LOCAL"; then
         printf 'Finished local run %s\n' "${RUN_NAMES[index]}"
     done
     exit 0
-fi
-
-if ! command -v sbatch >/dev/null 2>&1; then
-    printf 'sbatch is unavailable; run this script on Rosie.\n' >&2
-    exit 1
 fi
 
 while IFS= read -r variable; do

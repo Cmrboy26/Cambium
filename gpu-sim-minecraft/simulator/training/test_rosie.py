@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+from dataclasses import dataclass, field
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Literal
 from unittest.mock import patch
 
 from simulator.training.rosie import (
@@ -25,11 +27,390 @@ class SubmissionFormTests(unittest.TestCase):
     def values(self):
         from simulator.training.submit_form import LEARNER_FIELDS
         from simulator.training.compiler import LEARNER_DEFAULTS
-        return {"JOB_NAME": "test", "TIME": "1-00:00:00", "ENVS": "8192", "UPDATES": "1500",
+        return {"JOB_NAME": "test", "ROLLOUT_BACKEND": "host", "WORKLOAD_PRESET": "custom", "DURATION_PRESET": "custom",
+            "TIME": "1-00:00:00", "ENVS": "8192", "UPDATES": "1500",
                 "ROLLOUT": "128", "CPUS": "8", "MEMORY": "24G", "THREADS": "auto", "REPLAY": "0",
                 "PROFILE_EVERY": "0", "SAVE_EVERY": "10", "RESUME": "", "INITIALIZE": "",
                 "START_STAGE": "", "DEPENDENCY": "none",
                 **{key: str(LEARNER_DEFAULTS[name]) for key, name in LEARNER_FIELDS.items()}}
+
+    def test_resident_eligibility_uses_resolved_trusted_plugin_options(self):
+        from dataclasses import asdict, replace
+        from simulator.training import agent_api, models, ppo_adapter, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import backend_status, normalize, resident_reason
+
+        @dataclass
+        class Options:
+            pass
+
+        @dataclass
+        class TrainerOptions:
+            rate: float = 1.0
+
+        def plugin_reason(architecture, algorithm, options):
+            name, version = architecture["name"], architecture["model_version"]
+            if (name, version) in models.MODEL_REGISTRY and (name, version) not in (
+                    ("bridge_voxel", 1), ("scalar_mlp", 1)):
+                return f"Legacy model {name!r} does not declare resident capabilities"
+            if name not in ("scalar_mlp", "bridge_voxel"):
+                if not agent_api.agent_registration(name, version).capabilities.resident:
+                    return "agent does not support resident"
+            if not agent_api.trainer_registration(algorithm["name"], algorithm["algorithm_version"]).capabilities.resident:
+                return "trainer does not support resident"
+            if algorithm["name"] == "ppo" and options.sample_style != "resident":
+                return "sample_style must be resident"
+            return None
+
+        capable = agent_api.Capabilities(resident=True)
+        ppo = agent_api.trainer_registration("ppo", 1)
+        with patch.dict(agent_api._AGENTS), patch.dict(agent_api._TRAINERS), patch.dict(models.MODEL_REGISTRY), \
+                patch.object(research, "resident_unsupported", return_value=None) as native, \
+                patch.object(research, "resident_plugin_unsupported", side_effect=plugin_reason, create=True) as plugin:
+            agent_api._TRAINERS[("ppo", 1)] = replace(ppo, capabilities=capable)
+            agent_api.register_agent("rosie_resident_agent", 1, lambda **kwargs: None,
+                                     options_type=Options, capabilities=capable)
+            agent_api.register_agent("rosie_host_agent", 1, lambda **kwargs: None, options_type=Options)
+            agent_api.register_trainer("rosie_resident_trainer", 1, lambda **kwargs: None,
+                                       options_type=TrainerOptions, capabilities=capable)
+            agent_api.register_trainer("rosie_host_trainer", 1, lambda **kwargs: None,
+                                       options_type=TrainerOptions)
+            model = {"format": "minecraft_sim_model", "version": 1, "name": "rosie_resident_agent",
+                     "model_version": 1, "options": {}}
+            plan = {"learner": dict(LEARNER_DEFAULTS), "model": model}
+
+            self.assertIsNone(resident_reason(plan, modules=(), trainer_name="rosie_resident_trainer"))
+            self.assertEqual(plugin.call_args.args[0], model)
+            self.assertIsInstance(plugin.call_args.args[2], TrainerOptions)
+            host_model = {**plan, "model": {**model, "name": "rosie_host_agent"}}
+            self.assertIn("agent", resident_reason(host_model, modules=(), trainer_name="rosie_resident_trainer"))
+            self.assertIn("trainer", resident_reason(plan, modules=(), trainer_name="rosie_host_trainer"))
+            self.assertIn("trainer", resident_reason(plan, trainer_name="rosie_host_trainer"))
+
+            reason = resident_reason(plan, modules=())
+            self.assertIn("sample_style", reason)
+            self.assertIn("Auto will use host", backend_status("auto", reason))
+            with self.assertRaisesRegex(ValueError, "sample_style"):
+                normalize({**self.values(), "ROLLOUT_BACKEND": "cuda-resident"}, unsupported=reason)
+            self.assertEqual(normalize({**self.values(), "ROLLOUT_BACKEND": "host"}, unsupported=reason)[0]
+                             ["ROLLOUT_BACKEND"], "host")
+            self.assertIsNone(resident_reason(plan, modules=(), trainer_options={"sample_style": "resident"}))
+            algorithm = {"format": "minecraft_sim_algorithm", "version": 1, "name": "ppo",
+                         "algorithm_version": 1, "options": {"sample_style": "resident"}}
+            authored = {**plan, "algorithm": algorithm}
+            self.assertIsNone(resident_reason(authored, modules=()))
+            self.assertIn("sample_style", resident_reason(authored, modules=(), trainer_options={"sample_style": "host"}))
+            saved = {"name": "ppo", "version": 1,
+                     "options": asdict(ppo_adapter.PPOOptions(sample_style="resident"))}
+            self.assertIsNone(resident_reason(plan, modules=(), saved_identity=saved))
+            with self.assertRaisesRegex(ValueError, "differ from checkpoint"):
+                resident_reason(plan, modules=(), saved_identity=saved, trainer_options={"sample_style": "host"})
+
+            legacy = {"learner": dict(LEARNER_DEFAULTS)}
+            self.assertIsNone(resident_reason(legacy, modules=(), trainer_name="rosie_resident_trainer"))
+            bridge_legacy = {**legacy, "model": {**model, "name": "bridge_voxel"}}
+            self.assertIsNone(resident_reason(bridge_legacy, modules=(), trainer_name="rosie_resident_trainer"))
+            models.register_model("rosie_legacy_custom", 1, lambda **kwargs: None)
+            custom_legacy = {**legacy, "model": {**model, "name": "rosie_legacy_custom"}}
+            self.assertIn("does not declare resident capabilities",
+                          resident_reason(custom_legacy, modules=(), trainer_name="rosie_resident_trainer"))
+            plugin.reset_mock()
+            self.assertIsNone(resident_reason(legacy, modules=()))
+            plugin.assert_not_called()
+            native.return_value = "multiple arenas"
+            self.assertEqual(resident_reason(plan, modules=(), trainer_name="rosie_resident_trainer"), "multiple arenas")
+            self.assertIn("multiple arenas", backend_status("auto", "multiple arenas"))
+
+    def test_resident_eligibility_requires_trusted_registration(self):
+        from simulator.training import agent_api, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import resident_reason
+
+        legacy = {"learner": dict(LEARNER_DEFAULTS)}
+        model = {"format": "minecraft_sim_model", "version": 1, "name": "rosie_missing_agent",
+                 "model_version": 1, "options": {}}
+        with patch.object(research, "resident_unsupported", return_value=None), \
+                patch("simulator.training.models.importlib.import_module") as importer:
+            with self.assertRaisesRegex(ValueError, "explicitly trust"):
+                resident_reason({**legacy, "model": model}, modules=())
+            with self.assertRaisesRegex(ValueError, "Not registered"):
+                resident_reason(legacy, modules=(), trainer_name="rosie_missing_trainer")
+            with self.assertRaisesRegex(ValueError, "identity and options"):
+                resident_reason(legacy, True, modules=())
+            importer.assert_not_called()
+            self.assertIsNone(resident_reason(legacy))
+            self.assertIn("identity and options are required", resident_reason(legacy, True))
+
+    def test_resident_eligibility_loads_only_explicitly_trusted_modules(self):
+        from simulator.training import agent_api, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import resident_reason
+
+        @dataclass
+        class Options:
+            pass
+
+        model = {"format": "minecraft_sim_model", "version": 1, "name": "rosie_trusted_agent",
+                 "model_version": 1, "options": {}}
+        plan = {"learner": dict(LEARNER_DEFAULTS), "model": model}
+
+        def import_plugin(name):
+            capabilities = agent_api.Capabilities(resident=True)
+            if name == "trusted.rosie_agent":
+                agent_api.register_agent("rosie_trusted_agent", 1, lambda **kwargs: None,
+                                         options_type=Options, capabilities=capabilities)
+            elif name == "trusted.rosie_trainer":
+                agent_api.register_trainer("rosie_trusted_trainer", 1, lambda **kwargs: None,
+                                           options_type=Options, capabilities=capabilities)
+            elif name == "trusted.rosie_joint":
+                agent_api.register_agent("rosie_joint_agent", 1, lambda **kwargs: None,
+                                         options_type=Options, capabilities=capabilities)
+                agent_api.register_trainer("rosie_joint_trainer", 1, lambda **kwargs: None,
+                                           options_type=Options, capabilities=capabilities)
+            else:
+                raise AssertionError(name)
+
+        with patch.dict(agent_api._AGENTS), patch.dict(agent_api._TRAINERS), \
+                patch.object(research, "resident_unsupported", return_value=None), \
+                patch.object(research, "resident_plugin_unsupported", return_value=None, create=True), \
+                patch("simulator.training.models.importlib.import_module", side_effect=import_plugin) as importer:
+            with self.assertRaisesRegex(ValueError, "explicitly trust"):
+                resident_reason(plan, modules=(), trainer_name="rosie_trusted_trainer")
+            importer.assert_not_called()
+            self.assertIsNone(resident_reason(
+                plan, modules=("trusted.rosie_agent",), trainer_modules=("trusted.rosie_trainer",),
+                trainer_name="rosie_trusted_trainer"))
+            self.assertEqual([call.args[0] for call in importer.call_args_list],
+                             ["trusted.rosie_trainer", "trusted.rosie_agent"])
+            joint = {**plan, "model": {**model, "name": "rosie_joint_agent"}}
+            self.assertIsNone(resident_reason(
+                joint, modules=(), trainer_modules=("trusted.rosie_joint",), trainer_name="rosie_joint_trainer"))
+
+    def test_form_main_resolves_cli_and_saved_trainer_identity(self):
+        from dataclasses import asdict, replace
+        from simulator.training import agent_api, ppo_adapter, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import main
+
+        plan = {"stages": [{"advance": {"updates": 1}, "scenario": {}}],
+                "learner": dict(LEARNER_DEFAULTS)}
+        saved = {"name": "ppo", "version": 1,
+                 "options": asdict(ppo_adapter.PPOOptions(sample_style="resident"))}
+        ppo = agent_api.trainer_registration("ppo", 1)
+        with patch.dict(agent_api._TRAINERS), \
+                patch.object(research, "resident_unsupported", return_value=None), \
+                patch.object(research, "resident_plugin_unsupported", return_value=None, create=True) as plugin, \
+                patch("simulator.training.models.load_trusted_models") as loader, \
+                patch("simulator.training.submit_form.load_plan", return_value=plan), \
+                patch("simulator.training.submit_form.resume_trainer_identity", return_value=saved), \
+                patch("simulator.training.submit_form.resume_details", return_value=(
+                    {"world_count": 16, "rollout_steps": 128, "rollout_backend": "cuda-resident"}, {})), \
+                patch("simulator.training.submit_form.SubmissionForm") as form, \
+                contextlib.redirect_stdout(io.StringIO()):
+            agent_api._TRAINERS[("ppo", 1)] = replace(ppo, capabilities=agent_api.Capabilities(resident=True))
+            form.return_value.run.return_value = (self.values(), {})
+            self.assertEqual(main(["--plan", "plan.json", "--recommend-backend", "--resume-default", "resume.pt",
+                                   "--registered-trainer",
+                                   "--trusted-trainer-module", "trusted.trainer", "--trainer", "ppo",
+                                   "--trainer-options", '{"sample_style":"resident"}']), 0)
+            self.assertEqual(form.call_args.args[0]["ROLLOUT_BACKEND"], "cuda-resident")
+            self.assertEqual(form.call_args.args[0]["REPLAY"], "0")
+            self.assertIsNone(form.call_args.kwargs["unsupported"])
+            self.assertFalse(form.call_args.kwargs["registered_trainer"])
+            self.assertEqual(plugin.call_args.args[2].sample_style, "resident")
+            loader.assert_any_call(["trusted.trainer"])
+
+    def test_form_refreshes_eligibility_for_edited_resume_identity(self):
+        from dataclasses import asdict, replace
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training import agent_api, ppo_adapter, research
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import SubmissionForm, backend_status, model_configuration
+
+        @dataclass
+        class Options:
+            pass
+
+        def reason(_architecture, _algorithm, options):
+            return None if options.sample_style == "resident" else "sample_style must be resident"
+
+        ppo = agent_api.trainer_registration("ppo", 1)
+        with patch.dict(agent_api._AGENTS), patch.dict(agent_api._TRAINERS), \
+                patch.object(research, "resident_unsupported", return_value=None), \
+                patch.object(research, "resident_plugin_unsupported", side_effect=reason, create=True), \
+                patch("simulator.training.submit_form.check_model_resume"), \
+                patch("simulator.training.submit_form.validate_checkpoints"), \
+                patch("simulator.training.submit_form.resume_trainer_identity") as identity:
+            agent_api._TRAINERS[("ppo", 1)] = replace(ppo, capabilities=agent_api.Capabilities(resident=True))
+            agent_api.register_agent("rosie_resume_agent", 1, lambda **kwargs: None, options_type=Options,
+                                     capabilities=agent_api.Capabilities(resident=True))
+            plan = {"learner": dict(LEARNER_DEFAULTS), "model": {
+                "format": "minecraft_sim_model", "version": 1, "name": "rosie_resume_agent",
+                "model_version": 1, "options": {}}}
+            _, schema = model_configuration(plan)
+            identity.side_effect = lambda path: {"name": "ppo", "version": 1, "options": asdict(
+                ppo_adapter.PPOOptions(sample_style="resident" if path == "resident.pt" else "host"))} if path else None
+            form = SubmissionForm({**self.values(), "ROLLOUT_BACKEND": "cuda-resident"}, output=DummyOutput(),
+                                  plan=plan, model_schema=schema, modules=(), algorithm_kwargs={})
+            form.application.exit = unittest.mock.Mock()
+            form.fields["RESUME"].buffer.text = "host.pt"
+            self.assertIn("sample_style", form.unsupported)
+            self.assertIn("Auto will use host", backend_status("auto", form.unsupported))
+            form.submit.handler()
+            self.assertIn("sample_style", form.error.text)
+            form.application.exit.assert_not_called()
+            form.fields["RESUME"].buffer.text = "resident.pt"
+            self.assertIsNone(form.unsupported)
+            loads = identity.call_count
+            form.fields["GAMMA"].buffer.text = "0.95"
+            self.assertEqual(identity.call_count, loads)
+            saved_identity = identity.side_effect
+            identity.side_effect = lambda path: saved_identity("host.pt")
+            form.submit.handler()
+            self.assertIn("sample_style", form.error.text)
+            form.application.exit.assert_not_called()
+            identity.side_effect = saved_identity
+            form.fields["PROFILE_EVERY"].buffer.text = "1"
+            form.submit.handler()
+            self.assertIn("profiling disabled", form.error.text)
+            form.application.exit.assert_not_called()
+            form.fields["PROFILE_EVERY"].buffer.text = "0"
+            form.submit.handler()
+            form.application.exit.assert_called_once()
+
+    def test_plan_picker_filters_paths_and_selects_with_keys(self):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training.submit_form import PlanPicker, matching_plans
+        plans = ["colten/cbridge1.json", "colten/cbridge2.json", "other/cbridge2.json"]
+        self.assertEqual(matching_plans(plans, "COLTEN bridge2"), ["colten/cbridge2.json"])
+        self.assertEqual(matching_plans(plans, "missing"), [])
+        with create_pipe_input() as pipe:
+            picker = PlanPicker(plans, input=pipe, output=DummyOutput())
+            pipe.send_text("cbridge2\x1b[B\r")
+            self.assertEqual(picker.run(), "other/cbridge2.json")
+
+    def test_plan_picker_can_cancel(self):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training.submit_form import PlanPicker
+        with create_pipe_input() as pipe:
+            picker = PlanPicker(["plan.json"], input=pipe, output=DummyOutput())
+            pipe.send_text("\x03")
+            with self.assertRaises(KeyboardInterrupt):
+                picker.run()
+
+    def test_bridge_replay_defaults_and_validation(self):
+        from simulator.training.submit_form import normalize, replay_default
+        duel = {"scenario": {}}
+        bridge = {"scenario": {"bridge": {}}}
+        self.assertEqual(replay_default({"stages": [duel]}), "50000")
+        self.assertEqual(replay_default({"stages": [duel, bridge]}), "0")
+        self.assertEqual(normalize(self.values(), bridge=True)[0]["REPLAY"], "0")
+        for value in ("1", "0,5", "5,0"):
+            with self.subTest(value=value):
+                settings, sweep = normalize({**self.values(), "REPLAY": value}, bridge=True)
+                self.assertEqual(settings["REPLAY"], value.split(",")[0])
+                if "," in value:
+                    self.assertEqual(sweep["values"], value.split(","))
+        self.assertEqual(normalize({**self.values(), "REPLAY": "5"})[0]["REPLAY"], "5")
+
+    def test_form_main_passes_resolved_replay_policy_to_form(self):
+        from simulator.training.compiler import LEARNER_DEFAULTS
+        from simulator.training.submit_form import main
+        for bridge, expected in ((False, "50000"), (True, "0")):
+            plan = {"stages": [{"advance": {"updates": 1}, "scenario": {"bridge": {}} if bridge else {}}],
+                    "learner": LEARNER_DEFAULTS}
+            with self.subTest(bridge=bridge), patch("simulator.training.submit_form.load_plan", return_value=plan), \
+                    patch("simulator.training.submit_form.resident_reason", return_value=None), \
+                    patch("simulator.training.submit_form.SubmissionForm") as form, contextlib.redirect_stdout(io.StringIO()):
+                form.return_value.run.return_value = (self.values(), {})
+                self.assertEqual(main(["--plan", "plan.json"]), 0)
+                self.assertEqual(form.call_args.args[0]["REPLAY"], expected)
+                self.assertEqual(form.call_args.kwargs["bridge"], bridge)
+
+    def test_rollout_backend_choices_use_compatibility_reason(self):
+        from simulator.training.submit_form import backend_status, normalize
+        values = self.values()
+        self.assertEqual(normalize({**values, "ROLLOUT_BACKEND": "cuda-resident"})[0]["ROLLOUT_BACKEND"],
+                         "cuda-resident")
+        with self.assertRaisesRegex(ValueError, "multiple arenas"):
+            normalize({**values, "ROLLOUT_BACKEND": "cuda-resident"}, unsupported="multiple arenas")
+        self.assertIn("multiple arenas", backend_status("auto", "multiple arenas"))
+        self.assertIn("multiple arenas", backend_status("host", "multiple arenas"))
+        self.assertEqual(normalize({**values, "ROLLOUT_BACKEND": "auto"}, unsupported="multiple arenas")[0]
+                         ["ROLLOUT_BACKEND"], "auto")
+        with self.assertRaisesRegex(ValueError, "Shared-GPU"):
+            normalize({**values, "ROLLOUT_BACKEND": "cuda-resident"}, shared_gpu=True)
+        for value in ("invalid", "host,auto"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                normalize({**values, "ROLLOUT_BACKEND": value})
+
+    def test_presets_change_only_their_own_setting_and_manual_edits_are_custom(self):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training.submit_form import SubmissionForm, duration_presets, workload_presets
+        workloads = workload_presets(8192)
+        durations = duration_presets(600)
+        self.assertEqual(workloads, {"small": 512, "medium": 2048, "large": 8192})
+        self.assertEqual(durations, {"short": 20, "standard": 600, "extended": 1200})
+        with create_pipe_input() as pipe:
+            form = SubmissionForm(self.values(), input=pipe, output=DummyOutput(), workloads=workloads,
+                                  durations=durations)
+            form.fields["WORKLOAD_PRESET"].buffer.text = "medium"
+            self.assertEqual(form.fields["ENVS"].text, "2048")
+            self.assertEqual(form.fields["UPDATES"].text, "1500")
+            form.fields["DURATION_PRESET"].buffer.text = "short"
+            self.assertEqual(form.fields["UPDATES"].text, "20")
+            self.assertEqual(form.fields["ENVS"].text, "2048")
+            form.fields["ENVS"].buffer.text = "1234"
+            self.assertEqual(form.fields["WORKLOAD_PRESET"].text, "custom")
+
+    def test_resume_preflight_requires_original_backend_and_batch_shape(self):
+        import torch
+        from simulator.training.submit_form import validate_checkpoints
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "latest.pt"
+            torch.save({"research": {"world_count": 2048, "rollout_steps": 128, "rollout_backend": "host"},
+                        "metadata": {"hidden_dim": 512}}, checkpoint)
+            values = {**self.values(), "RESUME": str(checkpoint), "ENVS": "2048", "HIDDEN": "512"}
+            validate_checkpoints(values, None)
+            for changes, expected in (({"ROLLOUT_BACKEND": "cuda-resident"}, "requires backend host"),
+                                      ({"ROLLOUT_BACKEND": "auto"}, "requires backend host"),
+                                      ({"ENVS": "8192"}, "Parallel worlds = 2048"),
+                                      ({"ROLLOUT": "64"}, "Steps per rollout = 128"),
+                                      ({"HIDDEN": "128"}, "Hidden width = 512")):
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, expected):
+                    validate_checkpoints({**values, **changes}, None)
+
+    def test_stage_change_updates_preset_without_overwriting_custom_budget(self):
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training.submit_form import SubmissionForm, duration_presets, stage_budgets
+        plan = {"stages": [{"name": "first", "advance": {"updates": 100}},
+                           {"name": "last", "advance": {"updates": 200}}]}
+        budgets = stage_budgets(plan)
+        self.assertEqual(budgets, {"": 300, "first": 300, "last": 200})
+        values = {**self.values(), "DURATION_PRESET": "standard", "UPDATES": "300"}
+        form = SubmissionForm(values, output=DummyOutput(), durations=duration_presets(300), budgets=budgets)
+        form.fields["START_STAGE"].buffer.text = "last"
+        self.assertEqual(form.fields["UPDATES"].text, "200")
+        form.fields["UPDATES"].buffer.text = "333"
+        form.fields["START_STAGE"].buffer.text = "first"
+        self.assertEqual(form.fields["UPDATES"].text, "333")
+        self.assertEqual(form.fields["DURATION_PRESET"].text, "custom")
+
+    def test_preset_and_backend_choices_cycle_with_arrow_keys(self):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training.submit_form import ORDER, SubmissionForm, duration_presets, workload_presets
+        with create_pipe_input() as pipe:
+            form = SubmissionForm(self.values(), input=pipe, output=DummyOutput(),
+                                  workloads=workload_presets(8192), durations=duration_presets(600))
+            pipe.send_text("\x1b[B\x1b[C\x1b[B\x1b[C\x1b[B\x1b[C" + "\x1b[B" * (len(ORDER) - 3) + "\r")
+            settings, _ = form.run()
+        self.assertEqual(settings["ROLLOUT_BACKEND"], "auto")
+        self.assertEqual(settings["ENVS"], "512")
+        self.assertEqual(settings["UPDATES"], "20")
 
     def test_form_validates_numeric_sweeps_and_cpu_limits(self):
         from simulator.training.submit_form import normalize
@@ -93,6 +474,173 @@ class SubmissionFormTests(unittest.TestCase):
             pipe.send_text("\x03")
             with self.assertRaises(KeyboardInterrupt):
                 form.run()
+
+
+class ModelSubmissionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from simulator.training.agent_api import register_agent
+
+        @dataclass
+        class ConvolutionOptions:
+            hidden_dim: int = field(default=128, metadata={"min": 1})
+            channels: list[int] = field(default_factory=lambda: [8, 16])
+            activation: Literal["relu", "tanh"] = "relu"
+            use_match: bool = True
+
+        @dataclass
+        class NestedOptions:
+            tags: list[str] = field(default_factory=list)
+
+        @dataclass
+        class LinearOptions:
+            scale: float = field(default=1.0, metadata={"min": 0.0})
+            offsets: list[int] = field(default_factory=list)
+            nested: NestedOptions = field(default_factory=NestedOptions)
+
+        register_agent("submission_conv", 1, lambda **kwargs: None, options_type=ConvolutionOptions)
+        register_agent("submission_linear", 1, lambda **kwargs: None, options_type=LinearOptions)
+
+    def plan(self, name, options):
+        return {"learner": {"hidden_dim": 256}, "model": {
+            "format": "minecraft_sim_model", "version": 1, "name": name,
+            "model_version": 1, "options": options}}
+
+    def test_schemas_precedence_width_and_json_fields(self):
+        from simulator.training.submit_form import model_configuration, parse_model_fields, resolve_model_configuration
+        plan = self.plan("submission_conv", {"hidden_dim": 64, "channels": [3, 5], "activation": "tanh"})
+        _, schema = model_configuration(plan)
+        fields = {"MODEL__hidden_dim": "96", "MODEL__channels": "[7, 9]",
+                  "MODEL__activation": '"relu"', "MODEL__use_match": "false"}
+        overrides = parse_model_fields(fields, schema)
+        snapshot = resolve_model_configuration(plan, overrides=overrides, hidden_width=192)
+        self.assertEqual(snapshot["model"]["options"],
+                         {"hidden_dim": 192, "channels": [7, 9], "activation": "relu", "use_match": False})
+        self.assertEqual(plan["model"]["options"]["channels"], [3, 5])
+        linear = self.plan("submission_linear", {"offsets": [1, 2]})
+        self.assertEqual(resolve_model_configuration(linear)["model"]["options"],
+                         {"scale": 1.0, "offsets": [1, 2], "nested": {"tags": []}})
+        with self.assertRaisesRegex(ValueError, "inapplicable"):
+            resolve_model_configuration(linear, hidden_width=128)
+        for bad in ({"hidden_dim": 0}, {"unknown": 1}, {"channels": [1, "2"]}, {"use_match": "false"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                resolve_model_configuration(plan, overrides=bad)
+        with self.assertRaisesRegex(ValueError, "JSON"):
+            parse_model_fields({**fields, "MODEL__channels": "[1,2"}, schema)
+
+    def test_legacy_width_and_snapshot_are_immutable_and_exclusive(self):
+        from simulator.training.submit_form import resolve_model_configuration, write_snapshot
+        plan = {"learner": {"hidden_dim": 128}}
+        snapshot = resolve_model_configuration(plan, hidden_width=512)
+        self.assertEqual(snapshot["legacy_hidden_dim"], 512)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "one.json"
+            write_snapshot(path, snapshot)
+            self.assertEqual(json.loads(path.read_text()), snapshot)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+            with self.assertRaises(FileExistsError):
+                write_snapshot(path, snapshot)
+            self.assertEqual(json.loads(path.read_text()), snapshot)
+            link = Path(directory) / "link.json"
+            link.symlink_to(path)
+            with self.assertRaises(FileExistsError):
+                write_snapshot(link, snapshot)
+            self.assertEqual(json.loads(path.read_text()), snapshot)
+
+    def test_schema_form_uses_model_controls_without_splitting_json_commas(self):
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training.submit_form import SubmissionForm, model_configuration
+        plan = self.plan("submission_conv", {"channels": [3, 5]})
+        _, schema = model_configuration(plan)
+        values = SubmissionFormTests().values()
+        values.update({"MODEL__hidden_dim": "128", "MODEL__channels": "[3, 5]",
+                       "MODEL__activation": '"relu"', "MODEL__use_match": "true"})
+        form = SubmissionForm(values, output=DummyOutput(), plan=plan, model_schema=schema)
+        self.assertNotIn("HIDDEN", form.fields)
+        self.assertIn("MODEL__use_match", form.fields)
+        form.application.exit = unittest.mock.Mock()
+        form.fields["MODEL__hidden_dim"].buffer.text = "0"
+        form.submit.handler()
+        self.assertIn("options.hidden_dim", form.error.text)
+        form.application.exit.assert_not_called()
+        form.fields["MODEL__hidden_dim"].buffer.text = "128"
+        form.fields["MODEL__channels"].buffer.text = "[7, 11]"
+        form.submit.handler()
+        settings, sweep = form.application.exit.call_args.kwargs["result"]
+        self.assertEqual(json.loads(settings["MODEL_OPTIONS_JSON"])["channels"], [7, 11])
+        self.assertEqual(sweep, {})
+
+        linear = self.plan("submission_linear", {"offsets": [1, 2]})
+        _, linear_schema = model_configuration(linear)
+        linear_values = SubmissionFormTests().values()
+        linear_values.update({"MODEL__scale": "1.5", "MODEL__offsets": "[1,2]",
+                              "MODEL__nested": '{"tags":["one,two","three"]}'})
+        linear_form = SubmissionForm(linear_values, output=DummyOutput(), plan=linear, model_schema=linear_schema)
+        self.assertNotIn("MODEL__channels", linear_form.fields)
+        self.assertIn("MODEL__nested", linear_form.fields)
+        linear_form.application.exit = unittest.mock.Mock()
+        linear_form.submit.handler()
+        settings, sweep = linear_form.application.exit.call_args.kwargs["result"]
+        self.assertEqual(json.loads(settings["MODEL_OPTIONS_JSON"])["nested"], {"tags": ["one,two", "three"]})
+        self.assertEqual(sweep, {})
+
+    def test_training_revalidates_legacy_and_agent_snapshot(self):
+        from simulator.training.submit_form import check_model_resume, resolve_model_configuration, write_snapshot
+        from simulator.training.train import arguments
+        legacy = {"learner": {"hidden_dim": 128}}
+        agent = self.plan("submission_conv", {"channels": [2, 4]})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            write_snapshot(path, resolve_model_configuration(legacy, hidden_width=256))
+            with patch("simulator.training.plans.load_plan", return_value=legacy):
+                self.assertEqual(arguments(["--plan", "test.json", "--resolved-options", str(path)]).hidden_dim, 256)
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    arguments(["--plan", "test.json", "--resolved-options", str(path), "--hidden-dim", "128"])
+            agent_path = Path(directory) / "agent.json"
+            snapshot = resolve_model_configuration(agent)
+            write_snapshot(agent_path, snapshot)
+            with patch("simulator.training.plans.load_plan", return_value=agent):
+                self.assertEqual(arguments(["--plan", "test.json", "--resolved-options", str(agent_path)])
+                                 .resolved_snapshot, snapshot)
+            with patch("simulator.training.submit_form.resume_details",
+                       return_value=({}, {"model": {**snapshot["model"], "options": {}},
+                                          "module": "untrusted.checkpoint_module"})), \
+                    patch("importlib.import_module") as importer:
+                with self.assertRaisesRegex(ValueError, "differ"):
+                    check_model_resume("checkpoint.pt", snapshot)
+                importer.assert_not_called()
+
+    def test_integrated_runtime_resolver_and_duplicate_identity_check(self):
+        from simulator.training import models
+        from simulator.training.submit_form import model_configuration, resolve_model_configuration
+        plan = self.plan("submission_conv", {"channels": [3, 5]})
+        with patch.object(models, "model_factory", return_value=lambda **kwargs: None), \
+                patch.object(models, "resolve_model_descriptor", create=True, side_effect=lambda value: value) as resolver:
+            snapshot = resolve_model_configuration(plan)
+            resolver.assert_called_once_with(snapshot["model"])
+        with patch.object(models, "resolve_model_descriptor", create=True), \
+                patch.object(models, "model_factory", side_effect=ValueError("registered as both a legacy model and an agent")):
+            with self.assertRaisesRegex(ValueError, "both a legacy model and an agent"):
+                model_configuration(plan)
+
+    def test_choice_and_boolean_controls_cycle(self):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from simulator.training.submit_form import SubmissionForm, model_configuration
+        plan = self.plan("submission_conv", {})
+        _, schema = model_configuration(plan)
+        values = SubmissionFormTests().values()
+        values.update({"MODEL__hidden_dim": "128", "MODEL__channels": "[8,16]",
+                       "MODEL__activation": '"relu"', "MODEL__use_match": "true"})
+        with create_pipe_input() as pipe:
+            form = SubmissionForm(values, input=pipe, output=DummyOutput(), plan=plan, model_schema=schema)
+            keys = list(form.fields)
+            position = keys.index("MODEL__activation")
+            pipe.send_text("\x1b[B" * position + "\x1b[C\x1b[B\x1b[C" +
+                           "\x1b[B" * (len(keys) - position - 1) + "\r")
+            settings, _ = form.run()
+        self.assertEqual(json.loads(settings["MODEL_OPTIONS_JSON"])["activation"], "tanh")
+        self.assertFalse(json.loads(settings["MODEL_OPTIONS_JSON"])["use_match"])
 
 
 @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Requires a POSIX shell")
@@ -210,6 +758,7 @@ class TrainingJobTests(unittest.TestCase):
         self.executable(self.root / ".venv-rosie/bin/python",
                         '#!/usr/bin/env bash\n'
                         'if [[ "$1" == "-B" ]]; then\n'
+                        '  if [[ -n "${JOB_TEST_TMPDIR_LOG:-}" ]]; then printf "%s" "$TMPDIR" > "$JOB_TEST_TMPDIR_LOG"; fi\n'
                         '  printf "%s\\n" "$@" > "$JOB_TEST_LOG"\n'
                         '  while (( $# )); do\n'
                         '    if [[ "$1" == "--library" ]]; then cp -- "$2" "$JOB_TEST_SNAPSHOT"; break; fi\n'
@@ -281,6 +830,18 @@ done
         for removed in ("--schema", "--environment", "--seed", "--epochs", "--hidden-dim", "--minibatch-size"):
             self.assertNotIn(removed, arguments)
 
+    def test_batch_forwards_snapshot_and_explicit_trust_as_arguments(self):
+        snapshot = str(self.root / "options, with spaces.json")
+        flags = ["--resolved-options", snapshot, "--trusted-model-module", "trusted.model",
+                 "--trusted-trainer-module", "trusted.trainer", "--trainer", "example",
+                 "--trainer-version", "1", "--trainer-options", '{"label":"$(not shell)"}']
+        result = subprocess.run(["bash", str(self.script), *flags], env=self.job_environment(),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = self.log.read_text().splitlines()
+        for flag, value in zip(flags[::2], flags[1::2]):
+            self.assertEqual(arguments[arguments.index(flag) + 1], value)
+
     def test_learner_hyperparameters_reach_trainer(self):
         settings = {"GAMMA": "0.9", "GAE_LAMBDA": "0.8", "CLIP_EPS": "0.1",
                     "VF_COEF": "0.25", "ENT_COEF": "0", "MAX_GRAD_NORM": "1"}
@@ -296,6 +857,17 @@ done
         self.assertEqual(result.returncode, 0, result.stderr)
         arguments = self.log.read_text().splitlines()
         self.assertEqual(arguments[arguments.index("--profile-every") + 1], "10")
+
+    def test_rollout_backend_reaches_trainer_and_rejects_invalid_values(self):
+        result = self.launch(SIM_ROLLOUT_BACKEND="cuda-resident")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = self.log.read_text().splitlines()
+        self.assertEqual(arguments[arguments.index("--rollout-backend") + 1], "cuda-resident")
+        self.log.unlink()
+        result = self.launch(SIM_ROLLOUT_BACKEND="invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SIM_ROLLOUT_BACKEND", result.stdout)
+        self.assertFalse(self.log.exists())
 
     def test_invalid_collection_profiling_fails_before_build(self):
         for value in ("-1", "abc", "1.5"):
@@ -376,6 +948,49 @@ done
         arguments = self.log.read_text().splitlines()
         self.assertEqual(Path(arguments[arguments.index("--library") + 1]).parent.parent, fallback)
         self.assertEqual(list(fallback.iterdir()), [])
+
+    def test_private_library_uses_tmpdir_when_slurm_scratch_fails(self):
+        result = self.launch(SLURM_TMPDIR=str(self.root / "missing scratch"), TMPDIR=str(self.scratch))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = self.log.read_text().splitlines()
+        self.assertEqual(Path(arguments[arguments.index("--library") + 1]).parent.parent, self.scratch)
+        self.assertIn("trying another location", result.stderr)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_private_library_falls_back_when_scratch_is_full(self):
+        self.executable(self.tools / "mktemp", '#!/usr/bin/env bash\n'
+                        'case "$3" in "$JOB_TEST_BAD_SCRATCH"/*|/tmp/cambium-*)\n'
+                        '  echo "No space left on device" >&2; exit 1;;\n'
+                        'esac\n'
+                        'exec /usr/bin/mktemp "$@"\n')
+        tmpdir_log = self.root / "training-tmpdir"
+        result = self.launch(SLURM_TMPDIR=str(self.scratch), TMPDIR=str(self.scratch),
+                             JOB_TEST_BAD_SCRATCH=str(self.scratch), JOB_TEST_TMPDIR_LOG=str(tmpdir_log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = self.log.read_text().splitlines()
+        library = Path(arguments[arguments.index("--library") + 1])
+        self.assertEqual(library.parent.parent, self.root / "simulator")
+        self.assertEqual(tmpdir_log.read_text(), str(library.parent))
+        self.assertFalse(library.parent.exists())
+        self.assertIn("trying another location", result.stderr)
+        self.assertEqual(self.snapshot.read_bytes(), b"compiled simulator")
+
+    def test_private_library_fails_cleanly_when_all_scratch_is_unavailable(self):
+        self.executable(self.tools / "mktemp", '#!/usr/bin/env bash\necho "No space left on device" >&2\nexit 1\n')
+        result = self.launch(TMPDIR=str(self.scratch))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot create private job directory in any scratch or project location", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_failed_private_library_copy_never_starts_training(self):
+        self.executable(self.tools / "cp", '#!/usr/bin/env bash\necho "No space left on device" >&2\nexit 1\n')
+        result = self.launch()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to copy the native library to private job directory", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertTrue((self.root / "simulator/build-rosie-cuda-75/minecraft_sim_training.so").is_file())
 
     def test_custom_build_directory_uses_its_own_lock_and_snapshot(self):
         build = self.root / "custom build"
@@ -503,12 +1118,31 @@ print(f"{12345 + count};test-cluster")
             "learner": {"hidden_dim": 512, "epochs": 2, "minibatch_size": 16384, "lr": 0.0003},
         }))
 
+    def make_bridge_plan(self):
+        path = self.root / "simulator/setups/environments/test.json"
+        environment = json.loads(path.read_text())
+        environment["task"]["rewards"] = {}
+        environment["bridge"] = {
+            "mode": {"name": "bridge", "version": 1},
+            "goals": [{"min": [0, 1, -2.9], "max": [1, 3, -2.2]},
+                      {"min": [0, 1, 2.2], "max": [1, 3, 2.9]}],
+            "void_y": -2,
+            "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                      "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+            "task_rewards": {"score": 2, "win": 5, "loss": -3},
+        }
+        path.write_text(json.dumps(environment))
+
     def launch(self, answers=None, dry_run=True, profile_every=None, shared_gpu=False, max_parallel=None,
-               learner=None, local=False, resume=None, initialize=None, start_stage=None, save_every=None, **settings):
+               learner=None, local=False, resume=None, initialize=None, start_stage=None, save_every=None,
+               line_mode=False, extra_arguments=(), **settings):
         environment = {**os.environ, "PATH": str(self.tools) + os.pathsep + os.environ["PATH"],
                        "PYTHONPATH": str(Path(__file__).resolve().parents[2]) + os.pathsep + os.environ.get("PYTHONPATH", ""),
                        "SUBMIT_TEST_LOG": str(self.log), "SUBMIT_TEST_HISTORY": str(self.history), **settings}
         arguments = ["bash", str(self.script)] + (["--dry-run"] if dry_run else [])
+        if line_mode:
+            arguments.append("--line-mode")
+        arguments.extend(extra_arguments)
         if profile_every is not None:
             arguments.extend(["--profile-every", str(profile_every)])
         if resume is not None:
@@ -531,6 +1165,159 @@ print(f"{12345 + count};test-cluster")
                               cwd=self.temporary.name, env=environment,
                               capture_output=True, text=True, timeout=20)
 
+    def test_trusted_plugin_preview_validation_and_handoff(self):
+        plugin = self.root / "submission_test_plugin.py"
+        plugin.write_text('''from dataclasses import dataclass, field
+from simulator.training.agent_api import register_agent, register_trainer
+@dataclass
+class Options:
+    channels: list[int] = field(default_factory=lambda: [8, 16])
+    enabled: bool = True
+    labels: list[str] = field(default_factory=list)
+register_agent("submission_plugin", 1, lambda **kwargs: None, options_type=Options)
+@dataclass
+class TrainerOptions:
+    label: str = ""
+register_trainer("custom", 1, lambda **kwargs: None, options_type=TrainerOptions)
+''')
+        path = self.root / "simulator/setups/curricula/shield-axe-curriculum.json"
+        plan = json.loads(path.read_text())
+        plan["model"] = {"format": "minecraft_sim_model", "version": 1, "name": "submission_plugin",
+                         "model_version": 1, "options": {"channels": [2, 4]}}
+        path.write_text(json.dumps(plan))
+        denied = self.launch()
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("explicitly trust", denied.stderr)
+        missing = self.launch(extra_arguments=("--trusted-model-module", "missing_submission_plugin"))
+        self.assertNotEqual(missing.returncode, 0)
+        flags = ("--trusted-model-module", "submission_test_plugin",
+                 "--trusted-trainer-module", "submission_test_plugin", "--trainer", "custom",
+                 "--trainer-version", "1", "--trainer-options", '{"label":"$(touch SHOULD_NOT_EXIST)"}',
+                 "--model-options",
+                 '{"channels":[5,7],"enabled":false,"labels":["$(touch SHOULD_NOT_EXIST)","a,b"]}')
+        for local in (False, True):
+            with self.subTest(local=local):
+                result = self.launch(local=local, extra_arguments=flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('"channels": [5, 7]', result.stdout)
+                command = next(shlex.split(line) for line in result.stdout.splitlines()
+                               if line.lstrip().startswith("env MCSIM_CUDA_ARCHITECTURES=" if local else "sbatch --parsable"))
+                self.assertIn("--resolved-options", command)
+                self.assertEqual(command[command.index("--trusted-model-module") + 1], "submission_test_plugin")
+                self.assertEqual(command[command.index("--trusted-trainer-module") + 1], "submission_test_plugin")
+                self.assertEqual(command[command.index("--trainer") + 1], "custom")
+                self.assertEqual(command[command.index("--trainer-options") + 1], flags[9])
+                if not local:
+                    export = next(arg for arg in command if arg.startswith("--export="))
+                    self.assertNotIn("channels", export)
+        replay = self.launch([""] * 9 + ["123", ""], local=True, line_mode=True, extra_arguments=flags)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertIn("SIM_REPLAY_EVERY=123", replay.stdout)
+        invalid = self.launch(extra_arguments=("--trusted-model-module", "submission_test_plugin",
+                                               "--model-options", '{"channels":[1,"bad"]}'))
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("options.channels", invalid.stderr)
+        hidden = self.launch(extra_arguments=(*flags, "--hidden-dim", "128"))
+        self.assertNotEqual(hidden.returncode, 0)
+        self.assertIn("inapplicable", hidden.stderr)
+        refused = self.launch(extra_arguments=flags, profile_every=5)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("profiling disabled", refused.stderr)
+        resident = self.launch(extra_arguments=(*flags, "--rollout-backend", "cuda-resident"))
+        self.assertNotEqual(resident.returncode, 0)
+        self.assertIn("does not support resident", resident.stdout + resident.stderr)
+        shared = self.launch(extra_arguments=flags, shared_gpu=True)
+        self.assertNotEqual(shared.returncode, 0)
+        self.assertIn("does not yet support", shared.stderr)
+        submitted = self.launch([""] * 15 + ["y"], dry_run=False, extra_arguments=flags)
+        self.assertEqual(submitted.returncode, 0, submitted.stderr)
+        command = json.loads(self.history.read_text().splitlines()[0])["arguments"]
+        self.assertEqual(command[command.index("--trainer-options") + 1], flags[9])
+        self.assertFalse((self.root / "SHOULD_NOT_EXIST").exists())
+
+    def test_legacy_sweep_creates_independent_snapshot_files(self):
+        answers = [""] * 7 + ["multiple", "128", "256", ""] + [""] * 8 + ["y"]
+        result = self.launch(answers, dry_run=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        submissions = [json.loads(line) for line in self.history.read_text().splitlines()]
+        self.assertEqual(len(submissions), 2)
+        for submission, width in zip(submissions, (128, 256)):
+            args = submission["arguments"]
+            snapshot = Path(args[args.index("--resolved-options") + 1])
+            self.assertEqual(json.loads(snapshot.read_text())["legacy_hidden_dim"], width)
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o400)
+            self.assertNotIn(str(snapshot), next(arg for arg in args if arg.startswith("--export=")))
+
+    def test_setup_algorithm_is_validated_frozen_and_rejects_shared_gpu(self):
+        plugin = self.root / "setup_trainer.py"
+        plugin.write_text('''from dataclasses import dataclass
+from simulator.training.agent_api import register_trainer
+@dataclass
+class Options:
+    lr: float = 0.001
+register_trainer("setup_trainer", 1, lambda **kwargs: None, options_type=Options)
+''')
+        path = self.root / "simulator/setups/curricula/shield-axe-curriculum.json"
+        plan = json.loads(path.read_text())
+        plan["algorithm"] = {"format": "minecraft_sim_algorithm", "version": 1,
+                             "name": "setup_trainer", "algorithm_version": 1, "options": {"lr": 0.002}}
+        path.write_text(json.dumps(plan))
+        flags = ("--trusted-trainer-module", "setup_trainer", "--rollout-backend", "auto")
+        denied = self.launch(extra_arguments=("--rollout-backend", "auto"))
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("Not registered", denied.stderr)
+        shared = self.launch(extra_arguments=flags, shared_gpu=True)
+        self.assertNotEqual(shared.returncode, 0)
+        self.assertIn("shared-gpu", (shared.stdout + shared.stderr).lower())
+        preview = self.launch(extra_arguments=flags)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("Auto will use host", preview.stdout)
+        self.assertIn('"name": "setup_trainer"', preview.stdout)
+        self.assertIn('"lr": 0.002', preview.stdout)
+        override = self.launch(extra_arguments=(*flags, "--trainer", "ppo",
+                                                "--trainer-options", '{"gamma":0.7}'))
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertIn('"name": "ppo"', override.stdout)
+        self.assertIn('"gamma": 0.7', override.stdout)
+
+    def test_registered_trainer_resume_defaults_to_host_and_no_replay(self):
+        import torch
+        from dataclasses import asdict
+        from simulator.training.ppo_adapter import PPOOptions
+        checkpoint = self.root / "registered-trainer.pt"
+        torch.save({"format": "minecraft_sim_agent_training", "version": 1,
+                    "research": {"world_count": 16, "rollout_steps": 128, "rollout_backend": "host"},
+                    "metadata": {"hidden_dim": 512},
+                    "trainer_identity": {"name": "ppo", "version": 1, "options": asdict(PPOOptions())}}, checkpoint)
+        result = self.launch(resume=checkpoint, extra_arguments=("--rollout-backend", "auto"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Auto will use host", result.stdout)
+        self.assertIn("SIM_REPLAY_EVERY=0", result.stdout)
+
+    def test_registered_resident_resume_uses_saved_trainer_options(self):
+        import torch
+        from dataclasses import asdict
+        from simulator.training.ppo_adapter import PPOOptions
+
+        checkpoint = self.root / "resident-trainer.pt"
+        torch.save({"format": "minecraft_sim_agent_training", "version": 1,
+                    "research": {"world_count": 16, "rollout_steps": 128, "rollout_backend": "cuda-resident"},
+                    "metadata": {"hidden_dim": 512},
+                    "trainer_identity": {"name": "ppo", "version": 1,
+                                         "options": asdict(PPOOptions(sample_style="resident"))}}, checkpoint)
+        result = self.launch(resume=checkpoint, extra_arguments=("--rollout-backend", "cuda-resident"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SIM_ROLLOUT_BACKEND=cuda-resident", result.stdout)
+        self.assertIn('"sample_style": "resident"', result.stdout)
+
+    def test_explicit_legacy_hidden_width_overrides_plan(self):
+        result = self.launch(extra_arguments=("--hidden-dim", "384"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SIM_HIDDEN_DIM=384", result.stdout)
+        self.assertIn('"legacy_hidden_dim": 384', result.stdout)
+        path = self.root / "simulator/setups/curricula/shield-axe-curriculum.json"
+        self.assertEqual(json.loads(path.read_text())["learner"]["hidden_dim"], 512)
+
     def test_local_dry_run_uses_same_plan_without_slurm(self):
         result = self.launch(local=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -539,6 +1326,55 @@ print(f"{12345 + count};test-cluster")
         self.assertIn("bash rosie/train-local.sh", result.stdout)
         self.assertNotIn("sbatch --parsable", result.stdout)
         self.assertNotIn("Wall-time limit", result.stdout)
+
+    def test_rollout_backend_reaches_rosie_and_local_submissions(self):
+        for local in (False, True):
+            with self.subTest(local=local):
+                result = self.launch(local=local, extra_arguments=("--rollout-backend", "auto"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("SIM_ROLLOUT_BACKEND=auto", result.stdout)
+        result = self.launch(extra_arguments=("--rollout-backend", "invalid"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rollout-backend", result.stderr)
+        result = self.launch(shared_gpu=True, extra_arguments=("--rollout-backend", "auto"))
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_incompatible_explicit_resident_is_rejected_before_submission(self):
+        self.make_bridge_plan()
+        forced = self.launch(extra_arguments=("--rollout-backend", "cuda-resident"), dry_run=False)
+        self.assertNotEqual(forced.returncode, 0)
+        self.assertIn("requires a portable Bridge observation descriptor", forced.stdout)
+        self.assertFalse(self.log.exists())
+        automatic = self.launch(extra_arguments=("--rollout-backend", "auto"))
+        self.assertEqual(automatic.returncode, 0, automatic.stderr)
+        self.assertIn("Auto will use host", automatic.stdout)
+        self.assertIn("SIM_ROLLOUT_BACKEND=auto", automatic.stdout)
+
+    def test_registered_ppo_resident_submission_and_fallback(self):
+        resident = ("--trainer", "ppo", "--trainer-options", '{"sample_style":"resident"}')
+        for local in (False, True):
+            with self.subTest(local=local):
+                result = self.launch(local=local, extra_arguments=(*resident, "--rollout-backend", "cuda-resident"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("SIM_ROLLOUT_BACKEND=cuda-resident", result.stdout)
+                self.assertIn("--trainer-options", result.stdout)
+        incompatible = ("--trainer", "ppo")
+        forced = self.launch(extra_arguments=(*incompatible, "--rollout-backend", "cuda-resident"))
+        self.assertNotEqual(forced.returncode, 0)
+        self.assertIn("sample_style", forced.stdout + forced.stderr)
+        automatic = self.launch(extra_arguments=(*incompatible, "--rollout-backend", "auto"))
+        self.assertEqual(automatic.returncode, 0, automatic.stderr)
+        self.assertIn("Auto will use host", automatic.stdout)
+
+    def test_registered_trainer_accepts_initialization_checkpoint(self):
+        checkpoint = self.root / "prior.pt"
+        checkpoint.write_bytes(b"snapshot")
+        result = self.launch(initialize=checkpoint, extra_arguments=("--trainer", "ppo"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = next(shlex.split(line) for line in result.stdout.splitlines()
+                       if line.lstrip().startswith("sbatch --parsable"))
+        export = next(arg for arg in command if arg.startswith("--export="))
+        self.assertIn(f"SIM_INITIALIZE={checkpoint}", export)
 
     def test_local_dry_run_exports_stage_checkpoint_and_cadence(self):
         checkpoint = self.root / "prior-run" / "snapshots" / "aim-1.pt"
@@ -556,9 +1392,12 @@ print(f"{12345 + count};test-cluster")
         self.assertEqual(settings["SIM_PROFILE_EVERY"], "10")
 
     def test_resume_checkpoint_reaches_rosie_and_local_launchers(self):
+        import torch
+
         checkpoint = self.root / "prior-run" / "latest.pt"
         checkpoint.parent.mkdir(parents=True)
-        checkpoint.write_bytes(b"checkpoint")
+        torch.save({"format": "minecraft_sim_ppo", "version": 1,
+                    "metadata": {"hidden_dim": 512}}, checkpoint)
         rosie = self.launch(resume=checkpoint, profile_every=25)
         self.assertEqual(rosie.returncode, 0, rosie.stderr)
         command = next(shlex.split(line) for line in rosie.stdout.splitlines()
@@ -622,13 +1461,16 @@ print(f"{12345 + count};test-cluster")
                 if phase == 0 and b"GPU preset [" in captured:
                     os.write(primary, b"\n")
                     phase = 1
-                if phase == 1 and b"Plan number [" in captured:
+                if phase == 1 and b"Choose a training plan" in captured:
                     os.write(primary, b"\n")
                     phase = 2
                 if phase == 2 and b"Rosie Training Submission" in captured:
+                    import torch
                     checkpoint = self.root / "prior run" / "latest.pt"
                     checkpoint.parent.mkdir(parents=True)
-                    checkpoint.write_bytes(b"checkpoint")
+                    torch.save({"research": {"world_count": 2048, "rollout_steps": 128,
+                                              "rollout_backend": "cuda-resident"},
+                                "metadata": {"hidden_dim": 512}}, checkpoint)
                     entropy = ORDER.index("ENT_COEF")
                     profile = ORDER.index("PROFILE_EVERY")
                     resume = ORDER.index("RESUME")
@@ -640,6 +1482,9 @@ print(f"{12345 + count};test-cluster")
                     keys += "\x1b[B" * (len(ORDER) - resume) + "\r"
                     os.write(primary, keys.encode())
                     phase = 3
+                if phase == 3 and b"Submit 1 job(s)? (y/n)" in captured:
+                    os.write(primary, b"y\n")
+                    phase = 4
             self.assertEqual(process.wait(timeout=2), 0, captured.decode(errors="replace"))
         finally:
             if process.poll() is None:
@@ -649,21 +1494,134 @@ print(f"{12345 + count};test-cluster")
         submission = json.loads(self.log.read_text())
         self.assertIn("--job-name=arrow-submit", submission["arguments"])
         export = next(value for value in submission["arguments"] if value.startswith("--export="))
+        self.assertIn("SIM_ROLLOUT_BACKEND=cuda-resident", export)
         self.assertIn("SIM_ENT_COEF=0.025", export)
         self.assertIn("SIM_PROFILE_EVERY=10", export)
         self.assertIn("SIM_SAVE_EVERY=250", export)
         self.assertIn(f"SIM_RESUME={self.root}/prior run/latest.pt", export)
         self.assertEqual(len(self.history.read_text().splitlines()), 1)
 
+    def test_interactive_plan_search_and_stage_defaults_reach_dry_run(self):
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+        import time
+        from simulator.training.submit_form import ORDER
+        checkpoint = self.root / "seed checkpoint.pt"
+        checkpoint.write_bytes(b"checkpoint")
+        (self.root / "simulator/setups/curricula/bad-plan.json").write_text("{broken")
+        primary, secondary = pty.openpty()
+        fcntl.ioctl(secondary, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        environment = {**os.environ, "PATH": str(self.tools) + os.pathsep + os.environ["PATH"],
+                       "PYTHONPATH": str(Path(__file__).resolve().parents[2]), "TERM": "xterm-256color",
+                       "PROMPT_TOOLKIT_NO_CPR": "1", "SUBMIT_TEST_LOG": str(self.log),
+                       "SUBMIT_TEST_HISTORY": str(self.history)}
+        process = subprocess.Popen(["bash", str(self.script), "--dry-run", "--initialize", str(checkpoint),
+                                    "--start-stage", "stage-2"], stdin=secondary, stdout=secondary, stderr=secondary,
+                                   cwd=self.temporary.name, env=environment)
+        os.close(secondary)
+        captured = b""
+        phase = 0
+        picker_start = 0
+        deadline = time.monotonic() + 30
+        try:
+            while process.poll() is None and time.monotonic() < deadline:
+                if not select.select([primary], [], [], 1)[0]:
+                    continue
+                try:
+                    captured += os.read(primary, 65536)
+                except OSError:
+                    break
+                if phase == 0 and b"GPU preset [" in captured:
+                    os.write(primary, b"\n")
+                    phase = 1
+                if phase == 1 and b"Choose a training plan" in captured:
+                    os.write(primary, b"bad-plan\n")
+                    phase = 2
+                if phase == 2 and b"Choose another plan? (y/n)" in captured:
+                    picker_start = len(captured)
+                    os.write(primary, b"y\n")
+                    phase = 3
+                if phase == 3 and b"Choose a training plan" in captured[picker_start:]:
+                    os.write(primary, b"shield-axe\n")
+                    phase = 4
+                if phase == 4 and b"Rosie Training Submission" in captured:
+                    os.write(primary, ("\x1b[B" * len(ORDER) + "\r").encode())
+                    phase = 5
+            self.assertEqual(process.wait(timeout=2), 0, captured.decode(errors="replace"))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(primary)
+        output = captured.decode(errors="replace")
+        self.assertIn("Selected training plan validation failed", output)
+        for expected in ("SIM_ROLLOUT_BACKEND=cuda-resident", "SIM_ENVS=2048", "SIM_UPDATES=1700",
+                         "SIM_START_STAGE=stage-2", "Dry run: nothing submitted"):
+            self.assertIn(expected, output)
+        self.assertFalse(self.log.exists())
+
     def test_enter_defaults_use_h100_and_current_plan_budget(self):
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
         for expected in ("--partition=dgxh100", "--gres=gpu:h100:1", "MCSIM_CUDA_ARCHITECTURES=90",
+                         "SIM_ROLLOUT_BACKEND=host",
                          "SIM_ENVS=8192", "SIM_UPDATES=2000", "SIM_ROLLOUT_STEPS=128",
                          "SIM_HIDDEN_DIM=512", "SIM_EPOCHS=2", "SIM_MINIBATCH_SIZE=16384",
-                         "SIM_LR=0.0003", "Validated 1 plan(s); 0 failed", "Dry run: nothing submitted"):
+                         "SIM_LR=0.0003", "SIM_REPLAY_EVERY=50000", "Validated 1 plan(s); 0 failed",
+                         "Dry run: nothing submitted"):
             self.assertIn(expected, result.stdout)
         self.assertFalse(self.log.exists())
+
+    def test_bridge_replay_defaults_to_zero_in_both_line_modes(self):
+        self.make_bridge_plan()
+        for local, line_mode in ((False, False), (False, True), (True, True)):
+            with self.subTest(local=local, line_mode=line_mode):
+                result = self.launch(local=local, line_mode=line_mode,
+                                     SIM_REPLAY_EVERY="99", SIM_REPLAY_EVERY_UPDATES="99")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Replay interval in completed episodes (0 disables) [0]", result.stderr)
+                self.assertIn("SIM_REPLAY_EVERY=0", result.stdout)
+                self.assertNotIn("SIM_REPLAY_EVERY=99", result.stdout)
+                self.assertFalse(self.log.exists())
+
+    def test_duel_replay_interval_and_sweep_remain_available(self):
+        result = self.launch([""] * 14 + ["123", ""])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SIM_REPLAY_EVERY=123", result.stdout)
+        result = self.launch(self.sweep_answers(14, ["0", "123"]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SIM_REPLAY_EVERY=0", result.stdout)
+        self.assertIn("SIM_REPLAY_EVERY=123", result.stdout)
+        self.assertFalse(self.log.exists())
+
+    def test_bridge_replay_interval_and_sweep_remain_available(self):
+        self.make_bridge_plan()
+        for local, shared_gpu, values in ((False, False, ["5"]), (True, False, ["5"]),
+                                          (False, False, ["0", "5"]), (False, True, ["0", "5"])):
+            with self.subTest(local=local, shared_gpu=shared_gpu, values=values):
+                if len(values) == 1:
+                    answers = [""] * (10 if local else 14) + values + [""] * 2 + ["y"]
+                else:
+                    answers = self.sweep_answers(14, values)
+                result = self.launch(answers, dry_run=True, local=local, shared_gpu=shared_gpu, line_mode=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Shared-GPU sweep: replay_every, 2 trials" if shared_gpu
+                              else "SIM_REPLAY_EVERY=5", result.stdout)
+                self.assertFalse(self.log.exists())
+
+    def test_explicit_replay_flags_remain_unsupported(self):
+        for bridge in (False, True):
+            if bridge:
+                self.make_bridge_plan()
+            for flag in ("--replay-every", "--replay-every-updates"):
+                with self.subTest(bridge=bridge, flag=flag):
+                    result = self.launch(extra_arguments=(flag, "1"), dry_run=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Unknown option: " + flag, result.stderr)
+                    self.assertFalse(self.log.exists())
 
     def test_stage_start_initialization_and_checkpoint_cadence_reach_dry_run(self):
         checkpoint = self.root / "prior-run" / "latest.pt"
@@ -858,7 +1816,8 @@ print(f"{12345 + count};test-cluster")
         submission = json.loads(self.log.read_text())
         self.assertEqual(submission["cwd"], str(self.root))
         self.assertEqual(submission["inherited"], [])
-        self.assertEqual(submission["arguments"][-1], "rosie/train.sbatch")
+        self.assertIn("rosie/train.sbatch", submission["arguments"])
+        self.assertIn("--resolved-options", submission["arguments"])
         self.assertIn("--partition=dgxh100", submission["arguments"])
         self.assertTrue((self.root / "rosie/logs").is_dir())
         self.assertIn("Submitted job 12345", result.stdout)
@@ -1066,6 +2025,7 @@ class LocalRunnerTests(unittest.TestCase):
                 "PATH": str(tools) + os.pathsep + os.environ["PATH"],
                 "LOCAL_TRAIN_ARGS": str(arguments_file),
                 "SIM_PLAN": str(plan),
+                "SIM_ROLLOUT_BACKEND": "auto",
                 "SIM_GAMMA": "0.9",
                 "SIM_GAE_LAMBDA": "0.8",
                 "SIM_CLIP_EPS": "0.1",
@@ -1073,10 +2033,16 @@ class LocalRunnerTests(unittest.TestCase):
                 "SIM_ENT_COEF": "0.025",
                 "SIM_MAX_GRAD_NORM": "1",
             }
-            result = subprocess.run(["bash", str(runner)], cwd=temporary, env=environment,
+            flags = ["--resolved-options", str(root / "options, with spaces.json"),
+                     "--trusted-model-module", "trusted.model", "--trusted-trainer-module", "trusted.trainer",
+                     "--trainer", "custom", "--trainer-version", "1", "--trainer-options", '{"label":"a,b"}']
+            result = subprocess.run(["bash", str(runner), *flags], cwd=temporary, env=environment,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             arguments = json.loads(arguments_file.read_text())
+            for flag, value in zip(flags[::2], flags[1::2]):
+                self.assertEqual(arguments[arguments.index(flag) + 1], value)
+            self.assertEqual(arguments[arguments.index("--rollout-backend") + 1], "auto")
             for flag, value in (("--gamma", "0.9"), ("--gae-lambda", "0.8"), ("--clip-eps", "0.1"),
                                 ("--vf-coef", "0.25"), ("--ent-coef", "0.025"), ("--max-grad-norm", "1")):
                 self.assertEqual(arguments[arguments.index(flag) + 1], value)
@@ -1112,6 +2078,42 @@ class DashboardConnectLocalTests(unittest.TestCase):
             self.assertIn(str(root / "simulator/training/runs"), arguments)
             self.assertEqual(arguments[-2:], ["--port", "0"])
             self.assertNotIn("ssh", arguments)
+            environment["ROSIE_PROJECT_DIR"] = "/remote/project"
+            explicit = subprocess.run(["bash", str(root / "rosie/dashboard-connect.sh"), "--local"],
+                                      cwd=temporary, env=environment, capture_output=True, text=True, timeout=10)
+            self.assertEqual(explicit.returncode, 0, explicit.stderr)
+            self.assertIn("Starting the dashboard from this local checkout", explicit.stdout)
+
+    def test_remote_mode_requires_checkout_or_job_on_local_host(self):
+        script = Path(__file__).resolve().parents[2] / "rosie/dashboard-connect.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            hostname = Path(temporary) / "hostname"
+            hostname.write_text("#!/usr/bin/env bash\nprintf 'local-wsl\\n'\n")
+            hostname.chmod(0o700)
+            environment = {**os.environ, "PATH": temporary + os.pathsep + os.environ["PATH"],
+                           "ROSIE_SSH_JUMP": "", "ROSIE_PROJECT_DIR": "", "ROSIE_JOB_ID": ""}
+            result = subprocess.run(["bash", str(script), "--remote"], env=environment,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ROSIE_PROJECT_DIR", result.stderr)
+            self.assertNotIn("Starting the dashboard from this local checkout", result.stdout)
+
+    def test_remote_mode_uses_ssh_with_explicit_checkout(self):
+        script = Path(__file__).resolve().parents[2] / "rosie/dashboard-connect.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, body in (("hostname", "printf 'local-wsl\\n'"),
+                               ("ssh", "printf 'SSH_SELECTED\\n' >&2; exit 1")):
+                tool = Path(temporary) / name
+                tool.write_text("#!/usr/bin/env bash\n" + body + "\n")
+                tool.chmod(0o700)
+            environment = {**os.environ, "PATH": temporary + os.pathsep + os.environ["PATH"],
+                           "ROSIE_SSH_JUMP": "2", "ROSIE_SSH_USER": "student",
+                           "ROSIE_PROJECT_DIR": "/remote/project", "ROSIE_JOB_ID": ""}
+            result = subprocess.run(["bash", str(script), "--remote"], env=environment,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SSH_SELECTED", result.stderr)
+            self.assertNotIn("Starting the dashboard from this local checkout", result.stdout)
 
 
 @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Requires a POSIX shell")
@@ -1379,8 +2381,66 @@ class RosieTests(unittest.TestCase):
         command = build_command()
         self.assertIn("--onefile", command)
         self.assertTrue(any(str(ROOT / "contracts/policy_catalogue.json") in item for item in command))
+        self.assertTrue(any(str(ROOT / "contracts/bridge_observation_descriptors.json") in item for item in command))
         self.assertTrue(any(str(ROOT / "simulator/training/reward_weights.json") in item for item in command))
         self.assertRegex(platform_name(), r"^(windows|linux|macos)-(x86_64|arm64)$")
+
+    def test_structured_bridge_sync_indexes_checkpoint_and_snapshot(self):
+        import torch
+        from backend.fast_rl_model import BridgeActorCritic
+        from simulator.training.contract import bridge_observation_descriptor, from_legacy
+        from simulator.training.environment import ROOT, SCHEMA
+
+        contract = from_legacy(SCHEMA)
+        descriptor = bridge_observation_descriptor(2)
+        scenario = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text())
+        scenario["experimental_bridge"] = {
+            "mode": {"name": "bridge", "version": 1},
+            "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                      {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+            "void_y": -2,
+            "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                      "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+            "task_rewards": {"score": 2.0, "win": 5.0, "loss": -3.0},
+        }
+        saved = {"format": "minecraft_sim_ppo", "version": 1, "update": 42,
+                 "metadata": {"schema": contract, "contract": contract, "hidden_dim": 8, "max_ticks": 300,
+                              "players_per_environment": 2, "learner": "opponent_pool", "scenario": scenario,
+                              "bridge_observation": descriptor},
+                 "model": BridgeActorCritic(contract["observation_dim"], descriptor, 8,
+                          dict(zip(contract["action_names"], contract["action_sizes"]))).state_dict()}
+        torch.save(saved, self.run / "latest.pt")
+        (self.run / "snapshots").mkdir()
+        torch.save({**saved, "update": 21}, self.run / "snapshots/bridge.pt")
+        self.rosie.sync("rosie-123", self.rosie.manifest("rosie-123"))
+        library = json.loads((self.rosie.cache / "library.json").read_text())
+        self.assertEqual([entry["update"] for entry in library["policies"]], [42, 21])
+        self.assertTrue(all(entry["protocol"] == 2 for entry in library["policies"]))
+        self.assertEqual(library["environments"][0]["environment"]["experimental_bridge"], scenario["experimental_bridge"])
+
+        output = io.StringIO()
+        with patch.object(Rosie, "ssh_command", side_effect=self.local_command), \
+                patch("http.server.ThreadingHTTPServer.serve_forever"), contextlib.redirect_stdout(output):
+            self.assertEqual(main(["duel", "--run", "rosie-123", "--minecraft-directory", str(self.game), "--json"]), 0)
+        event = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual((event["event"], event["protocol"]), ("policy", 2))
+
+        checkpoint = self.rosie.cache / "rosie-123/snapshots/bridge.pt"
+        output = io.StringIO()
+        with patch("http.server.ThreadingHTTPServer.serve_forever"), contextlib.redirect_stdout(output):
+            self.assertEqual(main(["local-bridge-duel", "--checkpoint", str(checkpoint),
+                                   "--opponent-checkpoint", str(self.rosie.cache / "rosie-123/latest.pt"),
+                                   "--minecraft-directory", str(self.game), "--json"]), 0)
+        event = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual((event["event"], event["protocol"]), ("policy", 2))
+
+        output = io.StringIO()
+        checkpoint = self.rosie.cache / "rosie-123/snapshots/bridge.pt"
+        with patch("http.server.ThreadingHTTPServer.serve_forever"), contextlib.redirect_stdout(output):
+            self.assertEqual(main(["local-bridge", "--checkpoint", str(checkpoint),
+                                   "--minecraft-directory", str(self.game), "--json"]), 0)
+        event = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual((event["event"], event["protocol"]), ("policy", 2))
 
     def test_named_snapshot_sync_and_persistent_local_library(self):
         import torch
@@ -1570,6 +2630,15 @@ class RosieTests(unittest.TestCase):
         self.assertEqual(json.loads(base64.b64decode(payload))["token"], observed[0]["token"])
         self.assertFalse(session_path(self.game).exists())
 
+    def test_terminal_connect_reports_inaccessible_runs_before_saving_session(self):
+        with patch("sys.stdin.isatty", return_value=True), patch("simulator.training.rosie.secrets.randbelow", return_value=10000), \
+                patch("simulator.training.rosie.session_response", side_effect=[contextlib.nullcontext(), RuntimeError("missing path")]), \
+                patch("simulator.training.rosie.subprocess.Popen") as spawn, contextlib.redirect_stdout(io.StringIO()):
+            spawn.return_value.stdout.readline.return_value = b'{"ready":true,"port":30000}\n'
+            with self.assertRaisesRegex(RuntimeError, "configured Rosie runs directory"):
+                connect_terminal(self.game)
+        self.assertFalse(session_path(self.game).exists())
+
     def test_launcher_reuses_existing_terminal_connection(self):
         descriptor = {"port": 12345, "token": "test-token",
                       "connection_id": connection_id(self.rosie.configuration)}
@@ -1669,6 +2738,14 @@ class RosieTests(unittest.TestCase):
         with patch("sys.executable", str(interpreter)):
             path = configure(self.game, "rosie-test", "student", str(self.remote))
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["python"], str(interpreter))
+
+    def test_setup_requires_explicit_remote_runs_directory(self):
+        with self.assertRaisesRegex(ValueError, "remote runs directory"):
+            configure(self.game, "rosie-test", "student", None)
+        with contextlib.redirect_stdout(io.StringIO()) as errors:
+            self.assertEqual(main(["setup", "--minecraft-directory", str(self.game),
+                                   "--host", "rosie-test", "--user", "student"]), 1)
+        self.assertIn("--runs-directory", errors.getvalue())
 
     def test_ntfs_timestamp_precision_reuses_cache(self):
         timestamp = 1700000000123456789

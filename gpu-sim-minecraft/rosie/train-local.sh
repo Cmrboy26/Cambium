@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+HANDOFF_ARGS=()
+while (( $# )); do
+    case "$1" in
+        --resolved-options|--trusted-model-module|--trusted-trainer-module|--trainer|--trainer-version|--trainer-options)
+            if (( $# < 2 )); then echo "ERROR: Missing value after $1." >&2; exit 1; fi
+            HANDOFF_ARGS+=("$1" "$2")
+            shift 2 ;;
+        *) echo "ERROR: Unsupported launcher argument: $1" >&2; exit 1 ;;
+    esac
+done
+
 SIM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CUDA_ARCHITECTURES="${MCSIM_CUDA_ARCHITECTURES:-86}"
 BUILD_DIR="${SIM_BUILD_DIR:-$SIM_ROOT/simulator/build-local-cuda-$CUDA_ARCHITECTURES}"
@@ -20,6 +31,7 @@ SIM_ENT_COEF="${SIM_ENT_COEF:-}"
 SIM_MAX_GRAD_NORM="${SIM_MAX_GRAD_NORM:-}"
 SIM_THREADS="${SIM_THREADS:-4}"
 SIM_PROFILE_EVERY="${SIM_PROFILE_EVERY:-0}"
+SIM_ROLLOUT_BACKEND="${SIM_ROLLOUT_BACKEND:-host}"
 SIM_SAVE_EVERY="${SIM_SAVE_EVERY:-10}"
 SIM_PLAN="${SIM_PLAN:-}"
 SIM_REPLAY_EVERY="${SIM_REPLAY_EVERY:-0}"
@@ -48,6 +60,10 @@ if [[ -n "$SIM_RESUME" && -n "$SIM_INITIALIZE" ]]; then
 fi
 if [[ -n "$SIM_START_STAGE" && -n "$SIM_RESUME" ]]; then
     echo "ERROR: SIM_START_STAGE is for new runs and cannot be combined with SIM_RESUME."
+    exit 1
+fi
+if [[ "$SIM_ROLLOUT_BACKEND" != host && "$SIM_ROLLOUT_BACKEND" != cuda-resident && "$SIM_ROLLOUT_BACKEND" != auto ]]; then
+    echo "ERROR: SIM_ROLLOUT_BACKEND must be host, cuda-resident, or auto."
     exit 1
 fi
 for checkpoint in "$SIM_RESUME" "$SIM_INITIALIZE"; do
@@ -124,12 +140,14 @@ exec {BUILD_LOCK_FD}>&-
 
 TRAIN_ARGS=(
     --device cuda
+    --rollout-backend "$SIM_ROLLOUT_BACKEND"
     --updates "$SIM_UPDATES"
     --threads "$SIM_THREADS"
     --profile-every "$SIM_PROFILE_EVERY"
     --save-every "$SIM_SAVE_EVERY"
     --library "$LIBRARY"
     --output "$SIM_OUTPUT"
+    "${HANDOFF_ARGS[@]}"
 )
 if [[ -n "$SIM_ENVS" ]]; then TRAIN_ARGS+=(--envs "$SIM_ENVS"); fi
 if [[ -n "$SIM_ROLLOUT_STEPS" ]]; then TRAIN_ARGS+=(--rollout-steps "$SIM_ROLLOUT_STEPS"); fi

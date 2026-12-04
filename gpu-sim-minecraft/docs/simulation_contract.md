@@ -32,6 +32,29 @@ references or execute curriculum schedules. Replays additionally carry semantic
 controls and resulting state, so playback needs neither weights nor source files.
 See the [training-plan reference](../simulator/training/AGENTS.md#research-training-plans).
 
+Concrete arenas allow dimensions 1..128, at most 262144 cells and 256 ordered
+fills. The compiler, native scene loader and live/replay adapter independently
+apply `MCSIM_TERRAIN_BUDGET_BYTES` before allocating terrain; set it in every
+process that consumes the scenario. The default is 512 MiB. The portable scene
+check reserves nine bytes per cell, and native mutable/CUDA paths additionally
+check their terrain payloads. This budget is not a total-memory limit. See
+[native terrain budgeting](../simulator/AGENTS.md#json-environments) for
+accounting, limitations and live-world requirements.
+
+The experimental [static Bridge environment](../simulator/setups/environments/bridge/static-lane.json)
+adds a `bridge` configuration to environment version 2. Its resolved scenario
+keeps Bridge rules outside the native concrete scene. Host-staged research
+supports one fixed arena per stage, fixed spawns and loadouts, scalar observations and
+an optional local voxel/match-state model, stationary or fixed-lane scripted
+opponents and self-play, with explicit score/win/loss task rewards. Fixed-scenario
+evaluation and website replay are supported. Stages and evaluations may use
+different fixed arenas and Bridge rules. Generic combat/shaping weights in
+`task.rewards` may be replaced using `task_override.rewards` in stages and
+evaluations; `won_duel` and `win_speed` are not Bridge rewards. Sampling,
+`task_override.max_ticks`, resident collection, Fabric replay and live serving
+are not supported. See the
+[Bridge training reference](../simulator/training/AGENTS.md#experimental-bridge-batches).
+
 In the [example environment](../simulator/setups/environments/example/sword-duel.json),
 `players.shared` holds constant initialization and `players.overrides` contains
 only each actor's spawn differences. To add gear sampling, use `equipment`:

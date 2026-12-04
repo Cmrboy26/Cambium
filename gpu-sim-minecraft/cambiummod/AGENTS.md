@@ -60,6 +60,15 @@ the intended build before diagnosing stale installed JARs. Rebuild/reinstall
 after source/catalogue changes; restart Minecraft. No script deletes old JARs.
 
 `PolicyCatalogue.java` is generated from the root catalogue, not hand-maintained.
+`BridgeDescriptorRegistry.java` is generated from the shared Bridge observation
+registry by `python -B scripts/generate-contract.py`. Descriptor versions 1, 2,
+3 and 4 are explicitly mapped to live encoders; a registry entry alone does not
+enable live support. Preserve published descriptor fingerprints and add
+cross-language fixtures when changing this contract. The helper must bundle the
+same registry; rebuild it on the target OS before rebuilding the JAR. A Python
+`Unsupported Bridge observation/model descriptor` error can indicate an older
+helper or an incompatible checkpoint; the Java descriptor error indicates a
+failed live descriptor negotiation. Check both identities and the helper log.
 `ObservationEncoder` owns pure base normalization; `LivePolicy` owns Minecraft
 state extraction, equipment features and HTTP negotiation. The service catalogue
 hash is checked when supplied; older descriptor-compatible services may omit it.
@@ -104,6 +113,16 @@ resolved policy descriptor. It does not parse split experiment authoring
 references, distributions, or training plans. Compiled loadouts have nine
 physical hotbar slots; repeated air is allowed, duplicate nonair is rejected.
 Historical concrete loadouts with fewer slots remain supported.
+Arena validation and live restoration use the per-process terrain budget described
+in the [scenario contract](../docs/simulation_contract.md#design). Large arenas
+still need loaded chunks and can take substantial time to build and restore.
+Bridge observers can edit the active arena while the match runs or is paused;
+edits survive match resets but the pre-session world is restored on stop. Edits
+become protected base terrain in the bots' voxel observations, with nonempty
+collision shapes approximated as full solid blocks. Block entities and fluids
+remain unsupported. Human Bridge placement uses the clicked location and range;
+bot placement retains the simulator's use cooldown. The Bridge HUD shows each
+fighter's arrow count or refill countdown; zero refill ticks disables refills.
 
 Optional `/info.experiment` deployment metadata supplies experiment name,
 stage name/index, environment and arena names, `controllers=shared_learner`,
@@ -268,10 +287,17 @@ saved IDs through those aliases, including IDs from older version-1 libraries.
 Genuinely different geometry, loadouts, duration or policy layouts remain
 separate and display their useful variant details; source labels disambiguate
 distinct setups with the same name. Re-indexing needs no library version bump.
-Sync preserves other runs and existing policy aliases.
-Library rows select runs; the bottom selector chooses Latest or a retained policy
-version. Local run and per-version display names are independent of remote IDs,
-paths and files; sync preserves both. Renaming is disabled while the helper runs.
+Sync preserves other runs and existing policy aliases. The environment selector
+offers all environments or a source run, then a family and a distinct variant;
+shared sources remain available under every contributing run.
+Library, Duel and Player group policies by run or favorites. Their checkpoint
+sliders order available versions by update, with snapshot and Latest identities
+kept distinct even when updates match. Arrow keys move one checkpoint at a time.
+`sim-rosie-cache/favorites.json` stores local checkpoint IDs independently of the
+rewritten library index. A favorite of Latest follows future syncs; a favorite
+of a named snapshot pins that snapshot. Local run and per-version display names
+are independent of remote IDs, paths and files; sync preserves both. Renaming is
+disabled while the helper runs.
 Cached checkpoints must exist inside
 the cache's real path; mismatched contracts are rejected before starting.
 Arena environment candidates must match the semantic contract hashes of both

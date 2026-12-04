@@ -46,7 +46,7 @@ jobs:
       - name: Native Regression And Contract Fixtures
         run: ctest --test-dir simulator/build --output-on-failure --no-tests=error
       - name: Training And Dashboard Regressions
-        run: python -B -m unittest simulator.training.test_training simulator.training.test_controllers simulator.training.test_experiments simulator.training.test_research simulator.training.test_deployment simulator.training.test_dashboard simulator.training.test_analyze_metrics simulator.training.test_rosie -v
+        run: python -B -m unittest simulator.training.test_training simulator.training.test_controllers simulator.training.test_experiments simulator.training.test_research simulator.training.test_deployment simulator.training.test_dashboard simulator.training.test_analyze_metrics simulator.training.test_rosie simulator.training.test_cuda_observation -v
       - name: Mod Checks And Shared Contract Fixtures
         run: |
           chmod +x cambiummod/gradlew
@@ -55,6 +55,10 @@ jobs:
         env:
           MCSIM_LIVE_JAVA_CHECK: '1'
         run: python -B -m unittest simulator.training.test_training.InferenceChecks.test_java_bridge -v
+      - name: Java Python Structured Bridge Versions
+        env:
+          MCSIM_LIVE_JAVA_CHECK: '1'
+        run: python -B -m unittest simulator.training.test_training.InferenceChecks.test_java_structured_bridge_versions -v
       - name: Package Mod
         run: ./cambiummod/gradlew -p cambiummod build --console=plain --no-daemon
       - uses: actions/upload-artifact@v7

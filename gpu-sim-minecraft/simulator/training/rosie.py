@@ -23,9 +23,20 @@ from textwrap import dedent
 
 
 CONFIG_NAME = "cambium-rosie.json"
-DEFAULT_RUNS = "~/minecraftlol/Cambium/gpu-sim-minecraft/simulator/training/runs"
 MAX_FILE = 512 * 1024 * 1024
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\Z")
+
+
+def checkpoint_policy(checkpoint):
+    import torch
+    from simulator.training.serve import BridgePolicy, Policy
+
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    metadata = saved.get("metadata", {}) if isinstance(saved, dict) else {}
+    return (BridgePolicy(checkpoint) if isinstance(metadata, dict) and "bridge_observation" in metadata
+            else Policy(checkpoint))
+
+
 REMOTE_SCRIPT = r'''
 import base64, hashlib, json, pathlib, re, sys
 request = json.loads(base64.b64decode(sys.argv[1]))
@@ -310,6 +321,12 @@ def connect_terminal(game):
         session = {"port": local_port, "token": token, "connection_id": connection_id(configuration)}
         with session_response(session):
             pass
+        try:
+            with session_response(session, {"action": "runs"}):
+                pass
+        except RuntimeError as error:
+            raise RuntimeError("Cannot access the configured Rosie runs directory. Check the remote path, "
+                               "run training once to create it, and rerun setup if needed. " + str(error)) from error
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=descriptor.parent, delete=False) as target:
             temporary = Path(target.name)
             try:
@@ -381,6 +398,8 @@ def configure(game, host, user, runs_directory):
         raise ValueError("SSH host must be a hostname or an SSH config alias")
     if not user or user.startswith("-") or any(character.isspace() for character in user):
         raise ValueError("A valid Rosie SSH username is required")
+    if not isinstance(runs_directory, str) or not runs_directory.strip():
+        raise ValueError("A remote runs directory is required; specify --runs-directory")
     path = config_path(game)
     configuration = {"python": str(Path(sys.executable).absolute()),
                      "repository": str(Path(__file__).resolve().parents[2]),
@@ -635,8 +654,6 @@ class Rosie:
             raise
 
     def index_run(self, run, imported_name=None):
-        from simulator.training.serve import Policy
-
         path = self.cache / "library.json"
         previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"policies": [], "environments": []}
         aliases = {entry["id"]: entry["name"] for entry in previous["policies"]}
@@ -652,16 +669,18 @@ class Rosie:
         for checkpoint in checkpoints:
             if not checkpoint.is_file():
                 continue
-            policy = Policy(checkpoint)
+            policy = checkpoint_policy(checkpoint)
+            contract = policy.info["contract"]
             identity = run + ":" + checkpoint.relative_to(folder).as_posix()
             if imported_name is not None:
                 aliases[identity] = imported_name
             policies.append({"id": identity, "name": aliases.get(identity, run + " / " + checkpoint.stem),
                              "run": run, "path": str(checkpoint), "update": policy.info["update"],
                              "stage": policy.info.get("experiment", {}).get("stage", ""),
-                             "contract_hash": policy.info["contract_hash"], "policy": policy.contract})
+                             "contract_hash": policy.info["contract_hash"], "policy": contract,
+                             "protocol": policy.info["protocol"]})
             environments.append({"id": identity, "name": run + " / " + checkpoint.stem + " environment",
-                                 "run": run, "policy": policy.contract, "contract_hash": policy.info["contract_hash"],
+                                 "run": run, "policy": contract, "contract_hash": policy.info["contract_hash"],
                                  "environment": policy.info["environment"]})
         config = folder / "config.json"
         if config.is_file():
@@ -708,9 +727,10 @@ class Rosie:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("setup", "connect", "runs", "replays", "replay", "sync", "duel", "local", "local-policy", "import"))
+    parser.add_argument("action", choices=("setup", "connect", "runs", "replays", "replay", "sync", "duel", "local", "local-policy", "local-bridge", "local-bridge-duel", "import"))
     parser.add_argument("--duel", type=Path)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--opponent-checkpoint", type=Path)
     parser.add_argument("--minecraft-directory", required=True)
     parser.add_argument("--run", default="latest")
     parser.add_argument("--replay", default="latest")
@@ -718,7 +738,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=3)
     parser.add_argument("--host")
     parser.add_argument("--user")
-    parser.add_argument("--runs-directory", default=DEFAULT_RUNS)
+    parser.add_argument("--runs-directory")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--connect", dest="auto_connect", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -755,17 +775,26 @@ def main(argv=None):
             library = rosie.import_checkpoint(args.checkpoint)
             emit("imported", run=library["policies"][-1]["run"], name=args.checkpoint.stem)
             return 0
-        if args.action == "local-policy":
+        if args.action in ("local-policy", "local-bridge", "local-bridge-duel"):
             if args.checkpoint is None:
                 raise ValueError("Local policy requires --checkpoint <policy.pt>")
             emit("startup", phase="Importing PyTorch", seconds=time.monotonic() - started)
             import torch
-            from simulator.training.serve import Policy, make_server
+            from simulator.training.serve import BridgeDuelPolicy, Policy, make_server
 
             torch.set_num_threads(1)
             emit("startup", phase="Loading checkpoint", seconds=time.monotonic() - started)
-            with make_server(Policy(args.checkpoint), 0) as server:
-                emit("policy", run=args.checkpoint.stem, port=server.server_address[1], startup_seconds=time.monotonic() - started)
+            if args.action == "local-bridge-duel":
+                if args.opponent_checkpoint is None:
+                    raise ValueError("Bridge duel requires two checkpoints")
+                policy = BridgeDuelPolicy(args.checkpoint, args.opponent_checkpoint)
+            else:
+                policy = checkpoint_policy(args.checkpoint) if args.action == "local-bridge" else Policy(args.checkpoint)
+            if args.action in ("local-bridge", "local-bridge-duel") and policy.info["protocol"] != 2:
+                raise ValueError("Bridge launch requires a structured Bridge checkpoint")
+            with make_server(policy, 0) as server:
+                emit("policy", run=args.checkpoint.stem, port=server.server_address[1],
+                     protocol=policy.info["protocol"], startup_seconds=time.monotonic() - started)
                 server.serve_forever()
             return 0
         if args.action == "local":
@@ -809,12 +838,14 @@ def main(argv=None):
                 checkpoint = rosie.checkpoint(run, manifest)
                 emit("startup", phase="Importing PyTorch", seconds=time.monotonic() - started)
                 import torch
-                from simulator.training.serve import Policy, make_server
+                from simulator.training.serve import make_server
 
                 torch.set_num_threads(1)
                 emit("startup", phase="Loading checkpoint", seconds=time.monotonic() - started)
-                with make_server(Policy(checkpoint), 0) as server:
-                    emit("policy", run=run, checkpoint=str(checkpoint), port=server.server_address[1], startup_seconds=time.monotonic() - started)
+                policy = checkpoint_policy(checkpoint)
+                with make_server(policy, 0) as server:
+                    emit("policy", run=run, checkpoint=str(checkpoint), port=server.server_address[1],
+                         protocol=policy.info["protocol"], startup_seconds=time.monotonic() - started)
                     server.serve_forever()
         return 0
     except ImportError as error:

@@ -8,7 +8,7 @@ Use a disposable test world.
 ## Installation
 
 Install JDK 25, Fabric Loader 0.19.5+ and matching Fabric API for Minecraft 26.3.
-Close Minecraft, then run from the repository root:
+Close Minecraft, then run from `gpu-sim-minecraft`:
 
 ```powershell
 $env:MCSIM_MINECRAFT_DIRECTORY = Read-Host 'Minecraft game folder (containing mods)'
@@ -30,16 +30,19 @@ Press **F8** or use `/simmenu` in a world. After the
 [one-time local Rosie setup](../rosie/README.md#local-replays-and-duels), the
 **Rosie** tab lists runs and syncs policies only, policies plus the latest replay,
 or all outputs, with transfer progress. **Library** groups policies by run, with
-a version selector and local-only run/policy display names. **Import** adds a
+a checkpoint slider, favorites, and local-only run/policy display names. **Import** adds a
 trusted compatible `.pt` checkpoint and its embedded environment without Rosie.
-In a private singleplayer world, **Duel** lets you choose an environment and independently select a policy or scripted
-controller for each fighter, set the round duration, then start. Synced setups
+In a private singleplayer world, **Duel** groups environments by source run and
+family, and lets you independently select a policy or scripted controller for
+each fighter, set the round duration, then start. Synced setups
 run locally while offline. **Stop match** keeps Python/PyTorch warm for the next
 launch; **Shutdown inference** releases it. **Live** also has pause/resume/reset
 and join/leave controls. The debug
 HUD places P1 left, P2 right and match status centrally, with health/charge/time
 bars and gear icons. Toggle it there or with `/simduel hud`, never the action bar.
-Selections and aliases persist in the game folder. Existing commands still work.
+Selections, favorites and aliases persist in the game folder. Favoriting a run's
+`Latest` follows its latest synced checkpoint; favorite a snapshot to pin it.
+Existing commands still work.
 
 ## Experimental Player Control
 
@@ -82,6 +85,35 @@ to match nondefault inference ports, e.g. `/simduel arena 8768`.
 Default inference is CPU at **127.0.0.1:8766**, including GPU-trained checkpoints.
 Restart the service to load newer weights. [Full commands and limits](AGENTS.md#live-policy-duels).
 
+### Experimental Bridge
+
+Bridge live play is wired in source but has not been validated in a Minecraft
+client. Use only a disposable private singleplayer world without containers or
+block entities in the arena. From the `gpu-sim-minecraft` directory, start the separate
+structured service with a trusted Bridge checkpoint:
+
+```bash
+python -m simulator.training.serve simulator/training/runs/BDuel4/snapshots/building-generated.pt --bridge-protocol
+```
+
+Use `/simduel bridge` (or `/simduel bridge 8766`) to build the checkpoint arena
+and start two bots. The Live tab also has a Bridge port and connect button.
+For synced Bridge checkpoints, open the Duel tab, select **Bridge**, and choose
+the checkpoint for each fighter independently. Fighter A supplies the arena,
+kits, and match rules; both checkpoints must use matching policy and Bridge
+observation layouts. Ordinary Arena and World modes use the scalar adapter.
+`/simduel join` and `/simduel join 2` take either seat; `/simduel leave` restores
+the participant and returns to bots. The usual pause, resume, reset, status and
+stop commands apply. Non-participants can place and break blocks in the arena,
+but cannot hit the fighters. Their edits persist across match resets and are
+restored when the session stops; block entities and fluids are unsupported.
+Joined participants fight and build under the match rules. The HUD shows each
+fighter's arrows and refill countdown. Bridge requires its checkpoint arena; existing-world mode
+does not accept its protocol. Inference is asynchronous, and repeated stale or
+failed requests pause the match. Normal cleanup restores the snapshotted arena
+and participant state, but crashes and external world side effects are not a
+backup or guaranteed recoverable.
+
 ## Rosie Outputs
 
 After [one-time local setup](../rosie/README.md#local-replays-and-duels), use
@@ -108,6 +140,26 @@ This exports a scripted duel. For learned-policy samples use training's
 `input` runs controls through vanilla mechanics; `absolute` displays recorded
 states. `analyze` writes comparison reports under the game's `sim-replays/analysis`.
 Share the summary JSON and detailed JSONL together. [Playback reference](AGENTS.md#simulation-playback).
+
+Bridge version-4 replays support absolute playback, including generated terrain,
+recorded block edits, scores and cage timing. Pickaxes and remaining block counts
+are visualized when kit metadata and recorded edits allow reconstruction; apple
+use is not reconstructed. Bridge input playback and analysis are unavailable.
+Bridge playback and the experimental live path have not yet been validated in an
+actual Minecraft client.
+
+### Later Bridge Client Validation
+
+Use an authorized disposable private world and keep a backup. Record the
+Minecraft, Fabric and JAR versions, JAR hash, checkpoint identity, observation
+descriptor and inference-service command; restart the client and service after
+installing before testing. In both fighter seats, check movement, aiming, melee,
+bow, block placement and mining, eating, death and respawn, scoring, cage release,
+match end, and reset. Compare the recorded terrain, scores, held items and
+block counts in absolute replay, including pause, restart and stop. Verify that
+normal cleanup restores the arena and participant state. Save the client and
+service logs and record mismatches or unsupported actions rather than treating
+headless tests or absolute playback as proof of in-game parity.
 
 ## Recording
 

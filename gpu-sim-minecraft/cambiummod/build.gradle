@@ -66,10 +66,18 @@ def replayAnalysisChecks = tasks.register('replayAnalysisChecks', JavaExec) {
 	systemProperty 'cambium.contractFixtures', file('../contracts/policy_fixtures.json').absolutePath
 	if (project.hasProperty('livePolicyPort')) args project.property('livePolicyPort')
 	if (project.hasProperty('replayFile')) args '--replay', project.property('replayFile')
+	if (project.hasProperty('bridgePolicyPort')) args '--bridge', project.property('bridgePolicyPort')
+}
+
+def bridgePickaxeChecks = tasks.register('bridgePickaxeChecks', JavaExec) {
+	dependsOn tasks.named('testClasses')
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'net.cambium.BridgePickaxeChecks'
 }
 
 tasks.named('check') {
 	dependsOn replayAnalysisChecks
+	dependsOn bridgePickaxeChecks
 }
 
 tasks.named('test') {

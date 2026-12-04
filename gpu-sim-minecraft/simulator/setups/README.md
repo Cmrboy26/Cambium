@@ -48,6 +48,21 @@ shared definitions directly at the category root, outside personal folders.
 The `example/` folders are starter templates, not a place for personal experiments.
 Copy their files into your folders, rename JSON `name` values and update references.
 
+## Checkpoint Prerequisites
+
+Some research plans use opponent checkpoints from previous runs, rather than
+bundled files. For example, the Bridge gated and generated progressive plans
+reference `BDuel2` and `BDuel3` under `simulator/training/runs`. Runs are not
+included in a fresh checkout. Obtain the intended trusted checkpoints from the
+experiment owner and place them at the referenced paths, or copy the plan and
+point it at compatible checkpoints of your own. The validator reads every named
+checkpoint, even when it is only used in a later stage. The wizard stops before
+submission if one is missing. Do not substitute checkpoints without checking
+their policy and experiment compatibility.
+Version-3 Bridge plans can explicitly adapt legacy version-2 checkpoint
+opponents; see the [training guide](../training/AGENTS.md#experimental-bridge-batches)
+for the restrictions and numerical differences.
+
 ## Choose The Right File
 
 | Folder / example | Owns | Format / version |
@@ -204,6 +219,7 @@ Opponent IDs such as `fighter` are names you choose; stages select a named mixtu
 | `type` | `controller` | Behavior / required fields |
 | --- | --- | --- |
 | `scripted` | `stationary_target` | Idle target; no `options` |
+| `scripted` | `bridge_fixed_lane` | Bridge runner following its initial north/south heading; options below |
 | `scripted` | `basic_melee` | Approaches, aims and attacks; optional settings below |
 | `scripted` | `random_walk` | Roams without attacking; `change_interval` (20 ticks), `wall_margin` (1.25 blocks), optional `sneak` (false); needs yaw and all eight world-ray observations |
 | `scripted` | `stationary_melee` | Aims and retaliates without moving; accepts attack/distance/shield/weapon options, not locomotion options |
@@ -216,6 +232,18 @@ Policy opponents accept `deterministic` (default `false`; `true` uses argmax).
 Frozen snapshots refresh every N global updates; ongoing episodes keep their assigned version.
 Custom scripted `package.module:factory` controllers execute trusted Python code.
 
+`bridge_fixed_lane` accepts `jump`, `sprint`, `sneak`, `place_blocks`, and
+`attack_nearby` booleans, all defaulting to false. Placement requires an explicit
+`block_slot` with blocks in both kits. The optional `attack_nearby` requires
+placement and an explicit, different `sword_slot` containing swords in both
+kits, plus unclipped scalar opponent-alive, relative-x/z, target-distance,
+target-yaw/pitch-error and own-weapon-slot observations. It stops moving and
+aims at a living opponent within four blocks, ahead and within 1.5 blocks of
+its lane, then swings at most once per 13 ticks when within three blocks and
+aimed. It returns to placement when the opponent leaves that area. This is a
+fixed-heading script, not position-aware navigation: it does not recover its
+center after knockback or navigate obstacles.
+
 | `basic_melee.options` | Default | Meaning |
 | --- | --- | --- |
 | `attack_interval` | `13` | Ticks between attack attempts |
@@ -227,6 +255,76 @@ Custom scripted `package.module:factory` controllers execute trusted Python code
 | `axe_slot`, `sword_slot` | Omitted | Enable weapon switching; supply both, distinct slots 0-8 |
 
 Shield/weapon options need matching policy observations/actions and actual loadouts.
+
+## Custom Models
+
+Model factories are trusted Python code. A plan or checkpoint can select a
+registered architecture, but cannot import one. Put your module on `PYTHONPATH`
+and explicitly pass `--trusted-model-module package.module` to every training,
+resume, or serving process that needs it. Never trust an unreviewed module.
+
+Add this optional field to a plan; omitting it preserves the legacy built-in
+scalar or Bridge model and old resolved-plan identity:
+
+```json
+"model": {"format": "minecraft_sim_model", "version": 1,
+					"name": "my_bridge", "model_version": 1, "options": {}}
+```
+
+A factory receives `observation_dim`, `bridge_observation`, `hidden_dim`,
+ordered `action_sizes`, and JSON `options` as keyword arguments. It returns a
+`torch.nn.Module` with ordered `action_names`; `forward` returns a dictionary of
+logits shaped `[batch, choices]` and a value tensor shaped `[batch]`. Structured
+Bridge models also expose `descriptor`, `observation_dim`, and `match_dim`, and
+receive `scalar` and `match` float32 tensors and a `voxels` uint8 tensor shaped
+`[batch, 5, 9, 9]`. The factory's initial CPU outputs are checked for shape,
+order, and finite values. For example, a module can register a wrapper around
+the built-in model before replacing the network with its own implementation:
+
+```python
+import torch
+from backend.fast_rl_model import BridgeActorCritic
+from simulator.training.models import register_model
+
+class MyBridge(torch.nn.Module):
+		def __init__(self, observation_dim, bridge_observation, hidden_dim, action_sizes):
+				super().__init__()
+				self.network = BridgeActorCritic(observation_dim, bridge_observation, hidden_dim, action_sizes)
+				self.descriptor = self.network.descriptor
+				self.observation_dim = self.network.observation_dim
+				self.match_dim = self.network.match_dim
+				self.action_names = self.network.action_names
+
+		def forward(self, inputs):
+				return self.network(inputs)
+
+def build(*, observation_dim, bridge_observation, hidden_dim, action_sizes, options):
+		if options:
+				raise ValueError("Unsupported model options")
+		return MyBridge(observation_dim, bridge_observation, hidden_dim, action_sizes)
+
+register_model("my_bridge", 1, build)
+```
+
+From the project root, a small CPU run and its experimental protocol-2 server
+can be started with:
+
+```sh
+python -m simulator.training.train --plan path/to/plan.json --device cpu --envs 2 \
+	--updates 1 --rollout-steps 2 --output path/to/run --trusted-model-module package.module
+python -m simulator.training.serve path/to/run/latest.pt --bridge-protocol \
+	--trusted-model-module package.module
+```
+
+Use the same explicit module flag for resume and for checkpoint opponents. The
+checkpoint records the architecture separately from the observation descriptor;
+initialization and resume reject mismatched architectures. GPU execution and a
+live Minecraft Bridge adapter still require their separate validation gates.
+
+For standalone duel checkpoint evaluation, pass the flag to the `run`
+subcommand as well. This evaluator does not support Bridge observations. The
+standalone PPO minibatch benchmark currently accepts only the built-in scalar
+architecture.
 
 ## Example Plan
 

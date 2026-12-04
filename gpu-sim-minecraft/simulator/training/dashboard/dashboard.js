@@ -2,6 +2,10 @@
 
 const element = (id) => document.getElementById(id);
 const colors = { green: "#18764f", blue: "#347aa2", red: "#b84242", amber: "#b27413", gray: "#6b746f" };
+const suitePalette = [colors.green, colors.blue, colors.red, colors.amber, "#746ca8", "#29898c", "#8f364c", "#7b8542",
+    "#4f6170", "#ab7256", "#148b61", "#c35191", "#5868b0", "#a84f27", "#568b9b", "#796329"];
+const suiteColors = new Map();
+const opponentColors = new Map();
 const rewardTypes = [
     ["doing_damage", "Damage dealt", colors.green], ["taking_damage", "Damage taken", colors.red],
     ["won_duel", "Win", colors.blue], ["death", "Death", "#8f364c"],
@@ -16,6 +20,13 @@ const rewardTypes = [
     ["pitch_control", "Pitch control", "#4f6170"], ["aim_hold", "Aim hold", "#ab7256"],
     ["extreme_pitch_penalty", "Extreme pitch", "#bc596c"],
 ];
+const rewardSeries = [
+    ...rewardTypes.map(([name, label, color]) => [(row) => row.reward_types?.[name], label, color]),
+    [row => row.bridge_reward_score, "Bridge score", colors.green],
+    [row => row.bridge_reward_opponent_score, "Bridge opponent score", colors.red],
+    [row => row.bridge_reward_toward, "Bridge toward objective", colors.blue],
+    [row => row.bridge_reward_away, "Bridge away from objective", colors.amber],
+];
 const definitions = [
     ["benchmark-win-chart", [["win_rate", "Benchmark win rate", colors.green]]],
     ["benchmark-return-chart", [["evaluation_reward", "Benchmark episode return", colors.blue]]],
@@ -26,15 +37,18 @@ const definitions = [
     ["training-return-chart", [["training_return", "Episode return", colors.green]]],
     ["training-length-chart", [["training_length", "All fights", colors.blue], ["training_win_length", "Wins", colors.green],
         ["training_loss_length", "Losses", colors.red]]],
+    ["opponent-win-chart", [["training_win_rate", "Win rate", colors.green]]],
+    ["opponent-return-chart", [["training_return", "Episode return", colors.blue]]],
+    ["opponent-length-chart", [["training_length", "Episode length", colors.amber]]],
     ["metric-chart", [["training_return", "Episode return", colors.blue]]],
     ["reward-chart", [["reward_mean", "Mean reward", colors.green]]],
     ["total-reward-chart", [["reward_total", "Total reward", colors.blue]]],
-    ["reward-types-chart", rewardTypes.map(([name, label, color]) => [(row) => row.reward_types?.[name], label, color])],
+    ["reward-types-chart", rewardSeries],
     ["policy-loss-chart", [["policy_loss", "Policy loss", colors.red]]],
     ["loss-chart", [["value_loss", "Value", colors.amber], ["loss", "Total", colors.blue]]],
     ["entropy-chart", [["entropy", "Entropy", colors.blue]]],
     ["throughput-chart", [["player_transitions_per_second", "Transitions / second", colors.green]]],
-    ["duels-chart", [["terminated_duels", "Terminated", colors.blue], ["timeouts", "Timeouts", colors.amber]]],
+    ["duels-chart", [[row => row.terminated_matches ?? row.terminated_duels, "Terminated", colors.blue], ["timeouts", "External timeouts", colors.amber]]],
     ["duration-chart", [["collection_seconds", "Collection", colors.gray], ["update_seconds", "Optimization", colors.red],
         ["evaluation_seconds", "Evaluation", colors.amber], ["replay_seconds", "Replay", colors.green]]],
 ];
@@ -53,6 +67,13 @@ let runEntries = [];
 let runPreferences = {};
 let preferenceError = "";
 let labelRun = null;
+let labelRevision = null;
+let labelSaving = false;
+const runGroups = new Map();
+const groupDrafts = new Map();
+const groupErrors = new Map();
+const groupSaving = new Set();
+let importingLabels = false;
 let activePage = "overview";
 const runPreferenceKey = "cambium.run-labels.v1";
 let displayedRun = "";
@@ -106,8 +127,9 @@ function setTheme(theme) {
         for (const [id, series] of definitions) {
             const chart = charts.get(id);
             if (!chart) continue;
-            series.forEach(([, , color], index) => {
-                chart.data.datasets[index].borderColor = chart.data.datasets[index].backgroundColor = themeColor(color);
+            chart.data.datasets.forEach((dataset, index) => {
+                const color = dataset.baseColor ?? series[index]?.[2];
+                if (color) dataset.borderColor = dataset.backgroundColor = themeColor(color);
             });
             updateChartTheme(chart);
         }
@@ -141,20 +163,63 @@ function trainingSummary(row, opponent = selectedOpponent) {
     return opponent ? source.training_opponents?.[opponent] ?? {} : source;
 }
 
+const opponentMetricFields = ["training_win_rate", "training_loss_rate", "training_timeout_rate",
+    "training_draw_rate", "training_return", "training_length"];
+
+function aggregateOpponents(rows) {
+    const opponents = new Map();
+    let incompleteUpdates = 0;
+    for (const row of rows) {
+        const rollout = row.training_rollout;
+        if (!rollout || rollout.source === "recovered_rewards" || !rollout.training_opponents) {
+            incompleteUpdates++;
+            continue;
+        }
+        let recordedEpisodes = 0;
+        let incomplete = false;
+        for (const [name, summary] of Object.entries(rollout.training_opponents)) {
+            const count = summary.training_episodes;
+            if (!Number.isFinite(count) || count < 0) {
+            incomplete = true;
+                continue;
+            }
+            recordedEpisodes += count;
+            if (!count) continue;
+            if (!opponents.has(name)) opponents.set(name, {episodes: 0, sums: {}, missing: new Set()});
+            const result = opponents.get(name);
+            result.episodes += count;
+            for (const field of opponentMetricFields) {
+                if (Number.isFinite(summary[field])) result.sums[field] = (result.sums[field] ?? 0) + summary[field] * count;
+                else {
+                    result.missing.add(field);
+                    incomplete = true;
+                }
+            }
+        }
+        if (!Number.isFinite(rollout.training_episodes) || rollout.training_episodes !== recordedEpisodes) incomplete = true;
+        if (incomplete) incompleteUpdates++;
+    }
+    return {opponents: [...opponents].sort(([left], [right]) => left.localeCompare(right)).map(([name, result]) => ({
+        name, episodes: result.episodes, ...Object.fromEntries(opponentMetricFields.map(field =>
+            [field, result.missing.has(field) ? null : result.sums[field] / result.episodes])),
+    })), incompleteUpdates};
+}
+
 function renderPerformanceMode() {
     for (const id of ["benchmark-performance", "benchmark-summary-win", "benchmark-summary-return", "benchmark-suite-control"]) {
         element(id).hidden = performanceMode !== "benchmark";
     }
-    for (const id of ["training-performance", "training-summary-win", "training-summary-return", "training-opponent-control",
-        "reward-diagnostics"]) {
+    for (const id of ["training-performance", "training-opponent-control", "reward-diagnostics"]) {
         element(id).hidden = performanceMode !== "training";
     }
+    for (const id of ["training-summary-win", "training-summary-return"]) element(id).hidden = performanceMode === "benchmark";
+    element("opponent-performance").hidden = performanceMode !== "opponents";
     for (const input of document.querySelectorAll('input[name="performance-mode"]')) input.checked = input.value === performanceMode;
 }
 
-function metricValue(row, metric) {
+function metricValue(row, metric, suite = selectedSuite) {
     const entry = metricCatalog[metric] ?? {};
-    const source = entry.scope === "evaluation" ? row.evaluations?.[selectedSuite]
+    const source = entry.scope === "evaluation" ? row.evaluations?.[suite]
         : entry.scope === "episode" ? trainingSummary(row) : row;
     let value = source?.[entry.field ?? metric];
     if (!Number.isFinite(value) && metric === "training_loss_or_draw_rate"
@@ -268,7 +333,7 @@ function updateWindowRange(bound, rawValue) {
     redrawCharts();
 }
 
-function metricPoints(key, derivative = false) {
+function metricPoints(key, derivative = false, suite = selectedSuite) {
     const rows = chartRows();
     const updates = new Map(rows.map(row => [row.update, row]));
     const seen = new Set();
@@ -282,7 +347,7 @@ function metricPoints(key, derivative = false) {
     for (const row of rows) {
         let anchor = row;
         if (entry?.scope === "evaluation") {
-            const snapshot = row.evaluations?.[selectedSuite]?.snapshot_update;
+            const snapshot = row.evaluations?.[suite]?.snapshot_update;
             if (!Number.isFinite(snapshot) || seen.has(snapshot) || !updates.has(snapshot)) continue;
             seen.add(snapshot);
             anchor = updates.get(snapshot);
@@ -290,7 +355,7 @@ function metricPoints(key, derivative = false) {
         const stage = anchor.stage_index ?? anchor.stage;
         if (entry?.scope !== "evaluation" && stage !== previousStage) previous = previousPoint = null;
         previousStage = stage;
-        const value = typeof key === "function" ? key(row) : metricValue(row, key);
+        const value = typeof key === "function" ? key(row) : metricValue(row, key, suite);
         const x = anchor[chartAxis];
         let y = null;
         if (Number.isFinite(value) && Number.isFinite(x)) {
@@ -344,26 +409,30 @@ function selectOptions(id, entries, preferred = "") {
 function renderPerformance() {
     renderPerformanceMode();
     const suiteNames = [...new Set(records.flatMap(row => Object.keys(row.evaluations ?? {})))].sort();
-    selectedSuite = selectOptions("benchmark-suite", suiteNames.length ? suiteNames.map(name => [name, name])
-        : [["", "No evaluations yet"]], "combined_benchmark");
+    selectedSuite = selectOptions("benchmark-suite", suiteNames.length ? [["", "All benchmarks"], ...suiteNames.map(name => [name, name])]
+        : [["", "No evaluations yet"]]);
     const opponents = [...new Set(records.flatMap(row => Object.keys(trainingSummary(row, "").training_opponents ?? {})))].sort();
     selectedOpponent = selectOptions("training-opponent", [["", "All opponents"], ...opponents.map(name => [name, name])]);
     const metric = selectOptions("metric-select", Object.entries(metricCatalog).map(([key, entry]) =>
         [key, `${entry.label} (${entry.unit})`]), "training_return");
     if (metric) definitions.find(([id]) => id === "metric-chart")[1][0][0] = metric;
     const latest = records.at(-1) ?? {};
-    const evaluation = records.map(row => row.evaluations?.[selectedSuite]).filter(Boolean).at(-1);
+    const summarySuite = selectedSuite || (suiteNames.length === 1 ? suiteNames[0] : "");
+    const evaluation = records.map(row => row.evaluations?.[summarySuite]).filter(Boolean).at(-1);
     const snapshot = evaluation?.snapshot_update;
     const freshness = Number.isFinite(snapshot) ? `Update ${format(snapshot)} / ${format(latest.update - snapshot)} updates ago` : "Snapshot age unavailable";
-    const detail = evaluation ? `${selectedSuite} / ${format(evaluation.episodes)} episodes` : "Awaiting evaluation";
+    const detail = evaluation ? `${summarySuite} / ${format(evaluation.episodes)} episodes`
+        : suiteNames.length ? `${format(suiteNames.length)} benchmark suites` : "Awaiting evaluation";
     element("stat-benchmark").textContent = evaluation ? `${format(evaluation.win_rate * 100, 2)}%` : "--";
     element("stat-benchmark-return").textContent = format(evaluation?.reward_mean, 3);
     element("stat-benchmark-detail").textContent = detail;
-    element("stat-benchmark-age").textContent = freshness;
+    element("stat-benchmark-age").textContent = !summarySuite && suiteNames.length ? "Select a suite for its summary" : freshness;
     const experiment = resolvedExperiment(configuration);
-    const suite = experiment?.evaluations?.[selectedSuite] ?? experiment?.stages?.[evaluation?.stage_index]?.evaluations?.[selectedSuite];
+    const suite = experiment?.evaluations?.[summarySuite] ?? experiment?.stages?.[evaluation?.stage_index]?.evaluations?.[summarySuite];
     const moving = (suite?.opponents ?? []).some(({id}) => ["self_play", "frozen_self_play"].includes(experiment?.opponents?.[id]?.type));
-    element("benchmark-status").textContent = `${detail} / ${freshness}${moving ? " / Moving-opponent evaluation" : ""}${evaluation?.win_rate === 1 ? " / Benchmark ceiling reached" : ""}`;
+    element("benchmark-status").textContent = evaluation
+        ? `${detail} / ${freshness}${moving ? " / Moving-opponent evaluation" : ""}${evaluation?.win_rate === 1 ? " / Benchmark ceiling reached" : ""}`
+        : detail;
     const source = trainingSummary(latest, "");
     const summary = trainingSummary(latest);
     const count = summary.training_episodes ?? (selectedOpponent && source.source !== "recovered_rewards"
@@ -385,7 +454,7 @@ function renderPerformance() {
 }
 
 function runLabel(run) {
-    return runPreferences[run.path] ?? {};
+    return run.label?.label ?? {};
 }
 
 function runTitle(run) {
@@ -402,9 +471,11 @@ function sortRuns(runs, order = "modified") {
 function runDetails(run) {
     return [
         run.experiment_name && run.experiment_name !== runTitle(run) ? run.experiment_name : null,
+        run.model_name ? `Model ${run.model_name}` : null,
         run.seed != null ? `Seed ${run.seed}` : null,
         run.hidden_dim != null ? `Width ${run.hidden_dim}` : null,
         run.lr != null ? `LR ${run.lr}` : null,
+        run.latest_stage ? `Latest rollout: ${run.latest_stage}` : null,
         Number.isFinite(run.modified) ? `Updated ${new Date(run.modified * 1000).toLocaleString()}` : null,
     ].filter(Boolean).join(" / ");
 }
@@ -413,7 +484,7 @@ function searchRuns(runs, query) {
     const terms = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
     return runs.filter(run => {
         const text = [runTitle(run), run.name, run.path, run.experiment_name, run.environment_name,
-            run.policy_name, runDetails(run), runLabel(run).notes,
+            run.policy_name, runDetails(run), runLabel(run).notes, runLabel(run).group, ...(runLabel(run).tags ?? []),
             Number.isFinite(run.lr) ? run.lr.toExponential() : ""].join(" ").toLocaleLowerCase();
         return terms.every(term => text.includes(term));
     });
@@ -424,6 +495,7 @@ function currentRun() {
 }
 
 function loadRunPreferences() {
+    runPreferences = {};
     try {
         const saved = JSON.parse(localStorage.getItem(runPreferenceKey) ?? "{}");
         if (!saved || typeof saved !== "object" || Array.isArray(saved)
@@ -432,29 +504,64 @@ function loadRunPreferences() {
             throw new Error("Saved labels have an invalid format.");
         }
         runPreferences = saved;
+        preferenceError = "";
     } catch (error) {
         preferenceError = `Could not load saved run labels: ${error.message}`;
-        element("run-label-status").textContent = preferenceError;
+        element("run-import-status").textContent = preferenceError;
     }
 }
 
 function renderRunLabel() {
     const run = currentRun();
-    for (const id of ["run-display-name", "run-notes", "run-label-save", "edit-run"]) element(id).disabled = !run;
+    for (const id of ["run-display-name", "run-notes", "run-group", "run-tags", "run-label-save"])
+        element(id).disabled = !run || Boolean(run.label_error) || labelSaving;
+    for (const id of ["edit-run", "run-label-reload"]) element(id).disabled = !run || labelSaving;
     if (labelRun === (run?.id ?? "")) return;
     labelRun = run?.id ?? "";
+    labelRevision = run?.label?.revision ?? null;
     element("run-display-name").value = run ? runLabel(run).name ?? "" : "";
     element("run-display-name").placeholder = run ? run.experiment_name ?? run.name : "Select a training run";
     element("run-notes").value = run ? runLabel(run).notes ?? "" : "";
-    element("run-label-status").textContent = preferenceError;
+    element("run-group").value = run ? runLabel(run).group ?? "" : "";
+    element("run-tags").value = run ? (runLabel(run).tags ?? []).join(", ") : "";
+    element("run-label-status").textContent = run?.label_error ? `Cannot read shared details: ${run.label_error}` : "";
 }
 
-function selectRun(identity) {
+function selectRun(identity, page = "overview") {
     element("run").value = identity;
-    element("run-picker").open = false;
-    element("run-picker-toggle").focus();
     renderRunPicker();
+    window.location.hash = page === "configuration" ? "run-settings" : "overview";
+    showPage(page);
+    if (page === "configuration") element("run-display-name").focus();
     refresh();
+}
+
+function renderImportPreview() {
+    const list = element("run-import-preview");
+    const fragment = document.createDocumentFragment();
+    let available = 0;
+    for (const [path, label] of Object.entries(runPreferences)) {
+        const run = runEntries.find(entry => entry.path === path);
+        const status = !run ? "No matching run" : run.label_error ? "Shared metadata unreadable"
+            : run.label ? "Shared metadata already exists" : "Ready to import";
+        if (status === "Ready to import") available++;
+        const item = document.createElement("li");
+        item.textContent = `${path}: ${label.name || "(no display name)"}${label.notes ? ` — ${label.notes}` : ""} — ${status}`;
+        fragment.append(item);
+    }
+    if (!Object.keys(runPreferences).length) {
+        const item = document.createElement("li");
+        item.textContent = "No browser-local labels found at this address.";
+        fragment.append(item);
+    }
+    list.replaceChildren(fragment);
+    element("run-import").disabled = !available || importingLabels;
+}
+
+function groupColor(group) {
+    let hash = 0;
+    for (const character of group) hash = (hash * 31 + character.codePointAt(0)) >>> 0;
+    return hash % 6;
 }
 
 function renderRunPicker() {
@@ -463,18 +570,48 @@ function renderRunPicker() {
     element("run-current-meta").textContent = run ? runDetails(run) || run.name : "Runs will appear here when training starts.";
     renderRunLabel();
     const matches = searchRuns(sortRuns(runEntries, element("run-sort").value), element("run-search").value);
-    const signature = JSON.stringify([matches, runPreferences, element("run").value]);
+    renderImportPreview();
+    const choices = document.createDocumentFragment();
+    const groupNames = [...new Set(runEntries.map(entry => runLabel(entry).group).filter(Boolean))].sort();
+    for (const name of groupNames) {
+        const option = document.createElement("option");
+        option.value = name;
+        choices.append(option);
+    }
+    element("run-groups").replaceChildren(choices);
+    const signature = JSON.stringify([matches, element("run").value, element("run-search").value]);
     if (signature === runSignature) return;
-    runSignature = signature;
     const list = element("run-options");
-    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.runId : null;
+    if (list.contains(document.activeElement) && document.activeElement.dataset.runAction === "group") return;
+    runSignature = signature;
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset : null;
     const scroll = list.scrollTop;
     const fragment = document.createDocumentFragment();
+    const groups = new Map();
     for (const entry of matches) {
+        const group = runLabel(entry).group || "";
+        if (!groups.has(group)) groups.set(group, []);
+        groups.get(group).push(entry);
+    }
+    const orderedGroups = [...groups.keys()].sort((a, b) => !a ? 1 : !b ? -1 : a.localeCompare(b, undefined, {sensitivity: "base"}));
+    for (const group of orderedGroups) {
+        const disclosure = document.createElement("details");
+        disclosure.className = `run-group${group ? ` group-color-${groupColor(group)}` : ""}`;
+        disclosure.open = element("run-search").value.trim() ? true : runGroups.get(group) ?? true;
+        disclosure.addEventListener("toggle", () => {
+            if (!element("run-search").value.trim()) runGroups.set(group, disclosure.open);
+        });
+        const heading = document.createElement("summary");
+        heading.textContent = `${group || "Ungrouped"} (${groups.get(group).length})`;
+        disclosure.append(heading);
+        for (const entry of groups.get(group)) {
+        const row = document.createElement("div");
+        row.className = "run-entry";
         const button = document.createElement("button");
         button.type = "button";
         button.className = "run-option";
         button.dataset.runId = entry.id;
+        button.dataset.runAction = "select";
         button.setAttribute("aria-pressed", String(entry.id === run?.id));
         const title = document.createElement("strong");
         title.textContent = runTitle(entry);
@@ -484,6 +621,11 @@ function renderRunPicker() {
         directory.textContent = entry.name;
         directory.title = entry.path;
         button.append(title, details, directory);
+        if (runLabel(entry).tags?.length) {
+            const tags = document.createElement("span");
+            tags.textContent = `Tags: ${runLabel(entry).tags.join(", ")}`;
+            button.append(tags);
+        }
         if (runLabel(entry).notes) {
             const notes = document.createElement("span");
             notes.className = "run-option-notes";
@@ -497,7 +639,66 @@ function renderRunPicker() {
             button.append(warning);
         }
         button.addEventListener("click", () => selectRun(entry.id));
-        fragment.append(button);
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.textContent = "Edit";
+        edit.dataset.runId = entry.id;
+        edit.dataset.runAction = "edit";
+        edit.setAttribute("aria-label", `Edit ${runTitle(entry)}`);
+        edit.addEventListener("click", () => selectRun(entry.id, "configuration"));
+        const controls = document.createElement("div");
+        controls.className = "run-entry-group";
+        const groupLabel = document.createElement("label");
+        groupLabel.textContent = "Group";
+        groupLabel.htmlFor = `group-${entry.id}`;
+        const input = document.createElement("input");
+        input.id = `group-${entry.id}`;
+        input.dataset.runId = entry.id;
+        input.dataset.runAction = "group";
+        input.setAttribute("list", "run-groups");
+        input.setAttribute("aria-label", `Group for ${runTitle(entry)}`);
+        input.placeholder = "Ungrouped";
+        input.maxLength = 80;
+        input.value = groupDrafts.get(entry.id)?.value ?? runLabel(entry).group ?? "";
+        input.disabled = Boolean(entry.label_error) || groupSaving.has(entry.id);
+        input.addEventListener("input", () => {
+            let draft = groupDrafts.get(entry.id);
+            if (!draft) {
+                const label = runLabel(entry);
+                draft = {revision: entry.label?.revision ?? null, label: {
+                    name: label.name ?? "", notes: label.notes ?? "", group: label.group ?? "", tags: label.tags ?? [],
+                }};
+                groupDrafts.set(entry.id, draft);
+            }
+            draft.value = input.value;
+            groupErrors.delete(entry.id);
+        });
+        const move = document.createElement("button");
+        move.type = "button";
+        move.textContent = "Move";
+        move.disabled = input.disabled;
+        move.setAttribute("aria-label", `Move ${runTitle(entry)} to group`);
+        move.addEventListener("click", () => moveRunGroup(entry));
+        controls.append(groupLabel, input, move);
+        if (groupDrafts.has(entry.id)) {
+            const reset = document.createElement("button");
+            reset.type = "button";
+            reset.textContent = "Reset";
+            reset.disabled = groupSaving.has(entry.id);
+            reset.setAttribute("aria-label", `Reset group for ${runTitle(entry)}`);
+            reset.addEventListener("click", () => resetRunGroup(entry));
+            controls.append(reset);
+        }
+        row.append(button, controls, edit);
+        if (groupErrors.has(entry.id)) {
+            const error = document.createElement("span");
+            error.className = "run-entry-error";
+            error.textContent = groupErrors.get(entry.id);
+            row.append(error);
+        }
+        disclosure.append(row);
+        }
+        fragment.append(disclosure);
     }
     if (!matches.length) {
         const empty = document.createElement("p");
@@ -507,11 +708,73 @@ function renderRunPicker() {
     }
     list.replaceChildren(fragment);
     element("run-count").textContent = `${matches.length} of ${runEntries.length} runs`;
-    if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.runId === focused)?.focus({preventScroll: true});
+    if (focused?.runId) [...list.querySelectorAll("button")].find(button =>
+        button.dataset.runId === focused.runId && button.dataset.runAction === focused.runAction)?.focus({preventScroll: true});
     list.scrollTop = scroll;
 }
 
-function saveRunLabel(event) {
+async function writeRunLabel(run, revision, label) {
+    const response = await fetch(`/api/runs/${encodeURIComponent(run.id)}/label`, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({revision, label}), cache: "no-store",
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
+    return result.label;
+}
+
+async function moveRunGroup(run) {
+    const draft = groupDrafts.get(run.id);
+    if (!draft || groupSaving.has(run.id)) return;
+    const group = draft.value.trim();
+    if (group.length > 80) {
+        groupErrors.set(run.id, "Group names must be at most 80 characters.");
+        runSignature = "";
+        renderRunPicker();
+        return;
+    }
+    groupSaving.add(run.id);
+    groupErrors.delete(run.id);
+    runSignature = "";
+    renderRunPicker();
+    try {
+        const saved = await writeRunLabel(run, draft.revision, {...draft.label, group});
+        const entry = runEntries.find(candidate => candidate.id === run.id);
+        if (entry) entry.label = saved;
+        groupDrafts.delete(run.id);
+        element("run-group-status").textContent = `Moved ${runTitle(entry ?? run)} to ${group || "Ungrouped"}.`;
+    } catch (error) {
+        groupErrors.set(run.id, `Could not move: ${error.message}. Reset to reload shared details, then retry.`);
+        element("run-group-status").textContent = `Could not move ${runTitle(run)}: ${error.message}`;
+    } finally {
+        groupSaving.delete(run.id);
+        runSignature = "";
+        renderRunPicker();
+    }
+}
+
+async function resetRunGroup(run) {
+    if (groupSaving.has(run.id)) return;
+    groupSaving.add(run.id);
+    runSignature = "";
+    renderRunPicker();
+    try {
+        const data = await getJson("/api/runs");
+        if (!data.runs.some(entry => entry.id === run.id)) throw new Error("Run not found.");
+        runEntries = data.runs;
+        groupDrafts.delete(run.id);
+        groupErrors.delete(run.id);
+        element("run-group-status").textContent = `Reloaded shared group for ${run.name}.`;
+    } catch (error) {
+        groupErrors.set(run.id, `Could not reload shared details: ${error.message}`);
+    } finally {
+        groupSaving.delete(run.id);
+        runSignature = "";
+        renderRunPicker();
+    }
+}
+
+async function saveRunLabel(event) {
     event.preventDefault();
     const run = currentRun();
     if (!run) {
@@ -520,24 +783,75 @@ function saveRunLabel(event) {
     }
     const name = element("run-display-name").value.trim();
     const notes = element("run-notes").value.trim();
-    if (name.length > 160 || notes.length > 2000) {
-        element("run-label-status").textContent = "Use at most 160 characters for the name and 2000 for notes.";
+    const group = element("run-group").value.trim();
+    const tags = element("run-tags").value.split(",").map(tag => tag.trim()).filter(Boolean);
+    if (name.length > 160 || notes.length > 2000 || group.length > 80 || tags.length > 20
+            || tags.some(tag => tag.length > 40) || new Set(tags).size !== tags.length) {
+        element("run-label-status").textContent = "Check field lengths and use at most 20 unique tags of 40 characters each.";
         return;
     }
-    const next = {...runPreferences};
-    if (name || notes) next[run.path] = {name, notes};
-    else delete next[run.path];
+    if (labelSaving || run.label_error) return;
+    labelSaving = true;
+    renderRunLabel();
     try {
-        localStorage.setItem(runPreferenceKey, JSON.stringify(next));
+        const saved = await writeRunLabel(run, labelRevision, {name, notes, group, tags});
+        const entry = runEntries.find(candidate => candidate.id === run.id);
+        if (entry) entry.label = saved;
+        if (currentRun()?.id === run.id) {
+            labelRevision = saved.revision;
+            element("run-title").textContent = runTitle(entry ?? run);
+            element("run-label-status").textContent = "Saved shared run details.";
+        }
+        runSignature = "";
+        renderRunPicker();
     } catch (error) {
-        element("run-label-status").textContent = `Could not save run label: ${error.message}`;
-        return;
+        if (currentRun()?.id === run.id) element("run-label-status").textContent = `Could not save: ${error.message}`;
+        else notice(`Could not save ${run.name}: ${error.message}`);
+    } finally {
+        labelSaving = false;
+        renderRunLabel();
     }
-    runPreferences = next;
-    preferenceError = "";
+}
+
+async function reloadRunLabel() {
+    const run = currentRun();
+    if (!run) return;
+    try {
+        const data = await getJson("/api/runs");
+        const updated = data.runs.find(entry => entry.id === run.id);
+        if (!updated) throw new Error("Run not found.");
+        if (currentRun()?.id !== run.id) return;
+        runEntries = data.runs;
+        labelRun = null;
+        renderRunPicker();
+        if (!updated.label_error) element("run-label-status").textContent = "Reloaded shared run details.";
+    } catch (error) {
+        element("run-label-status").textContent = `Could not reload: ${error.message}`;
+    }
+}
+
+async function importRunLabels() {
+    if (importingLabels) return;
+    const candidates = runEntries.filter(run => runPreferences[run.path] && !run.label && !run.label_error);
+    importingLabels = true;
+    element("run-import").disabled = true;
+    const failures = [];
+    let imported = 0;
+    for (const run of candidates) {
+        const {name, notes} = runPreferences[run.path];
+        try {
+            const saved = await writeRunLabel(run, null, {name, notes, group: "", tags: []});
+            const entry = runEntries.find(candidate => candidate.id === run.id);
+            if (entry) entry.label = saved;
+            imported++;
+        } catch (error) {
+            failures.push(`${run.name}: ${error.message}`);
+        }
+        importingLabels = false;
+    }
+    runSignature = "";
     renderRunPicker();
-    element("run-title").textContent = runTitle(run);
-    element("run-label-status").textContent = "Saved in this browser.";
+    element("run-import-status").textContent = `Imported ${imported} label(s).${failures.length ? ` Failed: ${failures.join("; ")}` : ""}`;
 }
 
 function showPage(page) {
@@ -565,26 +879,12 @@ function initRunPicker() {
     element("run-search").addEventListener("input", renderRunPicker);
     element("run-sort").addEventListener("change", renderRunPicker);
     element("run-label-form").addEventListener("submit", saveRunLabel);
-    element("run-picker").addEventListener("toggle", () => {
-        if (element("run-picker").open) element("run-search").focus();
-    });
-    element("run-picker").addEventListener("keydown", event => {
-        if (event.key === "Escape") {
-            event.preventDefault();
-            element("run-picker").open = false;
-            element("run-picker-toggle").focus();
-        } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            const buttons = [...element("run-options").querySelectorAll("button")];
-            if (!buttons.length || event.target === element("run-sort")) return;
-            event.preventDefault();
-            const index = buttons.indexOf(document.activeElement);
-            const next = index < 0 ? (event.key === "ArrowDown" ? 0 : buttons.length - 1)
-                : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
-            buttons[next].focus();
-        }
-    });
-    document.addEventListener("click", event => {
-        if (!element("run-picker").contains(event.target)) element("run-picker").open = false;
+    element("run-label-reload").addEventListener("click", reloadRunLabel);
+    element("run-import").addEventListener("click", importRunLabels);
+    element("run-picker-toggle").addEventListener("click", () => {
+        window.location.hash = "run-library";
+        showPage("library");
+        element("run-search").focus();
     });
     element("edit-run").addEventListener("click", () => {
         window.location.hash = "run-settings";
@@ -605,11 +905,11 @@ const legendSoloHandlers = new WeakMap();
 const legendSolo = {
     id: "legendSolo",
     afterInit(chart) {
-        if (chart.data.datasets.length < 2) return;
+        if (chart.data.datasets.length < 2 || legendSoloHandlers.has(chart)) return;
         chart.canvas.title = "Click a legend entry to toggle it. Right-click to solo; right-click the solo entry again to show all.";
         const handler = event => {
             const legend = chart.legend;
-            if (!legend || !legend.options.display) return;
+            if (chart.data.datasets.length < 2 || !legend || !legend.options.display) return;
             const {x, y} = Chart.helpers.getRelativePosition(event, chart);
             const hit = legend.legendHitBoxes.findIndex(box => x >= box.left && x <= box.left + box.width
                 && y >= box.top && y <= box.top + box.height);
@@ -687,6 +987,120 @@ function chartBounds(domain) {
     return [minimum - padding, maximum + padding];
 }
 
+function chartDataset(id, label, color, stacked = false) {
+    return {
+        label, data: [], baseColor: color, borderColor: themeColor(color), backgroundColor: themeColor(color),
+        borderWidth: 1.8, pointRadius: stacked ? 0 : context => isolatedPointRadius(context, connectsStages(id)),
+        pointHitRadius: 8, pointHoverRadius: 3,
+        tension: 0, spanGaps: false,
+        segment: {borderColor: context => context.p0.raw.stage !== context.p1.raw.stage
+            && !connectsStages(id) ? "transparent" : undefined},
+    };
+}
+
+function updateBenchmarkDatasets(chart, id, key, derivative) {
+    const suites = [...new Set(records.flatMap(row => Object.keys(row.evaluations ?? {})))].sort();
+    for (const suite of suites) {
+        if (!suiteColors.has(suite)) suiteColors.set(suite, suitePalette[suiteColors.size % suitePalette.length]);
+    }
+    const visibleSuites = selectedSuite ? [selectedSuite] : suites;
+    const visibility = chart.suiteVisibility ??= new Map();
+    const previous = new Map();
+    chart.data.datasets.forEach((dataset, index) => {
+        if (dataset.suiteName !== undefined) {
+            visibility.set(dataset.suiteName, chart.isDatasetVisible(index));
+            previous.set(dataset.suiteName, dataset);
+        }
+    });
+    chart.data.datasets = visibleSuites.map(suite => {
+        const dataset = previous.get(suite) ?? chartDataset(id, suite, suiteColors.get(suite));
+        dataset.suiteName = suite;
+        dataset.data = metricPoints(key, derivative, suite);
+        return dataset;
+    });
+    chart.data.datasets.forEach((dataset, index) => chart.setDatasetVisibility(index, visibility.get(dataset.suiteName) ?? true));
+    chart.options.plugins.legend.display = visibleSuites.length > 1;
+    legendSolo.afterInit(chart);
+    chart.options.normalized = visibleSuites.length <= 1;
+    chart.options.interaction.mode = visibleSuites.length > 1 ? "nearest" : "index";
+    chart.canvas.parentElement?.classList.toggle("multi-benchmark-plot", visibleSuites.length > 1);
+    chart.canvas.title = visibleSuites.length > 1
+        ? "Click a legend entry to toggle it. Right-click to solo; right-click the solo entry again to show all." : "";
+}
+
+function renderOpponentComparison(visible) {
+    const {opponents, incompleteUpdates} = aggregateOpponents(visible);
+    const episodes = opponents.reduce((total, opponent) => total + opponent.episodes, 0);
+    element("opponent-comparison-status").textContent = visible.length
+        ? `Selected window / ${format(episodes)} recorded episodes${incompleteUpdates ? ` / ${format(incompleteUpdates)} updates with incomplete per-opponent data` : ""}`
+        : "No updates in this window.";
+    renderTable("opponent-comparison", opponents.map(opponent => [
+        opponent.name, format(opponent.episodes), ...["win", "loss", "timeout", "draw"].map(outcome => {
+            const rate = opponent[`training_${outcome}_rate`];
+            return Number.isFinite(rate) ? `${format(rate * 100, 2)}%` : "--";
+        }), format(opponent.training_return, 3), format(opponent.training_length, 1),
+    ]), 8, "No per-opponent episodes recorded in this window.");
+}
+
+function updateOpponentDatasets(chart, id, key, derivative, visible) {
+    const names = [...new Set(visible.flatMap(row => row.training_rollout?.source === "recovered_rewards"
+        ? [] : Object.keys(row.training_rollout?.training_opponents ?? {})))].sort();
+    for (const name of names) {
+        if (!opponentColors.has(name)) opponentColors.set(name, suitePalette[opponentColors.size % suitePalette.length]);
+    }
+    const visibility = chart.opponentVisibility ??= new Map();
+    const previous = new Map();
+    chart.data.datasets.forEach((dataset, index) => {
+        if (dataset.opponentName !== undefined) {
+            visibility.set(dataset.opponentName, chart.isDatasetVisible(index));
+            previous.set(dataset.opponentName, dataset);
+        }
+    });
+    chart.data.datasets = names.map(name => {
+        const dataset = previous.get(name) ?? chartDataset(id, name, opponentColors.get(name));
+        dataset.opponentName = name;
+        dataset.data = metricPoints(row => {
+            const summary = row.training_rollout?.source === "recovered_rewards" ? {} : trainingSummary(row, name);
+            return summary.training_episodes > 0 && Number.isFinite(summary[key])
+                ? summary[key] * (metricCatalog[key]?.scale ?? 1) : null;
+        }, derivative);
+        return dataset;
+    });
+    chart.data.datasets.forEach((dataset, index) => chart.setDatasetVisibility(index, visibility.get(dataset.opponentName) ?? true));
+    chart.options.plugins.legend.display = names.length > 0;
+    chart.options.normalized = names.length <= 1;
+    chart.options.interaction.mode = names.length > 1 ? "nearest" : "index";
+    chart.canvas.parentElement?.classList.toggle("multi-benchmark-plot", names.length > 1);
+    legendSolo.afterInit(chart);
+    chart.canvas.title = names.length > 1
+        ? "Click a legend entry to toggle it. Right-click to solo; right-click the solo entry again to show all." : "";
+    element(`${id}-empty`).hidden = chart.data.datasets.some(dataset => dataset.data.some(point => Number.isFinite(point.y)));
+}
+
+function updateRewardDatasets(chart, visible, derivative) {
+    const visibility = chart.rewardVisibility ??= new Map();
+    const previous = new Map();
+    chart.data.datasets.forEach((dataset, index) => {
+        visibility.set(dataset.label, chart.isDatasetVisible(index));
+        previous.set(dataset.label, dataset);
+    });
+    const available = rewardSeries.map(([key, label, color]) => ({label, color, points: metricPoints(key, derivative)}))
+        .filter(({points}) => points.some(point => Number.isFinite(point.y) && point.y !== 0));
+    chart.data.datasets = available.map(({label, color, points}) => {
+        const dataset = previous.get(label) ?? chartDataset("reward-types-chart", label, color, true);
+        dataset.data = points;
+        return dataset;
+    });
+    chart.data.datasets.forEach((dataset, index) => chart.setDatasetVisibility(index, visibility.get(dataset.label) ?? true));
+    chart.options.plugins.legend.display = available.length > 0;
+    legendSolo.afterInit(chart);
+    const hasData = visible.some(row => Number.isFinite(row[chartAxis])
+        && rewardSeries.some(([key]) => Number.isFinite(key(row))));
+    const empty = element("reward-types-empty");
+    empty.hidden = available.length > 0;
+    empty.textContent = hasData ? "No non-zero reward contributions in this window." : "No per-type reward data recorded in this window.";
+}
+
 function initCharts() {
     if (typeof Chart === "undefined") throw new Error("Chart library could not be loaded.");
     Chart.defaults.font.family = '"Bahnschrift", "Segoe UI", sans-serif';
@@ -715,15 +1129,7 @@ function initCharts() {
         charts.set(id, new Chart(element(id), {
             type: stacked ? "bar" : "line",
             plugins: [stageMarkers, legendSolo],
-            data: { datasets: series.map(([, label, color]) => ({
-                label, data: [], borderColor: themeColor(color), backgroundColor: themeColor(color),
-                borderWidth: 1.8, pointRadius: stacked ? 0 : context => isolatedPointRadius(context, connectsStages(id)),
-                pointHitRadius: 8, pointHoverRadius: 3,
-                tension: 0, spanGaps: false,
-                segment: {borderColor: context => context.p0.raw.stage !== context.p1.raw.stage
-                    && !connectsStages(id)
-                    ? "transparent" : undefined},
-            })) },
+            data: { datasets: series.map(([, label, color]) => chartDataset(id, label, color, stacked)) },
             options: {
                 responsive: true, maintainAspectRatio: false, animation: false, parsing: false,
                 normalized: true, interaction: { mode: "index", intersect: false },
@@ -775,17 +1181,33 @@ function updateSmoothing() {
 function redrawCharts() {
     renderWindowControls();
     const visible = windowRows(chartRows());
+    renderOpponentComparison(visible);
     const domain = visible.map(row => row[chartAxis]).filter(Number.isFinite);
     const [minimum, maximum] = chartBounds(domain);
     for (const [id, series] of definitions) {
         const chart = charts.get(id);
         if (!chart) continue;
         const derivative = document.querySelector(`input[name="${id}-mode"]:checked`)?.value === "derivative";
-        series.forEach(([key], index) => {
-            chart.data.datasets[index].data = metricPoints(key, derivative);
-            const entry = typeof key === "string" ? metricCatalog[key] : null;
-            if (entry && series.length === 1) chart.data.datasets[index].label = `${entry.label} (${entry.unit})`;
-        });
+        const evaluationChart = ["benchmark-win-chart", "benchmark-return-chart"].includes(id)
+            || (id === "metric-chart" && metricCatalog[series[0][0]]?.scope === "evaluation");
+        if (id === "reward-types-chart") updateRewardDatasets(chart, visible, derivative);
+        else if (id.startsWith("opponent-")) updateOpponentDatasets(chart, id, series[0][0], derivative, visible);
+        else if (evaluationChart) updateBenchmarkDatasets(chart, id, series[0][0], derivative);
+        else {
+            if (chart.data.datasets.some(dataset => dataset.suiteName !== undefined) || chart.data.datasets.length !== series.length) {
+                chart.data.datasets = series.map(([, label, color]) => chartDataset(id, label, color, id === "reward-types-chart"));
+                chart.options.plugins.legend.display = series.length > 1;
+                chart.options.normalized = true;
+                chart.options.interaction.mode = "index";
+                chart.canvas.parentElement?.classList.remove("multi-benchmark-plot");
+                chart.data.datasets.forEach((dataset, index) => chart.setDatasetVisibility(index, true));
+            }
+            series.forEach(([key], index) => {
+                chart.data.datasets[index].data = metricPoints(key, derivative);
+                const entry = typeof key === "string" ? metricCatalog[key] : null;
+                if (entry && series.length === 1) chart.data.datasets[index].label = `${entry.label} (${entry.unit})`;
+            });
+        }
         const entry = metricCatalog[series[0][0]];
         chart.options.scales.x.min = minimum;
         chart.options.scales.x.max = maximum;
@@ -806,9 +1228,12 @@ function renderConfig(config) {
     const metadata = config?.metadata ?? {};
     const environment = metadata.scenario ?? metadata.environment ?? {};
     const experiment = resolvedExperiment(config);
-    const learner = experiment?.learner ?? {};
+    const learner = metadata.trainer?.name === "ppo" ? metadata.trainer.options ?? {} : experiment?.learner ?? {};
     const policy = metadata.schema?.id ?? options.schema ?? (experiment?.policy ? "Custom layout" : "--");
-    const width = metadata.hidden_dim ?? learner.hidden_dim ?? options.hidden_dim;
+    const model = metadata.model;
+    const width = model
+        ? model.options?.hidden_dim ?? (["scalar_mlp", "bridge_voxel"].includes(model.name) ? metadata.hidden_dim : null)
+        : metadata.hidden_dim ?? learner.hidden_dim ?? options.hidden_dim;
     element("run-title").textContent = currentRun() ? runTitle(currentRun()) : experiment?.name ?? environment.name ?? "Training overview";
     renderFields("run-identity", [
         ["Seed", experiment?.seed ?? options.seed],
@@ -820,6 +1245,7 @@ function renderConfig(config) {
         ["Minibatch", format(learner.minibatch_size ?? options.minibatch_size)],
         ["Initialization", options.resume ? "Resumed checkpoint" : options.initialize ? "Transferred weights" : config ? "Fresh weights" : "--"],
     ]);
+    renderModelSummary(config);
     element("arena").scenario = environment;
     element("arena").runId = element("run").value;
     document.dispatchEvent(new CustomEvent("arena-config", { detail: { scenario: environment, runId: element("run").value } }));
@@ -833,11 +1259,11 @@ function renderConfig(config) {
     const fields = [
         ["Device", options.device], ["Worlds", options.envs], ["Seed", config?.experiment?.seed ?? options.seed],
         ["Learner", metadata.learner ?? (config?.plan ? "Historical research plan" : "Legacy self-play")],
-        ["Learning rate", config?.experiment?.learner?.lr ?? options.lr], ["Rollout steps", options.rollout_steps],
-        ["Epochs / update", config?.experiment?.learner?.epochs ?? options.epochs],
-        ["Minibatch size", config?.experiment?.learner?.minibatch_size ?? options.minibatch_size],
+        ["Learning rate", learner.lr ?? options.lr], ["Rollout steps", options.rollout_steps],
+        ["Epochs / update", learner.epochs ?? options.epochs],
+        ["Minibatch size", learner.minibatch_size ?? options.minibatch_size],
         ["Max ticks / round", metadata.max_ticks ?? options.max_ticks],
-        ["Hidden dimension", metadata.hidden_dim ?? options.hidden_dim],
+        ["Hidden dimension", width],
         ["Policy", metadata.schema?.id ?? options.schema],
         ["Environment", options.environment ?? "Checkpoint / default"],
         ["Resume checkpoint", options.resume ?? "None"],
@@ -856,6 +1282,30 @@ function renderConfig(config) {
     renderFields("config", fields);
     element("experiment-details").hidden = !experiment;
     element("experiment-json").textContent = experiment ? JSON.stringify(experiment, null, 2) : "";
+}
+
+function renderModelSummary(config) {
+    const metadata = config?.metadata ?? {};
+    const model = metadata.model;
+    const trainer = metadata.trainer;
+    const options = config?.options ?? {};
+    const fields = [
+        ["Architecture", model?.name ? `${model.name}${model.model_version == null ? "" : ` v${model.model_version}`}` : "Not recorded"],
+        ["Parameters", Number.isSafeInteger(metadata.model_parameters) && metadata.model_parameters >= 0
+            ? format(metadata.model_parameters) : "Not recorded"],
+        ["Trainer", trainer?.name ? `${trainer.name}${trainer.version == null ? "" : ` v${trainer.version}`}` : options.trainer ?? "Not recorded"],
+        ["Rollout backend", options.effective_rollout_backend ?? metadata.rollout_backend ?? "Not recorded"],
+    ];
+    if (model?.options && typeof model.options === "object" && !Array.isArray(model.options)) {
+        for (const [name, value] of Object.entries(model.options)) {
+            fields.push([`Model option: ${name}`, typeof value === "string" ? value : JSON.stringify(value)]);
+        }
+    }
+    if (["scalar_mlp", "bridge_voxel"].includes(model?.name)
+            && model.options?.hidden_dim == null && metadata.hidden_dim != null) {
+        fields.push(["Hidden dimension", metadata.hidden_dim]);
+    }
+    renderFields("model-summary", fields);
 }
 
 function resolvedExperiment(config) {
@@ -1368,7 +1818,6 @@ function renderRecords() {
     const latest = records.at(-1) ?? {};
     renderCurriculum();
     renderPerformance();
-    element("reward-types-empty").hidden = records.some((row) => row.reward_types && Object.keys(row.reward_types).length > 0);
     element("stat-update").textContent = format(latest.update);
     element("stat-total").textContent = `${format(records.length)} updates recorded`;
     element("stat-samples").textContent = format(latest.samples);

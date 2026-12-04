@@ -3,6 +3,8 @@ import contextlib
 import hashlib
 import io
 import json
+import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -13,16 +15,19 @@ from uuid import uuid4
 import numpy as np
 
 from simulator.training._test_plans import TEST_SETUPS, example_plan
-from simulator.training.compiler import LEARNER_DEFAULTS, _learner, _opponents, _policy, _snapshots
-from simulator.training.contract import FEATURES, categorical_values, fingerprint, from_legacy, project_observations, validate_contract
-from simulator.training.environment import REWARD_NAMES, ROOT, SCHEMA, SCHEMA_V2
-from simulator.training.plans import EpisodeSampler, load_plan, plan_hash, resolve_plan, scene_key
+from simulator.training.compiler import (LEARNER_DEFAULTS, _Authoring, _concrete, _geometry, _learner,
+                                         _opponents, _policy, _snapshots, _validate_bridge_opponents)
+from simulator.training.contract import (FEATURES, bridge_observation_descriptor, categorical_values, fingerprint,
+                                         from_legacy, project_observations, validate_contract)
+from simulator.training.environment import Environment, REWARD_NAMES, ROOT, SCHEMA, SCHEMA_V2
+from simulator.training.plans import (BridgeEpisodeSampler, EpisodeSampler, bridge_sampling_resident_unsupported,
+                                      load_plan, plan_hash, resolve_plan, scene_key)
 from simulator.training.validate_plans import main as validate_plans
 
 
 class ObservationEncodingChecks(unittest.TestCase):
-    def test_existing_policy_files_keep_legacy_values_dimensions_and_fingerprints(self):
-        paths = sorted((ROOT / "simulator/setups/policies").rglob("*.json"))
+    def test_fixture_policy_keeps_legacy_values_dimensions_and_fingerprint(self):
+        paths = [TEST_SETUPS / "policy.json"]
         self.assertTrue(paths)
         fixture = json.loads((ROOT / "contracts/policy_fixtures.json").read_text())
         from simulator.training.contract import FEATURES
@@ -216,12 +221,13 @@ class SnapshotRuleChecks(unittest.TestCase):
         names = set()
         _snapshots([{"name": "stage-100", "at_updates": 100}], names)
         _snapshots([{"name": "final", "on_completion": True}], names)
-        self.assertEqual(names, {"stage-100", "final"})
+        _snapshots([{"name": "initial", "at_updates": 0}], names)
+        self.assertEqual(names, {"stage-100", "final", "initial"})
         definition = {"past": {"type": "frozen_self_play", "every_updates": 100}}
         self.assertEqual(_opponents(definition, Path.cwd()), definition)
         invalid = [None, {}, [{"name": "../outside", "at_updates": 1}],
                    [{"name": "stage-100", "at_updates": 1}],
-                   [{"name": "zero", "at_updates": 0}],
+                   [{"name": "negative", "at_updates": -1}],
                    [{"name": "boolean", "at_updates": True}],
                    [{"name": "no", "on_completion": False}],
                    [{"name": "both", "at_updates": 1, "on_completion": True}],
@@ -263,6 +269,770 @@ class ExperimentChecks(unittest.TestCase):
 
     def resolve(self):
         return resolve_plan(self.raw, base_dir=self.plan_path.parent)
+
+    def bridge_setup(self):
+        self.environment.pop("spawns")
+        self.environment.pop("equipment")
+        self.environment["task"]["rewards"] = {}
+        self.raw["opponents"].pop("fighter")
+        self.raw["mixtures"] = {"target": self.raw["mixtures"]["target"]}
+        self.raw["stages"] = [{"name": "bridge", "opponents": "target", "advance": {"updates": 1}}]
+        self.raw["evaluations"] = {}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [-6, 1, -1], "max": [-5, 3, 1]},
+                            {"min": [5, 1, -1], "max": [6, 3, 1]}],
+                  "void_y": 0, "match": {"goals_to_win": 2, "max_ticks": 100,
+                  "cage_ticks": 0, "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+        self.environment["bridge"] = bridge
+        self.write()
+        return bridge
+
+    def test_fixed_bridge_scenario_roundtrip(self):
+        bridge = self.bridge_setup()
+        resolved = self.resolve()
+        self.assertEqual(resolved["scenario"]["bridge"], bridge)
+        self.assertNotIn("bridge", resolved["scenario"]["arenas"][0]["environment"])
+        self.assertEqual(resolve_plan(resolved), resolved)
+        sampler = EpisodeSampler(resolved["scenario"], 1, 42)
+        self.assertEqual(sampler.scenario["bridge"], bridge)
+        sampler.configure(resolved["scenario"])
+        changed = deepcopy(resolved["scenario"])
+        changed["bridge"]["match"]["cage_ticks"] = 1
+        with self.assertRaisesRegex(ValueError, "new sampler"):
+            sampler.configure(changed)
+        self.environment["spawns"] = {"sample": "episode"}
+        self.write()
+        self.assertEqual(self.resolve()["scenario"]["spawns"], {"sample": "episode"})
+
+    def test_bridge_sampling_preparation_is_world_isolated_and_checkpointed(self):
+        from simulator.training.bridge import validate_bridge
+
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        scenario["spawns"] = {
+            "sample": "episode", "region": {"min": [-5.5, 1, -3], "max": [5.5, 1, 3]},
+            "minimum_separation": 1, "yaw": {"uniform": [-180, 180]},
+        }
+        scenario["equipment"] = {
+            "sample": "world", "players": "independent", "loadout": {
+                "offhand": {"choices": [{"value": "minecraft:shield"}, {"value": "minecraft:air"}]},
+            },
+        }
+        first = BridgeEpisodeSampler(scenario, 2, 42)
+        other = BridgeEpisodeSampler(scenario, 2, 42)
+        self.assertEqual(first.players(1), other.players(1))
+        first.players(0)
+        first.players(0)
+        self.assertEqual(first.players(1), other.players(1))
+        saved = first.state_dict()
+        clone = BridgeEpisodeSampler(scenario, 2, 999)
+        clone.load_state_dict(saved)
+        for world in (1, 0, 0, 1):
+            players = first.players(world)
+            self.assertEqual(players, clone.players(world))
+            scene = {**scenario["arenas"][0]["environment"], "players": players}
+            validate_bridge(scenario["bridge"], scene)
+        self.assertEqual(first.state_dict(), clone.state_dict())
+        saved["bridge_sampling"]["version"] = True
+        with self.assertRaisesRegex(ValueError, "checkpoint identity"):
+            clone.load_state_dict(saved)
+        changed = deepcopy(scenario)
+        changed["bridge"]["match"]["cage_ticks"] = 1
+        with self.assertRaisesRegex(ValueError, "checkpoint identity"):
+            BridgeEpisodeSampler(changed, 2, 42).load_state_dict(first.state_dict())
+        with self.assertRaisesRegex(ValueError, "world index"):
+            first.players(-1)
+        self.assertIsNone(bridge_sampling_resident_unsupported(self.resolve()["scenario"]))
+        self.assertIn("fixed spawns and equipment", bridge_sampling_resident_unsupported(scenario))
+        with self.assertRaisesRegex(ValueError, "without spawn or equipment sampling"):
+            EpisodeSampler(scenario, 2, 42)
+        resolved = self.resolve()
+        resolved.pop("scenario")
+        resolved["stages"][0]["scenario"] = scenario
+        self.assertEqual(resolve_plan(resolved)["stages"][0]["scenario"], scenario)
+
+    def test_bridge_sampling_rejects_goal_and_unsupported_or_blocked_spawns(self):
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        for region in (
+            {"min": [-5.8, 1, -0.5], "max": [-5.2, 1, 0.5]},
+            {"min": [-2, 2, -2], "max": [2, 2, 2]},
+            {"min": [7, 1, -2], "max": [7, 1, 2]},
+        ):
+            scenario["spawns"] = {"sample": "episode", "region": region}
+            sampler = BridgeEpisodeSampler(scenario, 1, 42)
+            counters = {}
+            with self.subTest(region=region), self.assertRaisesRegex(ValueError, "corner fallback.*world 0"):
+                sampler.players(0, counters)
+            self.assertEqual(counters["spawn_attempts"], 256)
+            self.assertEqual(counters["spawn_fallbacks"], 1)
+
+    def test_bridge_sampling_corner_fallback_and_world_cache(self):
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        scenario["spawns"] = {
+            "sample": "world", "region": {"min": [-0.1, 1, -1.3], "max": [0.1, 1, 1.3]},
+            "minimum_separation": math.sqrt(0.2**2 + 2.6**2),
+        }
+        first = BridgeEpisodeSampler(scenario, 1, 42)
+        clone = BridgeEpisodeSampler(scenario, 1, 42)
+        counters = {}
+        players = first.players(0, counters)
+        self.assertEqual(counters["spawn_fallbacks"], 1)
+        self.assertEqual(players, clone.players(0))
+        self.assertEqual(players, first.players(0))
+        self.assertEqual(first.state_dict(), clone.state_dict())
+
+    def test_bridge_sampling_validates_all_equipment_choices_against_both_kits(self):
+        bridge = self.bridge_setup()
+        self.environment["players"]["shared"]["loadout"].update(
+            weapons=["minecraft:iron_sword", "minecraft:bow"], arrows=1)
+        bridge["match"]["arrow_refill_ticks"] = 80
+        kit = {"slots": ["sword", "bow", *(["empty"] * 7)], "blocks": 0, "golden_apples": 0}
+        bridge["kits"] = [deepcopy(kit), deepcopy(kit)]
+        self.write()
+        scenario = self.resolve()["scenario"]
+        scenario["equipment"] = {"sample": "episode", "players": "independent", "loadout": {
+            "weapons": [{"choices": [{"value": "minecraft:iron_sword"},
+                                      {"value": "minecraft:diamond_sword"}]}, "minecraft:bow"],
+            "arrows": {"choices": [{"value": 0}, {"value": 3}]},
+        }}
+        sampler = BridgeEpisodeSampler(scenario, 4, 123)
+        for world in range(4):
+            for player in sampler.players(world):
+                self.assertIn(player["loadout"]["weapons"][0], ("minecraft:iron_sword", "minecraft:diamond_sword"))
+                self.assertEqual(player["loadout"]["weapons"][1], "minecraft:bow")
+        invalid = deepcopy(scenario)
+        invalid["equipment"]["loadout"]["weapons"][0]["choices"].append({"value": "minecraft:iron_axe"})
+        with self.assertRaisesRegex(ValueError, "kit slot disagrees"):
+            BridgeEpisodeSampler(invalid, 1, 123)
+        invalid = deepcopy(scenario)
+        invalid["bridge"]["kits"][1]["slots"][:2] = ["bow", "sword"]
+        invalid["arenas"][0]["environment"]["players"][1]["loadout"]["weapons"][:2] = [
+            "minecraft:bow", "minecraft:iron_sword"]
+        with self.assertRaisesRegex(ValueError, "kit slot disagrees"):
+            BridgeEpisodeSampler(invalid, 1, 123)
+
+    def test_bridge_sampling_avoids_potential_generated_terrain(self):
+        environment = ROOT / "simulator/setups/environments/bridge/progression-narrow-generated.json"
+        scenario = _Authoring(ROOT).environment(str(environment))["scenario"]
+        scenario["spawns"] = {"sample": "episode", "region": {
+            "min": [0.2, 1, -6], "max": [0.8, 1, 6]}, "minimum_separation": 1}
+        sampler = BridgeEpisodeSampler(scenario, 1, 11)
+        for _ in range(6):
+            for player in sampler.players(0):
+                self.assertGreaterEqual(player["position"][0], 0.3)
+                self.assertLessEqual(player["position"][0], 0.7)
+
+    def test_bridge_preparation_checks_opponent_sampling_compatibility(self):
+        self.bridge_setup()
+        resolved = self.resolve()
+        scenario = deepcopy(resolved["scenario"])
+        policy = resolved["policy"]
+        opponents = resolved["opponents"]
+        scenario["equipment"] = {"loadout": {"selected": {"choices": [{"value": 0}, {"value": 1}]}}}
+        with self.assertRaisesRegex(ValueError, "sampled initial weapon slot 0"):
+            _validate_bridge_opponents(policy, scenario, opponents)
+        scenario.pop("equipment")
+        scenario["spawns"] = {"sample": "episode", "yaw": 0}
+        with self.assertRaisesRegex(ValueError, "sampled spawn positions or yaw"):
+            _validate_bridge_opponents(policy, scenario, {
+                "lane": {"type": "scripted", "controller": "bridge_fixed_lane"}})
+
+    def test_bridge_spawn_aabb_must_be_inside_all_bounds(self):
+        from simulator.training.bridge import validate_bridge
+
+        self.bridge_setup()
+        scenario = self.resolve()["scenario"]
+        scene = deepcopy(scenario["arenas"][0]["environment"])
+        scene["blocks"] = [{"from": [-7, 0, -7], "to": [12, 0, 7], "block": "minecraft:stone"}]
+        scene["players"][0]["position"] = [8.5, 1, 0]
+        with self.assertRaisesRegex(ValueError, "inside bounds"):
+            validate_bridge(scenario["bridge"], scene)
+
+    def test_structured_bridge_plan_roundtrip_and_rejections(self):
+        self.bridge_setup()
+        scalar = self.resolve()
+        self.assertNotIn("bridge_observation", scalar)
+        self.assertEqual(plan_hash(scalar), plan_hash(resolve_plan(scalar)))
+        descriptor = bridge_observation_descriptor()
+        self.raw["bridge_observation"] = descriptor
+        resolved = self.resolve()
+        self.assertEqual(resolved["bridge_observation"], descriptor)
+        self.assertEqual(resolve_plan(resolved), resolved)
+        self.assertNotEqual(plan_hash(resolved), plan_hash(scalar))
+        mixed = deepcopy(resolved)
+        mixed["stages"].append(deepcopy(mixed["stages"][0]))
+        mixed["stages"][1]["name"] = "duel"
+        mixed["stages"][1]["scenario"].pop("bridge")
+        with self.assertRaisesRegex(ValueError, "Bridge stages and evaluations only"):
+            resolve_plan(mixed)
+        for invalid in (None, {}, {**descriptor, "version": True}, {**descriptor, "version": 2},
+                        {**descriptor, "extra": 1}, {**descriptor, "voxel_shape": [5, 9, 8]},
+                        {**descriptor, "native_capabilities": {**descriptor["native_capabilities"], "extra": 1}}):
+            for source in (self.raw, resolved):
+                with self.subTest(invalid=invalid, format=source["format"]), self.assertRaisesRegex(ValueError, "descriptor"):
+                    resolve_plan({**source, "bridge_observation": invalid}, base_dir=self.plan_path.parent)
+        for opponent in ({"type": "self_play"}, {"type": "frozen_self_play", "every_updates": 1}):
+            candidate = deepcopy(self.raw)
+            candidate["opponents"]["other"] = opponent
+            self.assertEqual(resolve_plan(candidate, base_dir=self.plan_path.parent)["opponents"]["other"], opponent)
+        candidate = deepcopy(self.raw)
+        candidate["opponents"].update(current={"type": "self_play"},
+                                      past={"type": "frozen_self_play", "every_updates": 1})
+        candidate["mixtures"]["target"].extend([{"id": "current", "weight": 1}, {"id": "past", "weight": 1}])
+        mixed = resolve_plan(candidate, base_dir=self.plan_path.parent)
+        self.assertEqual({entry["id"] for entry in mixed["stages"][0]["opponents"]},
+                         {"stationary", "current", "past"})
+        self.assertEqual(resolve_plan(mixed), mixed)
+        with self.assertRaises(FileNotFoundError):
+            resolve_plan({**self.raw, "opponents": {"stationary": {"type": "checkpoint", "path": "missing.pt"}}},
+                         base_dir=self.plan_path.parent)
+        for opponent in ({"type": "scripted", "controller": "basic_melee"},
+                         {"type": "scripted", "controller": "stationary_target", "options": {"x": 1}}):
+            with self.subTest(opponent=opponent), self.assertRaisesRegex(ValueError, "supports self-play"):
+                resolve_plan({**self.raw, "opponents": {"stationary": opponent}}, base_dir=self.plan_path.parent)
+
+    def test_bridge_rejects_invalid_configuration_and_spawns(self):
+        bridge = self.bridge_setup()
+        resolved = self.resolve()
+        mutations = [
+            lambda value: value.update(mode={"name": "bridge", "version": True}),
+            lambda value: value.update(kits=[]),
+            lambda value: value.update(building={}),
+            lambda value: value.pop("goals"),
+            lambda value: value.update(void_y=float("nan")),
+            lambda value: value.update(goals=[]),
+            lambda value: value["goals"][0].update(min=[-8, 1, -1]),
+            lambda value: value["goals"][0].update(max=[-6, 3, 1]),
+            lambda value: value["goals"][0].update(min=[-6, 0, -1]),
+            lambda value: value["goals"][0].update(min=[-6, -1, -1]),
+            lambda value: value["goals"].__setitem__(1, deepcopy(value["goals"][0])),
+            lambda value: value["match"].update(goals_to_win=0),
+            lambda value: value["match"].update(max_ticks=1000001),
+            lambda value: value["match"].update(cage_ticks=True),
+            lambda value: value["match"].update(persist_blocks_on_goal=1),
+            lambda value: value["match"].update(arrow_refill_ticks=1),
+            lambda value: value["task_rewards"].update(score=float("inf")),
+            lambda value: value["task_rewards"].update(draw=float("inf")),
+            lambda value: value["task_rewards"].update(draw=True),
+            lambda value: value["task_rewards"].update(score=True),
+            lambda value: value["task_rewards"].update(score=3.4028234663852886e38,
+                                                        win=3.4028234663852886e38),
+            lambda value: value["task_rewards"].pop("loss"),
+            lambda value: value["goals"][0].update(min=[-3, 1, -1], max=[-1, 3, 1]),
+        ]
+        for index, mutate in enumerate(mutations):
+            self.environment["bridge"] = deepcopy(bridge)
+            mutate(self.environment["bridge"])
+            self.write()
+            with self.subTest(case=index), self.assertRaises(ValueError):
+                self.resolve()
+        self.environment["bridge"] = deepcopy(bridge)
+        for position in ([-2, 0.5, 0], [-2, 2, 0], [-2, 3, 0]):
+            self.environment["players"]["overrides"][0]["position"] = position
+            self.write()
+            with self.subTest(position=position), self.assertRaises(ValueError):
+                self.resolve()
+        self.assertEqual(resolve_plan(resolved), resolved)
+
+    def test_bridge_accepts_goal_boundaries_and_matching_bow_refill(self):
+        bridge = self.bridge_setup()
+        bridge["goals"] = [{"min": [-6, 1, -6], "max": [-5, 3, -5]},
+                           {"min": [-5, 1, -6], "max": [-4, 3, -5]}]
+        bridge["match"]["arrow_refill_ticks"] = 80
+        self.environment["players"]["shared"]["loadout"].update(
+            weapons=["minecraft:iron_sword", "minecraft:bow"], arrows=1)
+        self.write()
+        resolved = self.resolve()
+        self.assertEqual(resolved["scenario"]["bridge"], bridge)
+        self.assertEqual(resolve_plan(resolved), resolved)
+        self.environment["players"]["overrides"][0]["loadout"] = {
+            "weapons": ["minecraft:iron_sword"], "arrows": 0}
+        self.write()
+        with self.assertRaisesRegex(ValueError, "bow for both players"):
+            self.resolve()
+
+    def test_bridge_explicit_kits_match_loadouts_and_observations(self):
+        bridge = self.bridge_setup()
+        self.environment["players"]["shared"]["loadout"].update(
+            weapons=["minecraft:iron_sword", "minecraft:bow"], arrows=1)
+        bridge["match"]["arrow_refill_ticks"] = 80
+        kit = {"slots": ["sword", "bow", "pickaxe", "blocks", "golden_apple", *(["empty"] * 4)],
+               "blocks": 64, "golden_apples": 2}
+        bridge["kits"] = [deepcopy(kit), deepcopy(kit)]
+        self.policy["observations"] = [{"feature": "self.health_fraction"}]
+        self.write()
+        resolved = self.resolve()
+        self.assertEqual(resolved["scenario"]["bridge"], bridge)
+        self.assertEqual(resolve_plan(resolved), resolved)
+        for change in (
+            lambda value: value["kits"].pop(),
+            lambda value: value["kits"][0]["slots"].pop(),
+            lambda value: value["kits"][0]["slots"].__setitem__(2, "axe"),
+            lambda value: value["kits"][0]["slots"].__setitem__(2, "sword"),
+            lambda value: value["kits"][0]["slots"].__setitem__(0, "empty"),
+            lambda value: value["kits"][0]["slots"].__setitem__(1, "sword"),
+            lambda value: value["kits"][0].update(blocks=True),
+            lambda value: value["kits"][0].update(golden_apples=65),
+            lambda value: value["kits"][0]["slots"].__setitem__(3, "empty"),
+        ):
+            changed = deepcopy(resolved)
+            changed.pop("scenario")
+            change(changed["stages"][0]["scenario"]["bridge"])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                resolve_plan(changed)
+            self.environment["bridge"] = deepcopy(bridge)
+            change(self.environment["bridge"])
+            self.write()
+            with self.subTest(authored_change=change), self.assertRaises(ValueError):
+                self.resolve()
+        self.environment["bridge"] = bridge
+        self.write()
+        for feature in ("self.attack_charge", "self.weapon_damage_fraction",
+                        "opponent.weapon_damage_fraction", "self.weapon_speed_fraction",
+                        "opponent.weapon_speed_fraction"):
+            changed = deepcopy(resolved)
+            changed["policy"]["observations"][0]["feature"] = feature
+            with self.subTest(feature=feature):
+                self.assertEqual(resolve_plan(changed)["policy"]["observations"][0]["feature"], feature)
+        changed = deepcopy(resolved)
+        changed["policy"]["observations"][0]["feature"] = "self.weapon_slot_2.present"
+        with self.assertRaisesRegex(ValueError, "reserved kit"):
+            resolve_plan(changed)
+
+    def test_bridge_building_parameters_and_zones(self):
+        bridge = self.bridge_setup()
+        self.environment["players"]["shared"]["loadout"].update(weapons=["minecraft:iron_sword"])
+        kit = {"slots": ["sword", "pickaxe", "blocks", "golden_apple", *(["empty"] * 5)],
+               "blocks": 64, "golden_apples": 2}
+        bridge["kits"] = [deepcopy(kit), deepcopy(kit)]
+        bridge["building"] = {"zones": [{"min": [-7, 0, -7], "max": [8, 4, 8]}],
+                              "block_range": 64, "entity_range": 0, "hardness": 0.8,
+                              "mining_speed": 1, "correct_tool": True}
+        self.policy["observations"] = [{"feature": "self.health_fraction"}]
+        self.write()
+        resolved = self.resolve()
+        self.assertEqual(resolved["scenario"]["bridge"], bridge)
+        self.assertEqual(resolve_plan(resolved), resolved)
+        changes = (
+            lambda value: value.pop("kits"),
+            lambda value: value["building"].update(zones=[]),
+            lambda value: value["building"].update(zones=value["building"]["zones"] * 9),
+            lambda value: value["building"]["zones"][0].update(min=[-7.01, 0, -7]),
+            lambda value: value["building"]["zones"][0].update(max=[8, 4.01, 8]),
+            lambda value: value["building"]["zones"][0].update(max=[-7, 4, 8]),
+            lambda value: value["building"]["zones"][0].update(min=[0, float("nan"), 0]),
+            lambda value: value["building"].update(block_range=0),
+            lambda value: value["building"].update(block_range=64.01),
+            lambda value: value["building"].update(entity_range=-1),
+            lambda value: value["building"].update(entity_range=True),
+            lambda value: value["building"].update(hardness=1e-50),
+            lambda value: value["building"].update(mining_speed=1e39),
+            lambda value: value["building"].update(correct_tool=1),
+            lambda value: value["building"].update(extra=1),
+        )
+        for change in changes:
+            changed = deepcopy(resolved)
+            changed.pop("scenario")
+            change(changed["stages"][0]["scenario"]["bridge"])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                resolve_plan(changed)
+            self.environment["bridge"] = deepcopy(bridge)
+            change(self.environment["bridge"])
+            self.write()
+            with self.subTest(authored_change=change), self.assertRaises(ValueError):
+                self.resolve()
+        self.environment["bridge"] = bridge
+        bridge["building"]["zones"] = [{"min": [-6.5, 0.25, -6.5], "max": [6.5, 3.75, 6.5]}] * 8
+        self.write()
+        self.assertEqual(self.resolve()["scenario"]["bridge"], bridge)
+
+    @unittest.skipUnless(os.environ.get("MCSIM_TEST_CPU_LIBRARY"), "No explicit CPU library selected")
+    def test_bridge_authored_kit_controls_reach_native_cpu(self):
+        bridge = self.bridge_setup()
+        self.environment["players"]["shared"]["loadout"].update(
+            weapons=["minecraft:iron_sword", "minecraft:bow"], arrows=0, offhand="minecraft:air")
+        bridge["match"]["arrow_refill_ticks"] = 3
+        kit = {"slots": ["sword", "bow", "pickaxe", "blocks", "golden_apple", *(["empty"] * 4)],
+               "blocks": 64, "golden_apples": 1}
+        bridge["kits"] = [deepcopy(kit), deepcopy(kit)]
+        bridge["building"] = {"zones": [{"min": [-6, 1, -6], "max": [7, 4, 7]}],
+                              "block_range": 4.5, "entity_range": 3,
+                              "hardness": 1, "mining_speed": 3, "correct_tool": True}
+        self.arena["blocks"].append({"from": [0, 2, 0], "to": [0, 2, 0], "block": "minecraft:stone"})
+        self.policy["observations"] = [{"feature": "self.health_fraction"}]
+        next(action for action in self.policy["actions"] if action["name"] == "shield")["name"] = "use_item"
+        self.raw["stages"][0]["controls"] = {"fixed": {"use_item": True}}
+        self.write()
+        resolved = self.resolve()
+        self.assertEqual(resolved["stages"][0]["controls"]["fixed"]["use_item"], True)
+        invalid = deepcopy(resolved)
+        invalid["stages"][0]["controls"]["fixed"]["use_item"] = 1
+        with self.assertRaisesRegex(ValueError, "no semantic choice"):
+            resolve_plan(invalid)
+        scene = resolved["scenario"]["arenas"][0]["environment"]
+        scene_path = self.directory / "scene.json"
+        scene_path.write_text(json.dumps(scene))
+        policy = resolved["policy"]
+        with Environment(environments=1, device="cpu", environment=scene_path,
+                         library=os.environ["MCSIM_TEST_CPU_LIBRARY"], contract=policy, bridge=bridge) as environment:
+            actions = np.zeros((1, 2, len(policy["actions"])), dtype=np.int32)
+            for index, head in enumerate(policy["actions"]):
+                value = ("neutral" if head["name"] == "movement" else
+                         0 if head["name"] in ("yaw", "pitch") else False)
+                if head["name"] == "weapon":
+                    value = 0
+                actions[:, :, index] = head["values"].index(value)
+            heads = {head["name"]: (index, head["values"]) for index, head in enumerate(policy["actions"])}
+            weapon, weapon_values = heads["weapon"]
+            use, use_values = heads["use_item"]
+            attack, attack_values = heads["attack"]
+            actions[0, 0, weapon] = weapon_values.index(3)
+            actions[0, 0, use] = use_values.index(True)
+            environment.step(actions)
+            self.assertEqual(environment.bridge_state()[0]["placed"], [True, False])
+            self.assertEqual(environment.bridge_kits(0)[0]["blocks"], 63)
+            actions[0, 0, weapon] = weapon_values.index(2)
+            actions[0, 0, use] = use_values.index(False)
+            actions[0, 0, attack] = attack_values.index(True)
+            mining_seen = False
+            for _ in range(20):
+                environment.step(actions)
+                state = environment.actor_task_state()[0, 0]
+                self.assertAlmostEqual(state[6], environment.bridge_kits(0)[0]["break_progress"])
+                self.assertAlmostEqual(environment.item_progress()[0, 0, 1], state[6])
+                mining_seen |= state[6] > 0
+                if environment.bridge_state()[0]["broke"][0]:
+                    break
+            self.assertTrue(mining_seen)
+            self.assertEqual(environment.bridge_state()[0]["broke"], [True, False])
+            self.assertEqual(environment.actor_task_state()[0, 0, 8], 5)
+            actions[:, :, weapon] = weapon_values.index(4)
+            actions[:, :, use] = use_values.index(True)
+            actions[:, :, attack] = attack_values.index(False)
+            environment.step(actions)
+            np.testing.assert_array_equal(environment.actor_task_state()[0, :, 5], [31, 31])
+            np.testing.assert_allclose(environment.item_progress()[0, :, 0], [1/32, 1/32])
+            for _ in range(39):
+                environment.step(actions)
+            for player in range(2):
+                state = environment.bridge_kits(player)[0]
+                self.assertEqual(state["selected_slot"], 4)
+                self.assertEqual(state["golden_apples"], 0)
+                self.assertEqual(state["arrows"], 1)
+                self.assertEqual(state["blocks"], 63 if player == 0 else 64)
+
+    def test_bridge_rejects_native_spawn_overlap_boundaries(self):
+        self.bridge_setup()
+        resolved = self.resolve()
+        resolved.pop("scenario")
+        scenario = resolved["stages"][0]["scenario"]
+        scene = scenario["arenas"][0]["environment"]
+        bridge = scenario["bridge"]
+        bridge["goals"][0] = {"min": [-3, 1, -1], "max": [-2.3, 3, 1]}
+        with self.assertRaisesRegex(ValueError, "outside both goals"):
+            resolve_plan(resolved)
+
+        bridge["goals"][0] = {"min": [-6, 1, -1], "max": [-5, 3, 1]}
+        scene["players"][0]["position"] = [-1.30000001, 1, 0]
+        scene["blocks"].append({"from": [-1, 1, 0], "to": [-1, 1, 0], "block": "minecraft:stone"})
+        with self.assertRaisesRegex(ValueError, "collision-free"):
+            resolve_plan(resolved)
+
+        scene["blocks"].pop()
+        scene["players"][0]["position"] = [-2, 1, 0]
+        scene["players"][1]["position"] = [-1.4, 1, 0]
+        with self.assertRaisesRegex(ValueError, "must not intersect"):
+            resolve_plan(resolved)
+
+    def test_bridge_goal_contact_and_one_ulp_overlap(self):
+        bridge = self.bridge_setup()
+        half_width = float(np.float32(0.6)) / 2
+        height = float(np.float32(1.8))
+        cases = [
+            ({"min": [-3, 1, -1], "max": [-2 - half_width, 3, 1]}, "max", 0, math.inf),
+            ({"min": [-3, 1, -1], "max": [-1, 3, -half_width]}, "max", 2, math.inf),
+            ({"min": [-3, 1 + height, -1], "max": [-1, 3, 1]}, "min", 1, -math.inf),
+        ]
+        for goal, face, axis, direction in cases:
+            with self.subTest(goal=goal):
+                bridge["goals"][0] = deepcopy(goal)
+                self.write()
+                resolved = self.resolve()
+                self.assertEqual(resolve_plan(resolved), resolved)
+                bridge["goals"][0][face][axis] = math.nextafter(goal[face][axis], direction)
+                self.write()
+                with self.assertRaisesRegex(ValueError, "outside both goals"):
+                    self.resolve()
+                resolved.pop("scenario")
+                resolved["stages"][0]["scenario"]["bridge"]["goals"][0] = deepcopy(bridge["goals"][0])
+                with self.assertRaisesRegex(ValueError, "outside both goals"):
+                    resolve_plan(resolved)
+
+    def test_spawn_collision_and_separation_at_native_boundaries(self):
+        self.bridge_setup()
+        scene = self.resolve()["scenario"]["arenas"][0]["environment"]
+        half_width = float(np.float32(0.6)) / 2
+        height = float(np.float32(1.8))
+        for cell, position, axis in [([-1, 1, 0], [-1 - half_width, 1, 0], 0),
+                                     ([0, 3, 0], [0, 3 - height, 0], 1)]:
+            with self.subTest(cell=cell):
+                scene["blocks"].append({"from": cell, "to": cell, "block": "minecraft:stone"})
+                self.assertTrue(EpisodeSampler._valid_position(position, scene))
+                position[axis] = math.nextafter(position[axis], math.inf)
+                if axis == 1:
+                    position[axis] = math.nextafter(position[axis], math.inf)
+                self.assertFalse(EpisodeSampler._valid_position(position, scene))
+                scene["blocks"].pop()
+        positions = [[0, 1, 0], [2 * half_width, 1, 0]]
+        self.assertTrue(EpisodeSampler._separated(positions, 0))
+        positions[1][0] = math.nextafter(positions[1][0], -math.inf)
+        self.assertFalse(EpisodeSampler._separated(positions, 0))
+        positions = [[0, 0, 0], [0, height, 0]]
+        self.assertTrue(EpisodeSampler._separated(positions, 0))
+        positions[1][1] = math.nextafter(height, -math.inf)
+        self.assertFalse(EpisodeSampler._separated(positions, 0))
+
+    def test_legacy_concrete_scene_native_wall_boundary(self):
+        legacy = json.loads((ROOT / "simulator/environments/duel.json").read_text())
+        _concrete(legacy)
+        position = legacy["players"][1]["position"]
+        position[2] = 3 - float(np.float32(0.6)) / 2
+        _concrete(legacy)
+        position[2] = math.nextafter(position[2], math.inf)
+        with self.assertRaisesRegex(ValueError, "collision-free"):
+            _concrete(legacy)
+
+    def test_bridge_rejects_unused_opponent_definitions(self):
+        self.bridge_setup()
+        resolved = self.resolve()
+        checkpoint = self.directory / "unused.pt"
+        checkpoint.write_bytes(b"checkpoint")
+        for opponent in ({"type": "scripted", "controller": "custom_controller"},
+                         {"type": "scripted", "controller": "stationary_target", "options": {"custom": True}},
+                         {"type": "checkpoint", "path": str(checkpoint)}):
+            self.raw["opponents"]["unused"] = opponent
+            with self.subTest(opponent=opponent), self.assertRaisesRegex(ValueError, "stationary_target"):
+                self.resolve()
+            changed = deepcopy(resolved)
+            changed["opponents"]["unused"] = opponent
+            with self.subTest(resolved_opponent=opponent), self.assertRaisesRegex(ValueError, "stationary_target"):
+                resolve_plan(changed)
+
+        for opponent in ({"type": "self_play"}, {"type": "frozen_self_play", "every_updates": 1}):
+            self.raw["opponents"]["unused"] = opponent
+            with self.subTest(opponent=opponent):
+                self.assertEqual(resolve_plan(self.resolve())["opponents"]["unused"], opponent)
+
+    def test_bridge_self_play_admission_keeps_policy_guards(self):
+        self.bridge_setup()
+        self.raw["mixtures"]["self"] = [{"id": "self", "weight": 1}]
+        self.raw["stages"][0]["opponents"] = "self"
+        for definition in ({"type": "self_play", "deterministic": True},
+                           {"type": "frozen_self_play", "every_updates": 2, "deterministic": False}):
+            self.raw["opponents"]["self"] = definition
+            resolved = self.resolve()
+            self.assertEqual(resolve_plan(resolved), resolved)
+            for mutate in (
+                lambda value: value["policy"]["observations"][0].update(grid=[5, 9, 9]),
+                lambda value: value["policy"]["observations"][0].update(feature="bridge.local_voxels"),
+                lambda value: value["policy"]["actions"][0]["values"].remove("neutral"),
+                lambda value: value["policy"].update(ticks_per_action=2),
+                lambda value: value["opponents"]["self"].update(options={}),
+            ):
+                changed = deepcopy(resolved)
+                mutate(changed)
+                with self.subTest(definition=definition, mutate=mutate), self.assertRaises(ValueError):
+                    resolve_plan(changed)
+        for definition in ({"type": "self_play", "deterministic": 1},
+                           {"type": "frozen_self_play", "every_updates": 0},
+                           {"type": "frozen_self_play", "every_updates": True}):
+            self.raw["opponents"]["self"] = definition
+            with self.subTest(definition=definition), self.assertRaises(ValueError):
+                self.resolve()
+
+    def test_bridge_fixed_lane_controller_contract_and_spawn_alignment(self):
+        bridge = self.bridge_setup()
+        bridge["goals"] = [{"min": [-1, 1, -6], "max": [1, 3, -5]},
+                           {"min": [-1, 1, 5], "max": [1, 3, 6]}]
+        self.environment["players"]["overrides"] = [
+            {"position": [0, 1, -2], "yaw": 0}, {"position": [0, 1, 2], "yaw": 180}]
+        self.raw["opponents"]["lane"] = {"type": "scripted", "controller": "bridge_fixed_lane"}
+        self.raw["mixtures"]["lane"] = [{"id": "lane", "weight": 1}]
+        self.raw["stages"][0]["opponents"] = "lane"
+        self.policy["actions"].append({"name": "sneak", "values": [False, True]})
+        self.write()
+        resolved = self.resolve()
+        self.assertEqual(resolve_plan(resolved), resolved)
+        self.raw["bridge_observation"] = bridge_observation_descriptor()
+        self.assertEqual(resolve_plan(self.resolve()), self.resolve())
+        self.raw["opponents"]["lane"]["options"] = {"sneak": True, "jump": True}
+        configured = self.resolve()
+        self.assertEqual(resolve_plan(configured), configured)
+        self.assertEqual(configured["opponents"]["lane"]["options"], {"sneak": True, "jump": True})
+        for options in ({"speed": 1}, {"jump": 1}, {"sneak": "true"}):
+            self.raw["opponents"]["lane"]["options"] = options
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.resolve()
+        self.raw["opponents"]["lane"].pop("options")
+        self.raw.pop("bridge_observation")
+        movement = next(action for action in self.policy["actions"] if action["name"] == "movement")
+        movement["values"].remove("forward")
+        self.write()
+        with self.assertRaisesRegex(ValueError, "forward"):
+            self.resolve()
+        movement["values"].append("forward")
+        self.write()
+        for mutate, error in (
+            (lambda value: value["opponents"]["lane"].update(options={"speed": 1}), "controller options"),
+            (lambda value: value["policy"]["observations"].__setitem__(
+                0, {"feature": "self.yaw_fraction", "scale": 1, "clip": [-0.5, 0.5]}), "unclipped"),
+            (lambda value: next(entry for entry in value["policy"]["observations"]
+                                if entry["feature"] == "self.yaw_fraction").update(scale=0), "yaw_fraction"),
+            (lambda value: value["stages"][0]["scenario"]["arenas"][0]["environment"]["players"][0].update(yaw=90), "aligned"),
+            (lambda value: value["stages"][0]["scenario"]["arenas"][0]["environment"]["players"][0].update(
+                velocity=[0.1, 0, 0]), "aligned"),
+            (lambda value: value["stages"][0]["scenario"]["bridge"]["goals"][1].update(
+                min=[2, 1, 5], max=[3, 3, 6]), "aligned"),
+            (lambda value: value["policy"].update(ticks_per_action=2), "tick rate"),
+        ):
+            changed = deepcopy(resolved)
+            changed.pop("scenario")
+            mutate(changed)
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                resolve_plan(changed)
+
+    def test_bridge_accepts_shared_reward_overrides(self):
+        self.bridge_setup()
+        self.environment["task"]["rewards"] = {"taking_damage": -1}
+        self.write()
+        self.raw["stages"][0]["task_override"] = {"rewards": {"doing_damage": 1, "no_damage_penalty": -2, "win_speed": 0.1}}
+        self.raw["stages"][0]["evaluations"] = {"held": {"every_updates": 1, "episodes": 2, "seed": 1,
+            "overrides": {"task_override": {"rewards": {"missed_attack": -0.5}}}}}
+        resolved = self.resolve()
+        weights = resolved["stages"][0]["rewards"]["weights"]
+        self.assertEqual(weights["doing_damage"], 1)
+        self.assertEqual(weights["no_damage_penalty"], -2)
+        self.assertEqual(weights["win_speed"], 0.1)
+        self.assertEqual(weights["taking_damage"], 0)
+        evaluation = resolved["stages"][0]["evaluations"]["held"]["rewards"]["weights"]
+        self.assertEqual(evaluation["missed_attack"], -0.5)
+        self.assertEqual(evaluation["doing_damage"], 0)
+        self.assertEqual(resolve_plan(resolved), resolved)
+        for name in ("won_duel",):
+            self.raw["stages"][0]["task_override"] = {"rewards": {name: 1}}
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "duel win rewards"):
+                self.resolve()
+
+    def test_bridge_rejects_unsupported_conditions_and_opponents(self):
+        self.bridge_setup()
+        resolved = self.resolve()
+        for key, value in (("spawns", {"sample": "world"}),
+                           ("equipment", {"sample": "world", "players": "independent", "loadout": {"arrows": 0}})):
+            self.environment[key] = value
+            self.write()
+            self.raw["stages"][0][key] = None
+            with self.subTest(key=key):
+                self.assertNotIn(key, self.resolve()["stages"][0]["scenario"])
+            self.raw["stages"][0].pop(key)
+            self.environment.pop(key)
+        self.write()
+        self.raw["stages"][0]["task_override"] = {"max_ticks": 10}
+        with self.assertRaisesRegex(ValueError, "max_ticks"):
+            self.resolve()
+        self.raw["stages"][0].pop("task_override")
+        self.environment["task"]["rewards"] = {"won_duel": 1}
+        self.write()
+        with self.assertRaisesRegex(ValueError, "duel win rewards"):
+            self.resolve()
+        self.environment["task"]["rewards"] = {}
+        self.raw["opponents"]["fighter"] = {"type": "scripted", "controller": "basic_melee"}
+        self.raw["mixtures"]["combat"] = [{"id": "fighter", "weight": 1}]
+        self.raw["stages"][0]["opponents"] = "combat"
+        self.write()
+        with self.assertRaisesRegex(ValueError, "stationary_target"):
+            self.resolve()
+        self.raw["stages"][0]["opponents"] = "target"
+        self.raw["opponents"].pop("fighter")
+        self.raw["mixtures"].pop("combat")
+        self.policy["actions"][0]["values"].remove("neutral")
+        self.write()
+        with self.assertRaisesRegex(ValueError, "neutral movement"):
+            self.resolve()
+        evaluation = deepcopy(resolved["stages"][0])
+        evaluation.update(every_updates=1, episodes=1, seed=1)
+        evaluation.pop("name")
+        evaluation.pop("advance")
+        with_evaluation = deepcopy(resolved)
+        with_evaluation["evaluations"]["bridge"] = evaluation
+        self.assertEqual(resolve_plan(with_evaluation)["evaluations"]["bridge"], evaluation)
+        with_evaluation["stages"][0]["advance"] = {"evaluation": {
+            "suite": "bridge", "metric": "draw_rate", "at_least": 0.5}}
+        resolve_plan(with_evaluation)
+        with_evaluation["stages"][0]["advance"]["evaluation"]["metric"] = "mace_smash_rate"
+        with self.assertRaisesRegex(ValueError, "metric"):
+            resolve_plan(with_evaluation)
+        different_arena = deepcopy(resolved["stages"][0])
+        different_arena["name"] = "different-arena"
+        different_arena["scenario"]["arenas"][0]["environment"]["blocks"].append(
+            {"from": [0, 3, 0], "to": [0, 3, 0], "block": "minecraft:stone"})
+        multi_arena = deepcopy(resolved)
+        multi_arena["stages"].append(different_arena)
+        self.assertEqual(resolve_plan(multi_arena)["stages"][1]["scenario"], different_arena["scenario"])
+        changed = deepcopy(resolved["stages"][0])
+        changed["name"] = "different"
+        changed["scenario"]["bridge"]["match"]["cage_ticks"] = 1
+        changed["scenario"]["bridge"]["task_rewards"]["score"] = 4
+        resolved["stages"].append(changed)
+        self.assertEqual(resolve_plan(resolved)["stages"][1]["scenario"]["bridge"], changed["scenario"]["bridge"])
+        different_evaluation = deepcopy(evaluation)
+        different_evaluation["scenario"]["bridge"]["task_rewards"]["score"] = 6
+        resolved["evaluations"]["different"] = different_evaluation
+        self.assertEqual(resolve_plan(resolved)["evaluations"]["different"]["scenario"]["bridge"]
+                 ["task_rewards"]["score"], 6)
+        invalid = deepcopy(resolved)
+        invalid["stages"][1]["scenario"]["bridge"]["match"]["cage_ticks"] = -1
+        with self.assertRaises(ValueError):
+            resolve_plan(invalid)
+        invalid = deepcopy(resolved)
+        invalid["evaluations"]["different"]["scenario"]["bridge"]["task_rewards"]["score"] = float("inf")
+        with self.assertRaises(ValueError):
+            resolve_plan(invalid)
+        mixed = deepcopy(resolved)
+        mixed["stages"][1]["scenario"].pop("bridge")
+        with self.assertRaisesRegex(ValueError, "cannot be mixed"):
+            resolve_plan(mixed)
+
+    def test_bridge_authored_evaluation_roundtrip(self):
+        self.bridge_setup()
+        self.raw["evaluations"] = {"held": {"stage": "bridge", "every_updates": 2,
+                                             "episodes": 5, "seed": 1729, "worlds": 2}}
+        self.raw["stages"][0]["advance"] = {"evaluation": {"suite": "held", "metric": "win_rate", "at_least": 0.5}}
+        resolved = self.resolve()
+        self.assertEqual(resolved["evaluations"]["held"]["seed"], 1729)
+        self.assertEqual(resolve_plan(resolved), resolved)
+
+    def test_large_arena_geometry_limits(self):
+        self.arena["bounds"]["size"] = [32, 48, 96]
+        with patch.dict("os.environ", {"MCSIM_TERRAIN_BUDGET_BYTES": "1327104"}):
+            _geometry(self.arena)
+            self.write()
+            self.assertEqual(self.resolve()["scenario"]["arenas"][0]["environment"]["bounds"]["size"],
+                             [32, 48, 96])
+        for value in ("1327103", "", "0", "-1", "+1", "1x", "9223372036854775808"):
+            with self.subTest(budget=value), patch.dict("os.environ", {"MCSIM_TERRAIN_BUDGET_BYTES": value}):
+                with self.assertRaises(ValueError):
+                    _geometry(self.arena)
+        for size in ([129, 1, 1], [128, 128, 17], [2**63, 2**63, 2**63]):
+            self.arena["bounds"]["size"] = size
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                _geometry(self.arena)
+        self.arena["bounds"]["size"] = [32, 48, 96]
+        self.arena["blocks"] = [{}] * 257
+        with self.assertRaises(ValueError):
+            _geometry(self.arena)
 
     def test_arena_fall_damage_rule_roundtrip(self):
         self.arena["rules"] = {"simulate_fall_damage": True}

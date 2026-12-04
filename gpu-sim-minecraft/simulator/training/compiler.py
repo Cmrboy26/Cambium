@@ -8,13 +8,19 @@ from copy import deepcopy
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 
-from simulator.training.contract import CAPABILITIES, RULES, resolve_scenario, validate_contract
-from simulator.training.environment import REWARD_NAMES, MAX_MAX_TICKS
+from simulator.training.bridge import _intersects, _player_bounds
+from simulator.training.contract import (BRIDGE_V2_ON_V3, CAPABILITIES, RULES, bridge_observation_descriptor,
+                                         resolve_scenario, validate_contract,
+                                         validate_bridge_observation_descriptor)
+from simulator.training.environment import BRIDGE_UNSUPPORTED_REWARDS, REWARD_NAMES, MAX_MAX_TICKS
+from simulator.training.models import validate_model_descriptor
+from simulator.training.algorithm import validate_algorithm_descriptor
 from simulator.training.plans import (
-    EpisodeSampler, _opponent_mix, _scenario, advance_rule, fields, finite, positive,
+    BridgeEpisodeSampler, EpisodeSampler, _choices, _opponent_mix, _scenario, advance_rule, fields, finite, positive,
 )
 from simulator.training.policies import fixed_indices
 
@@ -30,6 +36,18 @@ CONDITION_FIELDS = ("environment", "spawns", "equipment", "task_override", "oppo
 RESOLVED_CONDITION_FIELDS = ("scenario", "opponents", "controls", "rewards",
                              "environment_name", "arena_names")
 EVALUATION_FIELDS = ("every_updates", "episodes", "seed", "worlds")
+MAX_ARENA_CELLS = 262144
+PORTABLE_ARENA_BYTES_PER_CELL = 9
+DEFAULT_TERRAIN_BUDGET_BYTES = 536870912
+
+
+def _terrain_budget_bytes():
+    value = os.environ.get("MCSIM_TERRAIN_BUDGET_BYTES")
+    if value is None:
+        return DEFAULT_TERRAIN_BUDGET_BYTES
+    if not re.fullmatch(r"[0-9]+", value) or not 1 <= int(value) <= 2**63 - 1:
+        raise ValueError("MCSIM_TERRAIN_BUDGET_BYTES must be a positive decimal integer in range")
+    return int(value)
 
 
 def _name(value, label):
@@ -94,8 +112,10 @@ def _geometry(value):
     bounds = fields(value.get("bounds"), ("min", "size"), "arena bounds")
     origin = _vector(bounds.get("min"), "arena origin", integer=True, limit=4096)
     size = _vector(bounds.get("size"), "arena dimensions", integer=True)
-    if any(not 1 <= extent <= 128 for extent in size) or math.prod(size) > 32768:
-        raise ValueError("Arena dimensions must be 1..128 and at most 32768 cells")
+    if any(not 1 <= extent <= 128 for extent in size) or math.prod(size) > MAX_ARENA_CELLS:
+        raise ValueError("Arena dimensions must be 1..128 and at most 262144 cells")
+    if math.prod(size) * PORTABLE_ARENA_BYTES_PER_CELL > _terrain_budget_bytes():
+        raise ValueError("Terrain buffers exceed MCSIM_TERRAIN_BUDGET_BYTES")
     blocks = value.get("blocks")
     if not isinstance(blocks, list) or len(blocks) > 256:
         raise ValueError("Arena blocks must be at most 256 fill regions")
@@ -164,8 +184,8 @@ def _concrete(value):
     for player in result["players"]:
         if not EpisodeSampler._valid_position(player["position"], result):
             raise ValueError("Initial player must be collision-free inside arena bounds")
-    delta = [abs(a - b) for a, b in zip(*(player["position"] for player in result["players"]))]
-    if delta[0] < 0.6 and delta[2] < 0.6 and delta[1] < 1.8:
+    if _intersects(*_player_bounds(result["players"][0]["position"]),
+                   *_player_bounds(result["players"][1]["position"])):
         raise ValueError("Initial players must not intersect")
     task = _task({"max_ticks": result.get("max_ticks", 300),
                   "rewards": result.get("reward_weights", {})})
@@ -221,7 +241,8 @@ def _snapshots(value, names):
         if ("at_updates" in rule) == ("on_completion" in rule):
             raise ValueError("Snapshot needs exactly one of at_updates or on_completion")
         if "at_updates" in rule:
-            positive(rule["at_updates"], "snapshot at_updates")
+            if type(rule["at_updates"]) is not int or rule["at_updates"] < 0:
+                raise ValueError("snapshot at_updates must be a nonnegative integer")
         elif rule["on_completion"] is not True:
             raise ValueError("Snapshot on_completion must be true")
 
@@ -240,7 +261,9 @@ def _opponents(value, base_dir):
             if not isinstance(opponent.get("options", {}), dict):
                 raise ValueError("Scripted opponent options must be an object")
         elif opponent.get("type") == "checkpoint":
-            fields(opponent, ("type", "path", "sha256", "deterministic"), "checkpoint opponent")
+            fields(opponent, ("type", "path", "sha256", "deterministic", "observation_adapter"), "checkpoint opponent")
+            if "observation_adapter" in opponent and opponent["observation_adapter"] != BRIDGE_V2_ON_V3:
+                raise ValueError("Unsupported checkpoint observation adapter")
             path = Path(_name(opponent.get("path"), "Opponent checkpoint path"))
             path = (path if path.is_absolute() else base_dir / path).resolve()
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -262,15 +285,91 @@ def _opponents(value, base_dir):
     return result
 
 
+def _structured_opponents(value):
+    if not isinstance(value, dict) or not value or any(
+            not isinstance(opponent, dict) or (
+                opponent.get("type") not in ("self_play", "frozen_self_play", "checkpoint") and
+                (opponent.get("type") != "scripted"
+                 or opponent.get("controller") not in ("stationary_target", "bridge_fixed_lane")
+                 or (opponent.get("controller") == "stationary_target" and opponent.get("options", {}))))
+            for opponent in value.values()):
+        raise ValueError("Structured Bridge supports self-play, checkpoint and scripted stationary_target or bridge_fixed_lane opponents only")
+
+
+def _resolved_scenario(value):
+    scenario = _scenario(value, prepare_bridge_sampling=True)
+    if "bridge" in scenario and any(scenario.get(name) for name in ("spawns", "equipment")):
+        BridgeEpisodeSampler(scenario, 1, 0)
+    return scenario
+
+
+def _validate_bridge_opponents(policy, scenario, opponents):
+    if policy["ticks_per_action"] != 1:
+        raise ValueError("Bridge research requires ticks_per_action 1")
+    kits = scenario["bridge"].get("kits", [])
+    reserved = {index for kit in kits for index, item in enumerate(kit["slots"])
+                if item in ("pickaxe", "blocks", "golden_apple")}
+    if reserved:
+        for observation in policy["observations"]:
+            feature = observation["feature"]
+            if any(feature.startswith(f"self.weapon_slot_{slot}.") for slot in reserved):
+                raise ValueError("Bridge reserved kit items cannot use slot attribute observations")
+    for action in policy["actions"]:
+        name, choices = action["name"], action["values"]
+        neutral = "neutral" if name == "movement" else 0 if name in ("yaw", "pitch", "weapon") else False
+        if neutral not in choices:
+            raise ValueError(f"Bridge stationary opponent requires a neutral {name} choice")
+    players = scenario["arenas"][0]["environment"]["players"]
+    if "weapon" in policy["action_names"] and any(player["loadout"].get("selected", 0) != 0 for player in players):
+        raise ValueError("Bridge stationary opponent requires initial weapon slot 0")
+    sampled = scenario.get("equipment", {}).get("loadout", {})
+    if ("weapon" in policy["action_names"] and "selected" in sampled
+            and any(value != 0 for value in _choices(sampled["selected"]))):
+        raise ValueError("Bridge stationary opponent requires sampled initial weapon slot 0")
+    for opponent in opponents.values():
+        if opponent.get("type") in ("self_play", "frozen_self_play", "checkpoint"):
+            continue
+        if (opponent.get("type") != "scripted"
+                or opponent.get("controller") not in ("stationary_target", "bridge_fixed_lane")
+                or (opponent.get("controller") == "stationary_target" and opponent.get("options", {}))):
+            raise ValueError("Bridge requires self-play or stationary_target or bridge_fixed_lane opponents")
+        if opponent["controller"] == "bridge_fixed_lane":
+            from simulator.training.controllers import BridgeFixedLaneController
+
+            if any(key in scenario.get("spawns", {}) for key in ("region", "yaw")):
+                raise ValueError("bridge_fixed_lane does not support sampled spawn positions or yaw")
+            controller = BridgeFixedLaneController(policy, count=1, seed=0, options=opponent.get("options", {}))
+            if controller.place_blocks:
+                kits = scenario["bridge"].get("kits", [])
+                if ("building" not in scenario["bridge"] or len(kits) != 2 or any(
+                        controller.block_slot >= len(kit["slots"])
+                        or kit["slots"][controller.block_slot] != "blocks" or kit["blocks"] < 1 for kit in kits)):
+                    raise ValueError("bridge_fixed_lane block placement requires blocks in both configured kit slots")
+            if controller.attack_nearby and (len(kits) != 2 or any(
+                    controller.sword_slot >= len(kit["slots"]) or kit["slots"][controller.sword_slot] != "sword"
+                    for kit in kits)):
+                raise ValueError("bridge_fixed_lane attack_nearby requires swords in both configured kit slots")
+            goals = scenario["bridge"]["goals"]
+            for player, spawn in enumerate(players):
+                yaw = (spawn.get("yaw", 0) + 180) % 360 - 180
+                goal = goals[1 - player]
+                position = spawn["position"]
+                if (yaw not in (0, -180) or not goal["min"][0] <= position[0] <= goal["max"][0]
+                        or any(spawn.get("velocity", [0, 0, 0])[axis] != 0 for axis in (0, 2))
+                        or (yaw == 0 and goal["min"][2] <= position[2])
+                        or (yaw == -180 and goal["max"][2] >= position[2])):
+                    raise ValueError("bridge_fixed_lane requires north/south spawns facing aligned opposing goals")
+
+
 def _resolved_condition(value, policy, opponents):
     result = deepcopy(value)
-    scenario = fields(result.get("scenario"), ("arenas", "spawns", "equipment"), "resolved scenario")
+    scenario = fields(result.get("scenario"), ("arenas", "spawns", "equipment", "bridge"), "resolved scenario")
     if not isinstance(scenario.get("arenas"), list):
         raise ValueError("Resolved scenario needs concrete arenas")
     for arena in scenario["arenas"]:
         fields(arena, ("environment", "weight"), "resolved arena")
         arena["environment"] = _concrete(arena.get("environment"))
-    result["scenario"] = _scenario(scenario)
+    result["scenario"] = _resolved_scenario(scenario)
     _opponent_mix(result.get("opponents"), opponents)
     controls = fields(result.get("controls", {"fixed": {}}), ("fixed",), "controls")
     fixed_indices(policy, controls)
@@ -279,6 +378,10 @@ def _resolved_condition(value, policy, opponents):
     if reward.get("mode") != "replace" or set(reward.get("weights", {})) != set(REWARD_NAMES):
         raise ValueError("Resolved rewards must explicitly replace all reward weights")
     result["rewards"] = {"mode": "replace", "weights": _rewards(reward["weights"])}
+    if "bridge" in result["scenario"]:
+        if any(result["rewards"]["weights"][name] for name in BRIDGE_UNSUPPORTED_REWARDS):
+            raise ValueError("Bridge does not support duel win rewards")
+        _validate_bridge_opponents(policy, result["scenario"], opponents)
     for arena in result["scenario"]["arenas"]:
         if arena["environment"]["reward_weights"] != result["rewards"]["weights"]:
             raise ValueError("Resolved environment and stage rewards disagree")
@@ -310,14 +413,25 @@ def _resolved_evaluations(value, policy, opponents):
 
 def _resolved(value, base_dir):
     fields(value, ("format", "version", "name", "seed", "policy", "learner", "opponents",
-                   "stages", "evaluations", "scenario", "snapshots"), "resolved experiment")
+                   "stages", "evaluations", "scenario", "snapshots", "bridge_observation", "model",
+                   "algorithm"), "resolved experiment")
     _version(value, "minecraft_sim_experiment", 1, "resolved experiment")
     result = deepcopy(value)
     result["name"] = _name(result.get("name"), "Experiment name")
     result["seed"] = _seed(result.get("seed"), "Experiment seed")
     result["policy"] = _policy(result.get("policy"))
     result["learner"] = _learner(result.get("learner", {}))
+    if "model" in result:
+        result["model"] = validate_model_descriptor(result["model"])
+    if "algorithm" in result:
+        result["algorithm"] = validate_algorithm_descriptor(result["algorithm"])
+    if "bridge_observation" in result:
+        result["bridge_observation"] = validate_bridge_observation_descriptor(result["bridge_observation"])
+        _structured_opponents(result.get("opponents"))
     result["opponents"] = _opponents(result.get("opponents"), base_dir)
+    if (any("observation_adapter" in opponent for opponent in result["opponents"].values())
+            and result.get("bridge_observation") != bridge_observation_descriptor(3)):
+        raise ValueError("The Bridge v2-on-v3 opponent adapter requires a version-3 Bridge plan")
     evaluations = _resolved_evaluations(result.get("evaluations", {}), result["policy"], result["opponents"])
     result["evaluations"] = evaluations
     stages = result.get("stages")
@@ -344,6 +458,16 @@ def _resolved(value, base_dir):
         stages[index] = _resolved_condition(stage, result["policy"], result["opponents"])
     if "scenario" in result and result["scenario"] != stages[0]["scenario"]:
         raise ValueError("Experiment default scenario must equal its first stage")
+    conditions = [*stages, *evaluations.values(),
+                  *(suite for stage in stages for suite in stage.get("evaluations", {}).values())]
+    if ("bridge_observation" not in result and any("bridge" in condition["scenario"] for condition in conditions)
+            and any(opponent.get("type") == "checkpoint" for opponent in result["opponents"].values())):
+        raise ValueError("Scalar Bridge requires stationary_target, bridge_fixed_lane or self-play opponents; checkpoints require structured observations")
+    if "bridge_observation" in result and any("bridge" not in condition["scenario"] for condition in conditions):
+        raise ValueError("Structured Bridge requires Bridge stages and evaluations only")
+    if (any("bridge" in condition["scenario"] for condition in conditions)
+            and any("bridge" not in condition["scenario"] for condition in conditions)):
+        raise ValueError("Bridge stages and evaluations cannot be mixed with duel conditions")
     result["scenario"] = deepcopy(stages[0]["scenario"])
     return result
 
@@ -381,7 +505,7 @@ class _Authoring:
         raw, path = self.read(reference, self.base_dir)
         if path not in self.environments:
             fields(raw, ("format", "version", "minecraft", "name", "arena", "players",
-                         "spawns", "equipment", "task"), "environment")
+                         "spawns", "equipment", "task", "bridge"), "environment")
             _version(raw, "minecraft_sim_environment", 2, "environment")
             _name(raw.get("name"), "Environment name")
             arena = self.arena(raw.get("arena"), path.parent)
@@ -399,11 +523,11 @@ class _Authoring:
             task = _task(raw.get("task", {}))
             concrete.update(max_ticks=task["max_ticks"], reward_weights=task["rewards"])
             scenario = {"arenas": [{"environment": _concrete(concrete), "weight": 1}]}
-            for component in ("spawns", "equipment"):
+            for component in ("spawns", "equipment", "bridge"):
                 if component in raw:
                     scenario[component] = deepcopy(raw[component])
             self.environments[path] = {
-                "scenario": _scenario(scenario), "environment_name": raw["name"], "arena_names": [arena["name"]],
+                "scenario": _resolved_scenario(scenario), "environment_name": raw["name"], "arena_names": [arena["name"]],
             }
         return deepcopy(self.environments[path])
 
@@ -417,6 +541,9 @@ class _Authoring:
         else:
             result = {key: deepcopy(base[key]) for key in RESOLVED_CONDITION_FIELDS if key in base}
         scenario = result["scenario"]
+        changes = fields(value.get("task_override", {}), ("max_ticks", "rewards"), "task override")
+        if "bridge" in scenario and "max_ticks" in changes:
+            raise ValueError("Bridge does not support max_ticks task overrides")
         for component in ("spawns", "equipment"):
             if component in value:
                 if value[component] is None:
@@ -427,11 +554,10 @@ class _Authoring:
                     scenario[component] = _patch(scenario.get(component, {}), value[component])
         concrete = scenario["arenas"][0]["environment"]
         task = {"max_ticks": concrete["max_ticks"], "rewards": concrete["reward_weights"]}
-        changes = fields(value.get("task_override", {}), ("max_ticks", "rewards"), "task override")
         task.update(changes)
         task = _task(task)
         concrete.update(max_ticks=task["max_ticks"], reward_weights=task["rewards"])
-        result["scenario"] = _scenario(scenario)
+        result["scenario"] = _resolved_scenario(scenario)
         if base is not None and "opponents" not in value:
             result["opponents"] = deepcopy(base["opponents"])
         else:
@@ -490,8 +616,12 @@ def resolve_experiment(value, base_dir):
     if value.get("format") == "minecraft_sim_experiment":
         return _resolved(value, base_dir)
     fields(value, ("format", "version", "name", "seed", "policy", "environment", "learner",
-                   "opponents", "mixtures", "stages", "evaluations", "snapshots"), "training plan")
+                   "opponents", "mixtures", "stages", "evaluations", "snapshots", "bridge_observation", "model",
+                   "algorithm"), "training plan")
     _version(value, "minecraft_sim_training_plan", 2, "training plan")
+    if "bridge_observation" in value:
+        validate_bridge_observation_descriptor(value["bridge_observation"])
+        _structured_opponents(value.get("opponents"))
     authoring = _Authoring(base_dir)
     policy, _ = authoring.read(value.get("policy"), base_dir)
     policy = _policy(policy)
@@ -514,6 +644,12 @@ def resolve_experiment(value, base_dir):
     }
     if "snapshots" in value:
         result["snapshots"] = deepcopy(value["snapshots"])
+    if "bridge_observation" in value:
+        result["bridge_observation"] = deepcopy(value["bridge_observation"])
+    if "model" in value:
+        result["model"] = validate_model_descriptor(value["model"])
+    if "algorithm" in value:
+        result["algorithm"] = validate_algorithm_descriptor(value["algorithm"])
     named_stages = {}
     for stage in stages:
         fields(stage, (*CONDITION_FIELDS, "name", "advance", "evaluations", "snapshots"), "stage")

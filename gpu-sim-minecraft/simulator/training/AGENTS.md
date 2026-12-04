@@ -15,12 +15,362 @@ optimization is not implemented. Historical shared-self-play code is isolated in
 [compatibility_training.py](compatibility_training.py) for regression fixtures;
 it is not the public training entry point. Common PPO/GAE lives in [ppo.py](ppo.py).
 
+## Experimental Bridge Batches
+
+`Environment(..., bridge=configuration)` opts into a direct, host-staged
+Bridge experiment. The research collector also accepts the fixed, static
+[authored Bridge plan](../setups/curricula/bridge/static-lane.json). CPU and CUDA batches use the shared
+Bridge tick and own match state independently per world. CUDA transfers controls,
+player state, match state and compact ordered terrain edit events through the
+host in host-staged mode; it does not transfer a terrain grid per tick. The opt-in
+resident path also supports structured Bridge as described below. Normal duel batches are unchanged.
+
+Authored Bridge environments place this configuration in their `bridge` field;
+the resolved scenario retains it separately from the native scene. The supported
+research subset has one arena per stage, fixed Bridge kits and fixed or sampled
+spawns/loadouts, with existing scalar policy features or the opt-in local voxel model.
+Generic combat and shaping reward
+weights are supported; `won_duel` is rejected.
+Supported opponents are stationary targets, fixed-lane runners, compatible
+structured Bridge checkpoints, and current or frozen self-play. The fixed-lane runner follows its initial north/south heading;
+it is not a general navigation controller. Its optional boolean `jump` and
+`sneak` settings hold those controls for the entire episode (default false).
+Enabled controls require the corresponding action head and true choice.
+The optional `place_blocks: true` and explicit integer `block_slot` select that
+slot, hold `use_item`, and turn the pitch toward 90 degrees down while following
+the lane. Both kits must contain blocks in that slot, building must be enabled,
+and the policy must expose pitch and the required action choices. This simple
+runner does not plan placement or navigate around obstacles. Opponent mixture
+weights select a controller independently at each episode reset, so
+their proportions are expected probabilities, not exact per-batch quotas. The [building/items plan](../setups/curricula/bridge/building-voxel-selfplay.json)
+uses the experimental kit, building and local-voxel subsets.
+Bridge `task_rewards` provide score, win, loss and optional draw signals; match-clock endings
+are terminal, while an external limit truncates and bootstraps the final
+observation. Training logs match outcomes and learner-only shared reward breakdowns.
+Environment `task.rewards` and stage/evaluation `task_override.rewards` set the
+shared weights; the override replaces the entire shared map and omitted terms are
+zero. These are additive with `bridge.task_rewards`. Damage and attack events are
+captured before respawn; `death` pays for each Bridge death, including void deaths.
+`win_speed` pays the winner once, scaled by the remaining fraction of the Bridge
+match clock. `episode_timeout` and `no_damage_penalty` pay both players at the
+Bridge match-clock limit or external truncation, not on a goal-limit finish; a
+clock-expiry draw receives both the draw reward and any timeout reward.
+No-damage state spans the whole
+match, including round resets. Shaping uses the external `max_ticks` as its budget
+and does not pay on terminal, truncation, respawn or goal-reset ticks.
+The per-rollout `bridge_goals_for`, `bridge_goals_against`, `bridge_wins`,
+`bridge_losses` and `bridge_draws` counters are relative to the learner's seat.
+Fixed-scenario evaluation and version-4 website replay are supported. Stages
+and evaluations may use different fixed Bridge configurations, including task
+rewards and match rules. A changed Bridge scenario recreates worlds at the stage
+boundary; evaluation uses its own batch. Replay
+export runs a separate sampled match; it is not a recording of an in-progress
+training world. Bridge `task_override.max_ticks` remains unsupported.
+Fabric has experimental absolute Bridge replay; input replay and live
+Bridge matches remain unsupported. Bridge checkpoints preserve reset counters
+and resume with fresh episodes; checkpoints missing those counters cannot be resumed.
+Structured opponent sampling retains independent checkpointed per-actor RNG streams,
+but its batched categorical sampler produces different action sequences from the
+older per-head multinomial sampler, including after resuming an older checkpoint.
+
+The optional `opponent_score`, `toward` and `away` task reward fields and the
+version-2 structured observation are specified in
+[Bridge mode](../../docs/bridge_mode_v1.md). `toward` and `away` are nonnegative
+independent weights; zero disables either term. The version-2 input requires
+`actor_task_state_version: 1` and uses new, incompatible model weights. The
+portable version-3 descriptor retains the version-2 feature layout but has a
+distinct checkpoint identity and supports host and resident sampling. The
+version-4 descriptor appends own respawn age, clipped at 100 ticks, with its
+own checkpoint identity and the lifecycle specified in Bridge mode. Its
+18-feature model weights are incompatible with versions 1–3. The global lane
+tensor is deferred. The shared [descriptor registry](../../contracts/bridge_observation_descriptors.json)
+owns the exact published descriptors; regenerate Java fingerprints with
+`python -B scripts/generate-contract.py` and explicitly implement or reject
+each live layout. A registry entry does not automatically imply live support.
+The native item tick and actor-state/geometry encoders can be reused by other task
+implementations, but ordinary authored duel plans do not yet enable those item
+mechanics or append the new features to their policy contract.
+
+A version-3 Bridge plan can explicitly set `"observation_adapter":
+"bridge_v2_on_v3"` on a checkpoint opponent to use a legacy version-2
+`bridge_voxel` policy with the shared 17-feature layout. The original checkpoint
+and descriptor remain unchanged; opponent provenance records both the source
+and input descriptors and the adapter. Other descriptor pairs and registered
+agent checkpoints are rejected. This is inference-only, not a learner
+checkpoint migration or exact RNG/CPU-CUDA continuation. Resident inputs may
+differ numerically from host inputs. Omit the adapter for strict descriptor
+equality. Original checkpoint paths and hashes must remain available.
+
+The [spatial](../setups/curricula/colten/bridge-spatial-voxel-resident.json)
+and [deep](../setups/curricula/colten/bridge-deep-voxel-resident.json) resident
+comparison plans preserve the generated-progressive-objectives curriculum and
+adapt its BDuel2/BDuel3 opponents. Both use registered PPO with resident
+sampling; only the model architecture differs. On a CUDA compute node, for
+example:
+
+```sh
+python -B -m simulator.training.train \
+  --plan simulator/setups/curricula/colten/bridge-spatial-voxel-resident.json \
+  --device cuda --rollout-backend cuda-resident --envs 256 --rollout-steps 64 \
+  --updates 200 --trusted-model-module simulator.training.agents.example_actor_critic \
+  --library /path/to/minecraft_sim_training.so --output simulator/training/runs/bridge-spatial-resident
+```
+
+For the deep run, select `bridge-deep-voxel-resident.json`, trust
+`simulator.training.agents.deep_voxel_agent`, and use a separate output
+directory. Both plans require the original BDuel2/BDuel3 snapshots named in
+the plan. These are fresh experiments, not resumes of the version-2 host runs.
+Changing world count changes the number of transitions per update and therefore
+the experience between evaluation and curriculum checks; compare the two new
+runs at matching world counts and transition budgets.
+
+The [HBridge1.2 spatial](../setups/curricula/colten/hbridge1.2-spatial-voxel.json)
+and [deep](../setups/curricula/colten/hbridge1.2-deep-voxel.json) plans instead
+preserve the HBridge1.2 arena, opponents, rewards, evaluations and completion
+criteria while selecting these agents and resident PPO. For a matched fresh
+comparison, use `--envs 8192 --rollout-steps 128 --minibatch-size 4096 --lr
+0.0003` for both. The original completion gate can end either run at or after
+600 updates, even when a higher `--updates` maximum is supplied.
+
+For isolated inference integration, `python -m simulator.training.serve
+<checkpoint> --bridge-protocol --port 8766` opts into loopback protocol 2.
+`/info` exposes the scalar contract, exact structured descriptor and both hashes.
+`/act` requires those hashes, a session, tick, unique player-seat indices and
+`observations` with scalar, match and `[player,5,9,9]` categorical voxel arrays.
+One or two seats are supported. The service validates the checkpoint's concrete
+Bridge rules against its arena before serving and preserves the separate match
+clock and external training cutoff. It reuses the structured checkpoint
+controller and rejects malformed shapes, categories and incompatible checkpoints.
+The ordinary `Policy` and duel configuration paths still reject Bridge. The
+Java structured client and pure encoders support descriptor
+versions 1, 2, 3 and 4. The experimental Minecraft world controller is wired but
+not validated in-game; `minecraft_bridge_supported` remains false.
+`Environment.item_progress()` exposes the actor's current eating and mining
+fractions in any host-staged batch; `actor_task_state()` exposes pose, countdown,
+mining progress and item delays for `actor_task_observations()` with task-chosen
+targets. In ordinary duels the item actions are not enabled, so mining is zero.
+
+For a bounded CPU plumbing check, choose a new output directory and run:
+
+```sh
+python -B -m simulator.training.train --plan simulator/setups/curricula/bridge/static-lane.json --device cpu --rollout-backend host --envs 2 --updates 1 --rollout-steps 16 --max-ticks 16 --threads 1 --replay-every 0 --library /path/to/minecraft_sim_training.so --output /path/to/new-run
+```
+
+The configuration is a JSON-compatible object with exactly these fields:
+
+```json
+{
+  "mode": {"name": "bridge", "version": 1},
+  "goals": [
+    {"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+    {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}
+  ],
+  "void_y": -2,
+  "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+            "persist_blocks_on_goal": true, "arrow_refill_ticks": 0},
+  "task_rewards": {"score": 2.0, "win": 5.0, "loss": -3.0}
+}
+```
+
+These goal boxes fit `simulator/tests/reset_environment.json`; other arenas
+must supply their own valid boxes and safe spawns. A positive
+`arrow_refill_ticks` requires a bow in both scene loadouts; zero disables
+refill. Once the last arrow is fired, the timer starts on the next match tick
+and restores one arrow at the end of the configured number of empty ticks.
+`bridge_state()` returns scores, clock, cage, outcomes and the last tick's
+score/death/reset/place/break events. `step()`
+returns configured Bridge task rewards plus any enabled shared reward weights.
+The Bridge match clock produces `terminated`; the constructor's separate
+`max_ticks` is an external `truncated` cutoff, retaining the final observation.
+`reset(mask)` resets only selected matches. `configure_bridge(configuration)`
+also enables the mode on an existing batch and resets all worlds.
+
+Optional `kits` is a two-element array, one per player, whose objects contain
+`slots`, `blocks`, `golden_apples` and optional `pickaxe_material`. Slot names are `empty`, `sword`, `bow`,
+`pickaxe`, `blocks` or `golden_apple`; nonempty names are unique. Counts are
+integers from 0 to 64 and require the corresponding slot when positive. A kit
+must match the scene loadout exactly: sword and bow slots contain the matching
+weapon, while all other kit slots contain `minecraft:air` placeholders. The
+scene loadout still owns the initial selected slot and initial arrow count.
+Pickaxe material is `wooden`, `stone`, `copper`, `golden`, `iron`, `diamond`,
+or `netherite`; omission means `diamond` for legacy kits. An explicit material
+requires a pickaxe slot.
+For example, the following kit corresponds to scene weapons
+`["minecraft:diamond_sword", "minecraft:bow", "minecraft:air", "minecraft:air", "minecraft:air"]`:
+
+```json
+{"slots": ["sword", "bow", "pickaxe", "blocks", "golden_apple"],
+ "blocks": 64, "golden_apples": 2}
+```
+
+`bridge_kits(player)` is privileged diagnostic state for one player index,
+including item counts, selected slot and refill progress; it is not a policy
+observation. Death restores only that player's kit, a nonwinning goal restores
+both, and a full reset restores selected matches. Without the optional building
+configuration block placement and mining are disabled; pickaxe melee remains
+available. Holding use with a
+golden apple selected consumes one after 32 ticks; release, slot change, death
+or cage filtering cancels use. The experimental subset grants four absorption
+points and regeneration for 100 ticks, with absorption lasting up to 2400 ticks.
+Death, goal and match resets clear the affected players' transient effects.
+General effects and structured score observations remain unimplemented.
+For reserved non-weapon slots, the adapter rejects legacy equipment observations
+and weapon-slot features for those slots rather than reporting their
+`minecraft:air` placeholders as the actual kit items. The native adapter exposes
+selected-item attack charge, damage and speed from the actual held item.
+
+Optional `building` requires explicit kits and takes one to eight half-open
+build zones, `block_range`, `entity_range`, `hardness`, `mining_speed` and
+`correct_tool`. For example:
+
+```json
+{"zones": [{"min": [-3, 0, -3], "max": [4, 4, 4]}],
+ "block_range": 4.5, "entity_range": 3.0,
+ "hardness": 0.8, "mining_speed": 1.0, "correct_tool": true}
+```
+
+Zones must lie inside the arena. Only ordinary full cubes are targeted; base
+blocks are protected and only placed overlays can be broken. Placement consumes
+one block only on success and checks player occupancy and the zone. Mining uses
+the explicitly supplied hardness/speed/tool values and the grounded/airborne
+multiplier; it does not implement tool materials, effects, fluids, enchantment,
+durability or drops. Pickaxe entity attacks use material-derived vanilla combat
+attributes and the shared attack cooldown; block targets use held mining. Held use
+repeats after four ticks; mining cancels on release, target change or a different
+held item, but identical items in different slots retain progress.
+This is an experimental subset, not a claim of captured vanilla or Hypixel parity.
+Configure building before registering CUDA observation buffers.
+
+Golden-apple state changes the native `PlayerState` layout. Rebuild all native
+consumers together; older raw native captures are not compatible and must be
+recaptured with the matching build.
+
+Concrete episode descriptions include `experimental_bridge` and are rejected
+by the ordinary scene loader; the research collector configures Bridge through
+the dedicated API instead. Aggregate duel reward totals and duel behavior metrics
+reject Bridge; per-step shared reward totals are supported. The additive native calls include
+`mcsim_configure_bridge`, `mcsim_bridge_state`, `mcsim_bridge_kits` and
+`mcsim_bridge_local_voxels`; `Environment.bridge_local_voxels()` returns a
+`uint8` array shaped `[world, 2, 5, 9, 9]` from the current host state.
+`mcsim_build_info` advertises
+`bridge_host_batch_version: 3` for mutable building and
+`bridge_local_voxels_version: 1` for the grid, and `bridge_shared_reward_version: 1`
+for shared rewards. `bridge_pickaxe_mechanics_version: 1` is required for kits
+with a pickaxe; rebuild older libraries. Older libraries reject nonzero Bridge shared weights. Focused CPU and T4 checks
+cover the experimental host batch; see the [Phase 1 tracker](../../docs/BRIDGE_PHASE1_CHECKLIST.md)
+
+The public JSON-based training ABI remains 5. The internal Bridge rules and
+mining-state layouts changed; rebuild CPU and CUDA together and do not restore
+raw resident diagnostics from a different native source hash.
+for evidence and remaining integration and conformance gates.
+
 The native library exposes a small C ABI through `ctypes`, without pybind11 or
 Python development headers. CPU worlds use OpenMP when available, sequential
-execution otherwise. CUDA training still stages controls/state through host
-memory; observations/rays/rewards run on CPU. Do not present physics benchmark
+execution otherwise. Host collection stages CUDA controls/state through host
+memory; the opt-in resident path keeps supported duel rollouts on CUDA. Do not present physics benchmark
 rates as full PPO rates. Research collection covers rollout setup, decisions,
 physics, rewards, episode resets and GAE; replay is timed separately.
+
+`Environment.observe_base_cuda()` is a diagnostic returning a CUDA float32
+tensor `[worlds, 2, 22]` with raw base features, not the configured policy
+projection. It requires the batch's CUDA device to be current and synchronizes
+the device before and after observation; it is not graph-capture compatible,
+used by PPO or a throughput optimization. Set `MCSIM_TEST_CUDA_LIBRARY` to the freshly built CUDA training
+library when running `python -B -m unittest simulator.training.test_cuda_observation -v`
+on a GPU. The CUDA cases are skipped without that explicit library selection.
+
+`Environment.register_cuda_observations(output=None)` registers a reusable
+contiguous CUDA float32 tensor `[worlds, 2, observation_dim]` for the configured
+policy. Registration validates shape, dtype, device and storage and may block;
+the environment retains the tensor. `observe_cuda_async()` writes the same
+tensor on PyTorch's current stream without a device-wide synchronization or a
+host transfer in that call. It supports legacy and descriptive policy layouts,
+including clipping and one-hot projection. Do not resize, move or change the
+registered tensor; register a replacement instead. All environment calls after
+registration, including close, must occur on the registration thread.
+
+Same-stream consumers are ordered automatically. A different consumer stream
+must wait for the producer stream, record the tensor on the consumer stream for
+allocator lifetime, and complete before another observation overwrites the
+buffer. Closing waits for pending native observation work, not arbitrary
+downstream consumer operations. `wait_cuda_observations()` waits for the latest
+native observation and reports errors without a device-wide synchronization.
+CUDA graph capture is rejected. Normal training remains host-staged by default;
+the resident path described below explicitly opts into the additional APIs.
+
+After registering observations, `Environment.register_cuda_actions()` accepts
+or allocates a contiguous int32 CUDA tensor `[worlds, 2, action_heads]` on the
+same device. Fill it on the stream used by `decode_cuda_actions_async()` or
+explicitly order the producer stream first. The tensor is retained and cannot
+be resized or moved while registered. `wait_cuda_actions()` checks the sticky
+invalid-action status; after handling an error, call
+clear_cuda_action_status()` before reuse. These methods alone only validate and
+decode actions.
+
+`Environment.register_cuda_resident()` registers rewards, termination,
+truncation, losses, contribution and reset-mask tensors after registering
+observations and actions. Bridge additionally requires the portable version-3 or version-4
+descriptor and registers match, voxel, score and task-reward tensors.
+For duels, `register_cuda_resident(behavior_events=True)` additionally registers
+the raw per-player wind impulse, mace-smash and grounded events used by evaluation.
+This requires `cuda_resident_behavior_version: 1`; behavior buffers cannot be
+re-registered without recreating the environment.
+For Bridge, `register_cuda_resident(descriptor, bridge_events=True)` optionally
+adds the raw death, respawn, placement, break and round-reset flags; it requires
+`cuda_resident_bridge_events_version: 1`. Score events remain in the existing
+score buffer. Registered trainers request named events through their collection
+requirements; only then does the collector register the additional buffer.
+`step_cuda_resident_async()` advances one tick and
+returns the registered observations and outputs; `reset_cuda_resident_async()`
+resets the worlds selected by the uint8 mask and overwrites observations.
+Outputs are reusable aliases: consume or copy final observations and rewards
+before stepping or resetting again. All buffers must remain unchanged, on the
+registered device and alive until the environment closes; same-stream ordering
+and cross-stream consumer obligations are the same as for observations.
+The reset snapshots the initial per-world spawn/loadout and does not resample.
+Once activated, host state-dependent operations are rejected. The sticky status
+also reports finished-world, invalid-reset-mask, observation-encoding and
+reset-counter-overflow errors via
+`wait_cuda_actions()`. Check errors before using a rollout; setup, boundary
+checks, and close may synchronize. Graph capture is not supported.
+
+Use `--rollout-backend cuda-resident` with `--device cuda` for the opt-in PPO
+path. It requires one arena per stage and fixed or world-sampled spawns/loadouts.
+Duel and portable structured Bridge stages support `stationary_target`,
+current-policy `self_play`, compatible checkpoint opponents and frozen self-play.
+Bridge stages also support `bridge_fixed_lane`. Other opponents, multi-arena stages, and per-episode spawn/equipment
+sampling remain on the host path. `--rollout-backend auto` selects the resident
+path only when supported and otherwise logs and records its fallback reason;
+`host` is the default. Eligibility is checked before activation, not as a
+mid-rollout recovery mechanism. Rollouts retain final observations for timeout
+bootstrap, or registered PPO's pre-reset values, and materialize
+episode/reward summaries at update boundaries.
+Seat and opponent selection use deterministic per-world episode counters;
+learner and self-play sampling use separate checkpointed PyTorch generators.
+Sequences are reproducible for a given backend and seed but differ from the host
+sampler. Checkpoints record the effective backend and cannot resume under another
+backend; `--initialize` starts a new run instead. Resume starts fresh episodes.
+Native per-world reset counters are saved and restored at checkpoint boundaries
+so those fresh episodes use the next device-side physics seeds.
+Resident collection profiles do not include host-native physics breakdowns.
+No throughput improvement is implied without a matched benchmark.
+Registered PPO can opt in to this path with `--trainer ppo --trainer-options
+'{"sample_style":"resident"}'`. The wrapper uses the existing model unchanged;
+custom registered agents and trainers must declare resident capability. For
+checkpoint migration, RNG differences, event support and plugin contracts, see
+[registered trainer runtime](TRAINER_ADAPTER_WIRING.md).
+
+Host-staged Bridge supports world and episode spawn/equipment sampling with
+`BridgeEpisodeSampler`, separate per-world spawn and equipment RNG streams and
+versioned, scenario-bound checkpoint state. The 256-attempt/corner-fallback
+policy fails explicitly when it cannot find a valid pair, but does not prove
+that the region contains no valid interior pair. Every returned sample is
+checked against the Bridge rules, including potential generated terrain and
+both kits. All equipment choices must be kit-compatible for both players.
+Resident training and evaluation require fixed Bridge spawns and equipment;
+`auto` reports a host fallback. Sampled players are assigned through selective
+episode reset and retained across death and goal resets. Sampler state and
+native reset counters are checkpointed together; resume starts fresh episodes.
 
 ## Learner Configuration
 
@@ -44,7 +394,7 @@ replace underscores with hyphens (for example `--gae-lambda` and `--ent-coef`).
 `clip_eps` controls both policy-ratio and value clipping, preserving the original
 PPO behavior. Positive `ent_coef` encourages stochastic exploration, not faster
 deterministic convergence. GAE and optimization consume the resolved settings
-directly, not the legacy `FastRLAgent` class constants. No hot reload is supported.
+directly. No hot reload is supported.
 
 The resolved experiment and `config.json` options record every effective value.
 Run metadata, `latest.pt` and retained policy snapshots additionally include
@@ -253,6 +603,9 @@ The dashboard's Benchmark / Training toggle switches performance panels, headlin
 scores and suite/opponent controls without changing axes or hiding PPO/runtime
 diagnostics. Training always shows full-rollout summaries; bounded recent history
 remains available internally and through the PNG CLI, not a dashboard selector.
+Benchmark charts default to all recorded suites, with independent snapshot-aligned
+lines and legend visibility; selecting a suite restores its individual headline
+metrics. Multiple suites are not averaged because their conditions can differ.
 Opponent details remain collapsed by default and live refresh preserves the mode.
 The smoothing slider maps positions 0..1000 to rounded `500 ** (position / 1000)`
 EMA spans: 1 is Off, the midpoint is 22, and the maximum is 500. It updates charts
@@ -428,6 +781,15 @@ are embedded in the plan; changed opponents reject resume. Different legacy or
 custom layouts require explicit adapters and are not implicitly remapped.
 Checkpoints do not import their optimizer or curriculum into the opponent.
 
+For host-staged structured Bridge plans, a completed
+`snapshots/bridge-baseline.pt` can be used as a `checkpoint` opponent by setting
+its `path` in the opponent definition. The learner plan must use the same scalar
+policy and Bridge observation descriptor. Checkpoint weights and saved fixed
+controls remain frozen; `deterministic: true` selects argmax actions. Use the
+completed snapshot rather than a changing `latest.pt`; replacing the file
+invalidates the recorded hash and prevents resume. Scalar Bridge and live
+serving do not accept these structured checkpoint opponents.
+
 Self-play binds to the current learner model, with weights fixed during each
 rollout and following subsequent PPO updates, including episodes spanning updates.
 It acts from the opposing player's own observations and honors the current
@@ -543,6 +905,20 @@ optional `worlds` selects parallel worlds, capped at its episode count. Omission
 preserves the historical maximum of 16 worlds. Behavior evaluations require a
 native library advertising `behavior_events_version: 1`.
 
+When the effective rollout backend is `cuda-resident`, each suite is checked
+independently for resident evaluation. Supported Bridge suites use a portable version-3 or version-4 descriptor and the resident Bridge opponents; supported duel suites use
+stationary, current-policy, compatible checkpoint or frozen self-play opponents
+and require `cuda_resident_behavior_version: 1`.
+Both require one arena and no per-episode spawn/equipment sampling; Bridge also
+requires fixed spawns and equipment. Unsupported suites use host evaluation and
+record `resident_fallback_reason`; each result records its effective `backend`.
+Resident evaluation keeps episode bookkeeping on the GPU and checks completion
+and native status every 32 ticks. It retains exact episode counts, Bridge seat
+balance and existing result fields, but its sampler produces different stochastic
+trajectories from the host backend. Results near advancement thresholds can
+therefore differ. Evaluation still uses the configured `worlds`; increasing it
+may improve utilization but also changes seeded sampling and should be measured.
+
 Each episode contributes at most one success to each behavior rate.
 `self_launch_rate` requires one own wind explosion adding at least 0.2 blocks/tick
 upward velocity. `mace_smash_rate` requires an accepted mace hit with the native
@@ -633,7 +1009,8 @@ Samples are separate complete duels using a concrete sampled scene, real pool
 opponent, learner side and stage constraints, with semantic replay controls.
 Evaluation/replay must leave learner RNG and subsequent training unchanged.
 
-Research checkpoints retain the PPO envelope and embed the resolved experiment, stage/budget
+Legacy research checkpoints retain the PPO envelope; registered trainers use
+the agent training envelope. Both embed the resolved experiment, stage/budget
 progress, sampler caches/streams, pool/controller state, and opponent identities.
 Resume without `--plan` restores the embedded plan. World count, rollout length,
 episode-limit override and architecture must match. Resume starts fresh episodes,
@@ -982,6 +1359,37 @@ Use `latest.pt` for resume; its embedded plan restores pending save rules withou
 requiring the authored JSON. Resuming from an older checkpoint can replace a
 same-named save when its trigger is reached again.
 
+### Fresh bduel5 Opponents
+
+The [bootstrap plan](../setups/curricula/colten/bduel5-bootstrap.json) has no
+checkpoint opponents. Its building stage saves three unrestricted-control
+policies at stage updates 20, 40 and 60. Before that, a guided gap-5 stage holds
+the block slot and use action while the policy learns movement and aim. The
+guided environment starts both players looking downward and limits placements
+to the gap at bridge height. Its unassisted evaluation releases those controls
+and restores the original spawn and building rules; the following gap-5 stage
+also requires unrestricted success from both seats. For example, on a CUDA node
+with a current training library, run from the project root:
+
+```sh
+.venv-rosie/bin/python -B -m simulator.training.train \
+  --plan simulator/setups/curricula/colten/bduel5-bootstrap.json \
+  --device cuda --rollout-backend cuda-resident --start-stage building-generated \
+  --envs 256 --rollout-steps 16 --updates 60 --threads 4 --replay-every 0 \
+  --library /path/to/minecraft_sim_training.so \
+  --output simulator/training/runs/bduel5-fresh-bootstrap-gap-guided
+```
+
+The [fresh curriculum](../setups/curricula/colten/bduel5-fresh.json) resolves
+all three snapshots from that output and adds the same guided gap-5 stage to
+bduel5's stage mixtures and evaluation panels. Generate the snapshots before validating or submitting it;
+the compiler hashes every checkpoint during plan resolution. Do not reuse a
+nonempty output directory. Skipping to the building stage trains from random
+initial weights; use the earlier bootstrap stages when desired. These snapshots
+do not establish opponent strength or comparability with the historical panels.
+The portable descriptor requires fresh compatible checkpoints. T4 functional
+checks have passed; H100 tracing and matched performance validation remain open.
+
 ## Training Dashboard
 
 Launcher `./scripts/serve-dashboard.ps1`; direct
@@ -992,26 +1400,39 @@ Bundled Chart.js 4.5.1/MIT supports offline use.
 - The header theme button switches light and dark mode. The browser's system
   preference is used initially; a manual choice persists in localStorage for
   this origin, without changing training artifacts.
-- The top run picker searches directory/display/experiment names, notes,
-  environment/policy identity, seed, width and learning rate (including scientific
-  notation). Entries show recorded experiment names, distinguishing settings,
-  directory names and last-update dates. Sort by last activity (default) or
-  display name; dates are file modification times, not inferred start times.
-  Configuration summaries are cached by modification time/size; listing runs
-  never scans full metric histories. Malformed metadata is flagged per entry.
-  Refresh every three seconds without changing the selected run, search,
-  keyboard focus, scroll position or unsaved label edits.
-- Display names and notes are editable in Configuration or through the top
-  Edit label button. They persist in localStorage for this browser/origin,
-  keyed by the full run path, not in training artifacts. Empty fields restore
-  recorded names. Storage/read failures are shown explicitly. Search filters
-  the choices without silently changing the active run; arrow keys browse,
-  Enter selects and Escape closes the picker. Training may start before/after
-  the server, with no trainer flags.
+- The Run library searches names, notes, group, tags, environment/policy/model,
+  seed, width, learning rate and latest recorded rollout stage. It groups runs
+  into expandable, consistently colored sections. Each entry can be moved by
+  choosing an existing group or typing a new one; blank means ungrouped. Group
+  edits preserve other shared fields and use the same revision conflict checks.
+  Search does not change the selected run. Sort by last activity (default) or display name; dates are
+  file modification times, not inferred start times. Configuration summaries
+  are cached by modification time/size; the latest-stage summary reads at most
+  the last 256 KiB of metrics and may be unavailable for an oversized or invalid
+  final record. Polling preserves selection, search, group state and unsaved edits.
+- Configuration edits save name, notes, one group and tags to the separate
+  `.dashboard-run.json` inside the run, without modifying training files. Its
+  versioned record carries a revision; writes use an exclusive
+  `.dashboard-run.lock`, a same-directory temporary file and atomic replacement.
+  Stale edits and simultaneous writers report conflicts rather than overwrite.
+  If a dashboard crashes while writing, check that no writer is active before
+  manually removing a leftover lock. The shared filesystem must support atomic
+  exclusive creation and replacement across the dashboard hosts.
+  Permission and malformed-file errors are shown, not replaced with defaults.
+  The label write endpoint accepts only same-origin localhost requests and uses
+  the dashboard process's filesystem permissions.
+- The library previews and optionally imports older browser-local names and
+  notes keyed by full run path, only when no shared record exists; it leaves the
+  local data intact. Browser storage is isolated by origin, including port, so
+  reconnect to the original address to see labels saved there. Training may
+  start before/after the server, with no trainer flags.
 - `--runs-dir` selects a parent; repeat `--run` for individual extra directories.
   Use `--port` if occupied; Ctrl+C stops server.
 - The overview leads with experiment identity and a centered curriculum-stage
   browser, then seed/compute/policy/PPO settings, headline metrics and timing.
+  Its model summary shows the recorded model identity, resolved options, actual
+  parameter count, trainer and effective rollout backend. New research runs save
+  these values in `config.json`; missing historical values remain unrecorded.
   Arrows or stage buttons browse conditions without changing training/global charts;
   left/right and Home/End keys also navigate. Current and selected stages are
   separate. Browsing survives refresh; changing runs resets to the current stage.

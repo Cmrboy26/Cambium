@@ -15,6 +15,7 @@ ACTION_KINDS = {action["name"]: action["kind"] for action in CATALOGUE["actions"
 CAPABILITIES = tuple(CATALOGUE["capabilities"])
 LIMITS = CATALOGUE["limits"]
 RULES = {"simulate_food": False, "natural_regeneration": False}
+BRIDGE_V2_ON_V3 = "bridge_v2_on_v3"
 _EQUIPMENT_MATERIALS = ("leather", "copper", "chainmail", "iron", "golden", "diamond", "netherite")
 _WEAPONS = frozenset({"minecraft:air", *(f"minecraft:{material}_{kind}" for material in _EQUIPMENT_MATERIALS
     if material not in ("leather", "chainmail") for kind in ("sword", "axe")),
@@ -25,6 +26,37 @@ _ARMOR_SLOTS = tuple(CATALOGUE["armor_slots"])
 _ARMOR_ITEMS = {slot: frozenset({"minecraft:air", *(f"minecraft:{material}_{slot}"
     for material in _EQUIPMENT_MATERIALS), *(["minecraft:turtle_helmet"] if slot == "helmet" else [])})
     for slot in _ARMOR_SLOTS}
+_BRIDGE_REGISTRY = json.loads((Path(__file__).resolve().parents[2] / "contracts/bridge_observation_descriptors.json").read_text(encoding="utf-8"))
+if (_BRIDGE_REGISTRY.get("format") != "minecraft_sim_bridge_observation_registry" or _BRIDGE_REGISTRY.get("version") != 1
+        or not isinstance(_BRIDGE_REGISTRY.get("descriptors"), dict) or not _BRIDGE_REGISTRY["descriptors"]
+        or any(not key.isascii() or not key.isdecimal() or str(int(key)) != key or int(key) < 1
+               or not isinstance(value, dict) or value.get("format") != "minecraft_sim_bridge_observation"
+               or type(value.get("version")) is not int or value["version"] != int(key)
+               for key, value in _BRIDGE_REGISTRY["descriptors"].items())):
+    raise ValueError("Invalid Bridge observation descriptor registry")
+
+
+def bridge_observation_descriptor(version=1):
+    if type(version) is not int or str(version) not in _BRIDGE_REGISTRY["descriptors"]:
+        raise ValueError("Unsupported Bridge observation/model descriptor")
+    return deepcopy(_BRIDGE_REGISTRY["descriptors"][str(version)])
+
+
+def validate_bridge_observation_descriptor(value):
+    try:
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        raise ValueError("Unsupported Bridge observation/model descriptor") from None
+    expected = [json.dumps(descriptor, sort_keys=True, separators=(",", ":"))
+                for descriptor in _BRIDGE_REGISTRY["descriptors"].values()]
+    if encoded not in expected:
+        raise ValueError("Unsupported Bridge observation/model descriptor")
+    return deepcopy(value)
+
+
+def reject_structured_bridge_checkpoint(metadata):
+    if isinstance(metadata, dict) and "bridge_observation" in metadata:
+        raise ValueError("Structured Bridge checkpoints are not supported by scalar policy consumers")
 
 
 def categorical_values(feature):
@@ -62,6 +94,8 @@ def validate_contract(value):
             or contract.get("version") != 1 or contract.get("minecraft") != "26.3"
             or contract.get("ticks_per_action") != 1):
         raise ValueError("Unsupported policy contract format/version/build/tick rate")
+    if "bridge_observation" in contract:
+        raise ValueError("Structured Bridge observations are not supported by scalar policy consumers")
     observations = contract.get("observations")
     actions = contract.get("actions")
     if not isinstance(observations, list) or not 1 <= len(observations) <= LIMITS["observations"]:
@@ -141,6 +175,8 @@ def validate_contract(value):
 
 
 def from_legacy(schema):
+    if isinstance(schema, dict) and "bridge_observation" in schema:
+        raise ValueError("Structured Bridge observations are not supported by scalar policy consumers")
     actions = []
     for name, size in zip(schema["action_names"], schema["action_sizes"]):
         if name == "movement":

@@ -110,6 +110,10 @@ struct PlayerState {
     bool shield_equipped = false;
     bool using_shield = false;
     bool using_bow = false;
+    int golden_apple_use_ticks = 0;
+    int golden_apple_regeneration_ticks = 0;
+    int golden_apple_absorption_ticks = 0;
+    bool golden_apple_consumed = false;
     int shield_use_ticks = 0;
     int shield_cooldown = 0;
     int item_use_delay = 0;
@@ -512,7 +516,7 @@ public:
         state_->last_attack = {};
         state_->last_blocked_damage = 0.0F;
         state_->last_shield_disabled = false;
-        state_->attack_suppressed = state_->using_shield || state_->using_bow;
+        state_->attack_suppressed = state_->using_shield || state_->using_bow || state_->golden_apple_use_ticks > 0;
         if (state_->item_use_delay > 0) {
             --state_->item_use_delay;
         }
@@ -542,10 +546,11 @@ public:
     }
 
     MCSIM_HD void tick(BlockWorldView blocks, MathView math, PlayerState* players = nullptr,
-                       int player_count = 0, bool prepared = false) {
+                       int player_count = 0, bool prepared = false, bool movement_locked = false) {
         if (!prepared) {
             prepareTick();
         }
+        tickGoldenApple();
         if (held_->use_item && !state_->using_shield && !state_->using_bow
             && state_->weapon != WeaponItem::bow && state_->item_use_delay == 0 && state_->alive()) {
             state_->item_use_delay = 4;
@@ -565,7 +570,8 @@ public:
         }
         const Vec3 movement_input = processMovementInputs(math);
         const Vec3 previous_position = state_->position;
-        travel(blocks, math, movement_input);
+        if (movement_locked) state_->velocity = {};
+        else travel(blocks, math, movement_input);
         if (state_->on_ground && state_->sprinting) {
             const double distance_x = state_->position.x - previous_position.x;
             const double distance_z = state_->position.z - previous_position.z;
@@ -573,7 +579,7 @@ public:
             const int rounded_distance = static_cast<int>(::floor(double(centimeters) + 0.5));
             if (rounded_distance > 0) addExhaustion(0.1F * rounded_distance * 0.01F);
         }
-        for (int index = 0; index < player_count; ++index) {
+        for (int index = 0; !movement_locked && index < player_count; ++index) {
             auto& other = players[index];
             if (&other != state_ && state_->alive() && other.alive() && other.pushable
                 && state_->bounds().intersects(other.bounds())) {
@@ -585,6 +591,35 @@ public:
     }
 
 private:
+    // Minecraft 26.3: LivingEntity.baseTick/tick (503, 2752), MobEffectInstance.tickServer (218-232),
+    // RegenerationMobEffect (12-24), AbsorptionMobEffect (12-24), Consumables.GOLDEN_APPLE (37-43).
+    MCSIM_HD void tickGoldenApple() {
+        state_->golden_apple_consumed = false;
+        if (state_->golden_apple_regeneration_ticks > 0) {
+            if (state_->golden_apple_regeneration_ticks % 25 == 0) heal(1.0F);
+            --state_->golden_apple_regeneration_ticks;
+        }
+        if (state_->golden_apple_absorption_ticks > 0) {
+            if (state_->absorption <= 0.0F || --state_->golden_apple_absorption_ticks == 0) {
+                state_->golden_apple_absorption_ticks = 0;
+                state_->absorption = 0.0F;
+            }
+        }
+        if (state_->golden_apple_use_ticks > 0) {
+            if (!state_->alive()) state_->golden_apple_use_ticks = 0;
+            else if (--state_->golden_apple_use_ticks == 0) {
+                state_->golden_apple_consumed = true;
+                state_->golden_apple_regeneration_ticks = 100;
+                state_->golden_apple_absorption_ticks = 2400;
+                state_->absorption = static_cast<float>(maximum(state_->absorption, 4.0F));
+                if (world_ && (world_->simulate_food || world_->natural_regeneration)) {
+                    state_->food_level = static_cast<int>(minimum(state_->food_level + 4, 20));
+                    state_->food_saturation = static_cast<float>(minimum(state_->food_saturation + 9.6F, state_->food_level));
+                }
+            }
+        }
+    }
+
     MCSIM_HD bool fitsPose(BlockWorldView blocks, PlayerPose pose) const {
         auto box = state_->bounds(pose);
         box.lower.x += 1.0E-7;
@@ -604,11 +639,11 @@ private:
             && (state_->previous_sneak || !fitsPose(blocks, PlayerPose::standing));
         const bool forward = held_->forward && !held_->backward;
         const bool possible = state_->alive() && (state_->food_level > 6 || state_->may_fly) && !state_->mobility_restricted;
-        if (state_->previous_sneak || held_->backward || state_->using_shield || state_->using_bow) {
+        if (state_->previous_sneak || held_->backward || state_->using_shield || state_->using_bow || state_->golden_apple_use_ticks > 0) {
             state_->sprint_trigger_time = 0;
         }
         if (!state_->sprinting && forward && possible && !state_->crouching
-            && !state_->using_shield && !state_->using_bow
+            && !state_->using_shield && !state_->using_bow && state_->golden_apple_use_ticks == 0
             && state_->pose != PlayerPose::crawling) {
             if (!state_->previous_forward) {
                 if (state_->sprint_trigger_time > 0) {
@@ -657,7 +692,7 @@ private:
         if (raw_length >= 1.0E-4F) {
             strafe = (strafe / raw_length) * 0.98F;
             forward = (forward / raw_length) * 0.98F;
-            if (state_->using_shield || state_->using_bow) {
+            if (state_->using_shield || state_->using_bow || state_->golden_apple_use_ticks > 0) {
                 strafe *= 0.2F;
                 forward *= 0.2F;
             }
@@ -873,6 +908,11 @@ public:
 
     MCSIM_HD const Controls& queuedInput(int index) const { return queued_[index]; }
 
+    MCSIM_HD void clearInputs(int index) const {
+        queued_[index] = {};
+        held_[index] = {};
+    }
+
     MCSIM_HD int pickAttackTarget(int attacker, bool* hit_block = nullptr) const {
         if (hit_block) {
             *hit_block = false;
@@ -909,6 +949,7 @@ public:
     MCSIM_HD const WorldState& state() const { return *state_; }
     MCSIM_HD WorldState& mutableState() const { return *state_; }
     MCSIM_HD MathView math() const { return math_; }
+    MCSIM_HD BlockWorldView blocks() const { return blocks_; }
 
     // Source: minecraft-26.3-src/net/minecraft/client/Minecraft.java, handleKeybinds;
     // item-button release suppresses attacks for the sample that ends active use.
@@ -917,7 +958,10 @@ public:
         finishTick();
     }
 
-    MCSIM_HD void beginTick(const bool* item_release_suppressed = nullptr) {
+    // -2 means ordinary targeting; -1 is an explicit miss, nonnegative an entity.
+    MCSIM_HD void beginTick(const bool* item_release_suppressed = nullptr,
+                            const int* target_overrides = nullptr, const bool* block_overrides = nullptr,
+                            const bool* suppress_attacks = nullptr) {
         latchInputs();
         for (int index = 0; index < player_count_; ++index) {
             player(index).prepareTick();
@@ -925,15 +969,21 @@ public:
         }
         for (int index = 0; index < player_count_; ++index) {
             auto& state = players_[index];
-            if (held_[index].attack && state.alive() && state.attack_miss_time == 0 && !state.attack_suppressed) {
+            if (held_[index].attack && state.alive() && state.attack_miss_time == 0 && !state.attack_suppressed
+                && !(suppress_attacks && suppress_attacks[index])) {
                 state.last_attack.attempted = true;
                 state.last_attack.attack_speed = state.attack_speed;
-                state.last_attack.target = pickAttackTarget(index, &state.last_attack.hit_block);
+                if (target_overrides && target_overrides[index] != -2) {
+                    state.last_attack.target = target_overrides[index];
+                    state.last_attack.hit_block = block_overrides && block_overrides[index];
+                } else {
+                    state.last_attack.target = pickAttackTarget(index, &state.last_attack.hit_block);
+                }
             }
         }
     }
 
-    MCSIM_HD void finishTick() {
+    MCSIM_HD void finishTick(const bool* movement_locked = nullptr, const bool* reset_attack_after_melee = nullptr) {
         for (int index = 0; index < player_count_; ++index) {
             auto& state = players_[index];
             if (!state.last_attack.attempted || !state.alive()) {
@@ -952,7 +1002,11 @@ public:
             }
         }
         for (int index = 0; index < player_count_; ++index) {
-            player(index).tick(blocks_, math_, players_, player_count_, true);
+            if (reset_attack_after_melee && reset_attack_after_melee[index]) {
+                players_[index].attack_strength_ticks = 0;
+            }
+            player(index).tick(blocks_, math_, players_, player_count_, true,
+                               movement_locked && movement_locked[index]);
         }
         ++state_->tick;
     }
@@ -978,7 +1032,10 @@ private:
 
     MCSIM_HD void latchInputs() {
         for (int index = 0; index < player_count_; ++index) {
+            // CUDA 12.0 can drop the attack bit during the aggregate copy in local-memory fixtures.
+            const bool attack = queued_[index].attack;
             held_[index] = queued_[index];
+            held_[index].attack = attack;
             queued_[index].yaw_delta = 0.0F;
             queued_[index].pitch_delta = 0.0F;
             queued_[index].attack = false;

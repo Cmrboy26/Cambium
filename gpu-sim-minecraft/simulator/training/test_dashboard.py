@@ -16,7 +16,7 @@ from simulator.training.analytics_requests import (
     AnalyticsRequestUnsupported,
     finish_request as finish_analytics_request,
 )
-from simulator.training.dashboard import RunStore, make_server
+from simulator.training.dashboard import LABEL_FILENAME, LABEL_LOCK_FILENAME, LabelConflict, RunStore, make_server
 from simulator.training.metrics import CATALOG
 from simulator.training.replay_requests import (
     ReplayRequestConflict,
@@ -38,6 +38,7 @@ class DashboardChecks(unittest.TestCase):
                 self.opponent_disclosure = None
                 self.smoothing_control = None
                 self.window_modes = []
+                self.performance_modes = []
                 self.window_controls = {}
                 self.pages = {}
                 self.navigation = {}
@@ -54,6 +55,8 @@ class DashboardChecks(unittest.TestCase):
                     self.smoothing_control = (tag, attributes)
                 if attributes.get("name") == "window-mode":
                     self.window_modes.append(attributes["value"])
+                if attributes.get("name") == "performance-mode":
+                    self.performance_modes.append(attributes["value"])
                 if attributes.get("id", "").startswith("window-"):
                     self.window_controls[attributes["id"]] = (tag, attributes)
                 if tag == "a":
@@ -84,7 +87,7 @@ class DashboardChecks(unittest.TestCase):
         self.assertEqual(positions, sorted(positions), "Run identity and metrics must precede detailed sections")
         for target in ("results", "curriculum", "world", "run-settings", "recent-updates"):
             self.assertIn(f"#{target}", page.links)
-        self.assertEqual(list(page.navigation), ["overview", "results", "replays", "configuration"])
+        self.assertEqual(list(page.navigation), ["library", "overview", "results", "replays", "configuration"])
         self.assertEqual(page.navigation["overview"]["aria-current"], "page")
         for identity in ("results", "world", "run-settings", "recent-updates"):
             self.assertIn("hidden", page.pages[identity], "Only overview is visible on initial load")
@@ -98,6 +101,8 @@ class DashboardChecks(unittest.TestCase):
                  "max": "1000", "step": "1", "value": "0", "aria-valuetext": "Off"}))
         self.assertIn("smooth-value", page.ids)
         self.assertEqual(page.window_modes, ["latest", "range", "stage", "all"])
+        self.assertEqual(page.performance_modes, ["benchmark", "training", "opponents"])
+        self.assertIn("opponent-comparison", page.ids)
         self.assertEqual(page.window_controls["window-size"][1]["type"], "range")
         for bound in ("start", "end"):
             self.assertEqual(page.window_controls[f"window-{bound}"][1]["type"], "number")
@@ -199,12 +204,23 @@ const experiment = {format:'minecraft_sim_experiment',version:1,name:'<img src=x
             advance:{all:[{episodes:10},{any:[{updates:4},{transitions:128}]}]}}
     ]};
 const config = {options:{device:'cpu',updates:1000,seed:0},metadata:{environment:scene('deployment'),
-    learner:'opponent_pool',reward_weights:{doing_damage:1}},experiment};
+    learner:'opponent_pool',reward_weights:{doing_damage:1},
+    model:{name:'deep_voxel',model_version:1,options:{channels:8,hidden_dim:128,hidden_layers:4,label:'<test>'}},
+    hidden_dim:64,model_parameters:82481,trainer:{name:'ppo',version:1,options:{lr:0.02,epochs:4,minibatch_size:32}},
+    rollout_backend:'cuda-resident'},experiment};
 context.fixture=config;
 vm.runInContext('records=[]; renderConfig(fixture); renderCurriculum();',context);
 assert.match(text('curriculum-status'),/Initial stage: aim/);
 assert.equal(text('run-title'),experiment.name,'Run identity must be literal text');
-assert.match(text('run-identity'),/Seed 17.*Compute cpu.*Learning rate 0.01.*PPO epochs 3.*Minibatch 16/);
+assert.match(text('run-identity'),/Seed 17.*Compute cpu.*Learning rate 0.02.*PPO epochs 4.*Minibatch 32/);
+assert.match(text('model-summary'),/Architecture deep_voxel v1.*Parameters 82,481.*Trainer ppo v1.*Rollout backend cuda-resident/);
+assert.match(text('model-summary'),/Model option: channels 8.*Model option: hidden_dim 128.*Model option: hidden_layers 4.*Model option: label <test>/);
+assert.match(text('run-identity'),/width 128/);
+vm.runInContext(`renderModelSummary({metadata:{model:{name:'custom_agent',model_version:1,options:{width:24}},
+    hidden_dim:999}});`,context);
+assert.match(text('model-summary'),/Model option: width 24/);
+assert.doesNotMatch(text('model-summary'),/Hidden dimension 999/);
+vm.runInContext('renderModelSummary(fixture)',context);
 assert.match(text('run-context'),/Aim environment.*target.*100%.*attack=false/);
 assert.equal(text('run-stage-status'),text('curriculum-status'));
 assert.equal(hidden('milestone-browser'),false);
@@ -262,7 +278,7 @@ vm.runInContext('renderCurriculum();',context);
 assert.ok(conditionCharts.slice(-2).every(chart=>chart.ctx),'Refreshing a revisited stage must not reuse destroyed contexts');
 document.getElementById('milestone-previous').onclick();
 assert.match(text('stage-context'),/Aim environment.*Flat.*target.*100%.*attack=false/);
-assert.match(text('config'),/Seed 17.*Learning rate 0.01/);
+assert.match(text('config'),/Seed 17.*Learning rate 0.02.*Hidden dimension 128/);
 assert.equal(hidden('experiment-details'),false);
 assert.equal(document.getElementById('experiment-details').open,undefined,'Research details must default collapsed');
 assert.equal(text('curriculum-title'),experiment.name,'Labels must be literal text');
@@ -315,6 +331,8 @@ assert.match(text('milestone-state'),/Completed/);
 assert.equal(hidden('upcoming-stage'),true,'Complete wins over stale next stage');
 assert.match(text('stage-timeline'),/3–4 fight.*Curriculum complete/);
 vm.runInContext(`records=[{update:1}]; renderConfig({options:{seed:5},metadata:{environment:{name:'Historical'}}}); renderCurriculum();`,context);
+assert.match(text('model-summary'),/Architecture Not recorded.*Parameters Not recorded.*Trainer Not recorded.*Rollout backend Not recorded/);
+assert.doesNotMatch(text('model-summary'),/deep_voxel|hidden_layers/);
 assert.equal(hidden('curriculum'),true);
 assert.equal(hidden('milestone-browser'),true);
 assert.equal(hidden('milestone-metrics'),true);
@@ -454,6 +472,24 @@ assert.equal(document.getElementById('world-view').hidden,false);
 assert.equal(context.resizeCount,1);
 assert.equal(vm.runInContext('playing',context),false);
 assert.equal(vm.runInContext('tick',context),42);
+context.replaySample=(frames,tick)=>({index:Math.floor(tick),actors:frames[Math.floor(tick)].actors,projectiles:[]});
+context.replayPlayers=(scene,actors)=>actors;
+context.data={header:{version:4,environment:{},ticks_per_second:20,bridge:{match:{max_ticks:100}}},frames:[
+    {tick:0,actors:[],bridge:{scores:[0,0],ticks:0,cage_remaining:4,outcome:'ongoing',terminated:false,truncated:false}},
+    {tick:1,actors:[],bridge:{scores:[1,0],ticks:1,cage_remaining:0,outcome:'ongoing',terminated:false,truncated:false}},
+    {tick:2,actors:[],bridge:{scores:[2,0],ticks:2,cage_remaining:0,outcome:'team0',terminated:true,truncated:false}}]};
+context.overlays=[];
+vm.runInContext(`viewer={setPlayers(){},setProjectiles(){},setOverlay(blocks){overlays.push(blocks)}};
+    renderEquipment=()=>{}; replay=data; terrainAt=index=>[index]; equipmentTick=-1; showTick(0);`,context);
+assert.equal(document.getElementById('bridge-score').textContent,'Player 1 0 : 0 Player 2');
+assert.equal(document.getElementById('bridge-phase').textContent,'Cage: 4 ticks');
+vm.runInContext('showTick(1); showTick(2);',context);
+assert.equal(document.getElementById('bridge-score').textContent,'Player 1 2 : 0 Player 2');
+assert.equal(document.getElementById('bridge-phase').textContent,'Player 1 wins');
+assert.equal(document.getElementById('replay-status').textContent,'Player 1 wins');
+vm.runInContext('showTick(1);',context);
+assert.equal(document.getElementById('bridge-phase').textContent,'Cage open');
+assert.deepEqual(context.overlays.map(value=>value[0]),[0,1,2,1]);
 """, str(script)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -499,6 +535,24 @@ for (const weapon of ['minecraft:iron_sword', 'minecraft:netherite_axe']) {
         assert.ok(localPoint(tip).distanceTo(resting) < 1e-9, 'Weapon must return to rest');
     }
 }
+const viewer = Object.create(context.Viewer.prototype);
+viewer.overlay = new THREE.Group(); viewer.goals = new THREE.Group(); viewer.draw = () => {};
+const blocks = [{position:[1,2,3],player:0},{position:[-1,2,3],player:1}];
+viewer.setOverlay(blocks);
+assert.equal(viewer.overlay.children.length,2);
+const matrix = new THREE.Matrix4();
+viewer.overlay.children[0].getMatrixAt(0,matrix);
+assert.deepEqual(new THREE.Vector3().setFromMatrixPosition(matrix).toArray(),[1.5,2.5,3.5]);
+const oldMesh = viewer.overlay.children[0];
+viewer.setOverlay(blocks);
+assert.equal(viewer.overlay.children[0],oldMesh,'Unchanged terrain must not rebuild meshes');
+viewer.setOverlay([]);
+assert.equal(viewer.overlay.children.length,0);
+viewer.setGoals([{min:[0,1,2],max:[2,3,4]},{min:[3,1,2],max:[4,3,4]}]);
+assert.equal(viewer.goals.children.length,2);
+assert.deepEqual(viewer.goals.children[0].position.toArray(),[1,2,3]);
+viewer.setGoals();
+assert.equal(viewer.goals.children.length,0);
 """, str(directory)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -508,7 +562,7 @@ for (const weapon of ['minecraft:iron_sword', 'minecraft:netherite_axe']) {
         result = subprocess.run(["node", "--input-type=module", "-e", r"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-const { replaySample, replayPlayers } = await import('data:text/javascript;base64,' +
+const { replaySample, replayPlayers, bridgeTerrain } = await import('data:text/javascript;base64,' +
     Buffer.from(fs.readFileSync(process.argv[1], 'utf8')).toString('base64'));
 const actor = (position, yaw, health) => ({position, yaw, health, pitch:0});
 const frames = [{tick:0,actors:[actor([0,1,0],179,20),actor([4,1,0],0,20)]},
@@ -539,6 +593,43 @@ assert.equal(player.loadout.selected, 1);
 assert.equal(player.loadout.offhand, 'minecraft:air');
 assert.equal(player.loadout.armor.helmet, 'minecraft:diamond_helmet');
 assert.equal(replayPlayers(scenario,[frames[0].actors[0]])[0].loadout.selected,0);
+const kitScene = {players:[{loadout:{weapons:['minecraft:iron_sword','minecraft:bow','minecraft:air','minecraft:air','minecraft:air'],selected:0}}]};
+const kits = {kits:[{slots:['sword','bow','pickaxe','blocks','golden_apple']}]};
+for (const [slot, item] of [[2,'minecraft:pickaxe'],[3,'minecraft:blocks'],[4,'minecraft:golden_apple']]) {
+    const [actor] = replayPlayers(kitScene,[{...frames[0].actors[0],weapon:'minecraft:air',weapon_slot:slot}],kits);
+    assert.equal(actor.loadout.selected,slot);
+    assert.equal(actor.loadout.weapons[slot],item);
+}
+frames[1].bridge = {respawn:[true,false],round_reset:false};
+assert.deepEqual(replaySample(frames,1).actors[0].position,[0,1,0]);
+assert.deepEqual(replaySample(frames,1).actors[1].position,[3,1,0]);
+frames[0].projectiles[0].in_ground = false;
+frames[0].projectiles[0].owner = 0;
+frames[1].projectiles[0].owner = 0;
+assert.deepEqual(replaySample(frames,1).projectiles[0].position,[0,2,0]);
+frames[1].bridge.round_reset = true;
+assert.deepEqual(replaySample(frames,1).actors[1].position,[4,1,0]);
+const bridge = (terrain_edits, clear_overlay=false) => ({terrain_edits, clear_overlay});
+const place = (player, position) => ({player, position, action:'place'});
+const remove = (player, position) => ({player, position, action:'remove'});
+const terrain = bridgeTerrain([{bridge:bridge([])},
+    {bridge:bridge([place(0,[1,1,1]),remove(1,[1,1,1])])},
+    {bridge:bridge([place(1,[2,1,1])])},
+    {bridge:bridge([place(0,[3,1,1])],true)},
+    {bridge:bridge([place(0,[1,1,1])])}]);
+assert.deepEqual(terrain(1),[]);
+assert.deepEqual(terrain(2),[{position:[2,1,1],player:1}]);
+assert.deepEqual(terrain(3),[]);
+assert.deepEqual(terrain(4),[{position:[1,1,1],player:0}]);
+assert.deepEqual(terrain(2),[{position:[2,1,1],player:1}]);
+assert.deepEqual(terrain(0),[]);
+assert.deepEqual(terrain(4),[{position:[1,1,1],player:0}]);
+const generated = bridgeTerrain([{bridge:{...bridge([]),initial_terrain:[{player:1,position:[1,1,1]}]}},
+    {bridge:bridge([remove(0,[1,1,1])])}, {bridge:bridge([],true)}]);
+assert.deepEqual(generated(0),[{player:1,position:[1,1,1]}]);
+assert.deepEqual(generated(1),[]);
+assert.deepEqual(generated(0),[{player:1,position:[1,1,1]}]);
+assert.deepEqual(generated(2),[]);
 """, str(script)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -616,12 +707,12 @@ class Node {
     focus() {document.activeElement=this;}
 }
 const nodes=new Map();
-const pages=['overview','results','world','run-settings','curriculum','recent-updates'].map((id,index)=>{
-    const node=new Node();node.dataset.page=['overview','results','replays','configuration','overview','results'][index];
+const pages=['run-library','overview','results','world','run-settings','curriculum','recent-updates'].map((id,index)=>{
+    const node=new Node();node.dataset.page=['library','overview','results','replays','configuration','overview','results'][index];
     nodes.set(id,node);return node;
 });
 nodes.get('curriculum').dataset.available='false';
-const links=['overview','results','replays','configuration'].map(view=>{
+const links=['library','overview','results','replays','configuration'].map(view=>{
     const node=new Node('a');node.dataset.view=view;return node;
 });
 const document={activeElement:null,events:[],
@@ -631,20 +722,38 @@ const document={activeElement:null,events:[],
     addEventListener(){},dispatchEvent(event){this.events.push(event);}};
 const saved=new Map();
 const localStorage={getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value)};
+const shared=new Map();
+let failure='';
+let revision=0;
+async function fetch(url,options) {
+    if (!options?.method) {
+        const runs=vm.runInContext('runEntries',context).map(run=>({...run,label:shared.get(run.id)??null}));
+        return {ok:true,json:async()=>({runs})};
+    }
+    if (failure) return {ok:false,status:409,json:async()=>({error:failure})};
+    const id=url.split('/')[3], body=JSON.parse(options.body), previous=shared.get(id);
+    if ((previous?.revision??null)!==body.revision)
+        return {ok:false,status:409,json:async()=>({error:'Run metadata changed'})};
+    const label={version:1,revision:'revision-'+(++revision),label:body.label};
+    shared.set(id,label);
+    return {ok:true,json:async()=>({label})};
+}
 const context=vm.createContext({document,Intl,localStorage,window:{location:{hash:''},addEventListener(){}},
+    fetch,
     CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}}});
 vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
 const evaluate=code=>JSON.parse(JSON.stringify(vm.runInContext(code,context)));
 const get=id=>document.getElementById(id);
+(async()=>{
 vm.runInContext(`runEntries=[
-    {id:'a',name:'job-20',path:'/runs/a',modified:100,experiment_name:'Shield axe',seed:42,hidden_dim:512,lr:.0003},
+    {id:'a',name:'job-20',path:'/runs/a',modified:100,experiment_name:'Shield axe',model_name:'deep_voxel',latest_stage:'fight',seed:42,hidden_dim:512,lr:.0003},
     {id:'b',name:'job-9',path:'/runs/b',modified:200,experiment_name:'Baseline',seed:7,hidden_dim:256,lr:.001}
 ]; element('run').value='a'; initRunPicker(); renderRunPicker();`,context);
 assert.deepEqual(evaluate('sortRuns(runEntries).map(run=>run.id)'),['b','a'],'Activity date must override directory name');
 assert.deepEqual(evaluate("searchRuns(runEntries,'WIDTH 512 seed 42 3e-4').map(run=>run.id)"),['a']);
 assert.deepEqual(evaluate("searchRuns(runEntries,'unknown').map(run=>run.id)"),[]);
 assert.match(get('run-current').textContent,/Shield axe/);
-assert.match(get('run-current-meta').textContent,/Width 512.*LR 0.0003.*Updated/);
+assert.match(get('run-current-meta').textContent,/Model deep_voxel.*Width 512.*LR 0.0003.*Latest rollout: fight.*Updated/);
 get('run-search').value='missing';
 vm.runInContext('renderRunPicker();',context);
 assert.match(get('run-options').textContent,/No matching runs/);
@@ -653,35 +762,70 @@ get('run-search').value='';
 vm.runInContext('renderRunPicker();',context);
 get('run-display-name').value='<img src=x onerror=alert(1)>';
 get('run-notes').value='Wider network experiment';
-vm.runInContext('saveRunLabel({preventDefault(){}});',context);
+get('run-group').value='Experiments';
+get('run-tags').value='wide, baseline';
+await vm.runInContext('saveRunLabel({preventDefault(){}});',context);
 assert.equal(get('run-title').textContent,'<img src=x onerror=alert(1)>','Labels must remain literal text');
-assert.match(get('run-label-status').textContent,/Saved in this browser/);
+assert.match(get('run-label-status').textContent,/Saved shared/);
 assert.deepEqual(evaluate("searchRuns(runEntries,'wider network').map(run=>run.id)"),['a']);
-assert.equal(JSON.parse([...saved.values()][0])['/runs/a'].notes,'Wider network experiment');
-vm.runInContext('runPreferences={};loadRunPreferences();',context);
-assert.equal(evaluate("runTitle(runEntries[0])"),'<img src=x onerror=alert(1)>','Labels must survive a reload');
+assert.deepEqual(evaluate("searchRuns(runEntries,'experiments baseline fight').map(run=>run.id)"),['a']);
+assert.equal(shared.get('a').label.notes,'Wider network experiment');
+assert.match(get('run-options').textContent,/Experiments.*Tags: wide, baseline/);
+assert.equal(get('run-groups').children[0].value,'Experiments');
+let groupInput=get('run-options').querySelectorAll('input').find(input=>input.dataset.runId==='a');
+groupInput.value='Trials';
+groupInput.listeners.input();
+groupInput.focus();
+vm.runInContext('runEntries[0].modified++;renderRunPicker();',context);
+assert.equal(document.activeElement,groupInput,'Polling must not interrupt typing a group');
+document.activeElement=null;
+await vm.runInContext('moveRunGroup(runEntries[0]);',context);
+assert.equal(shared.get('a').label.group,'Trials');
+assert.equal(shared.get('a').label.notes,'Wider network experiment','Moving groups must retain other details');
+assert.match(get('run-options').textContent,/Trials/);
+groupInput=get('run-options').querySelectorAll('input').find(input=>input.dataset.runId==='a');
+groupInput.value='Another group';
+groupInput.listeners.input();
+failure='Run metadata changed';
+await vm.runInContext('moveRunGroup(runEntries[0]);',context);
+assert.match(get('run-options').textContent,/Could not move.*changed/);
+assert.equal(shared.get('a').label.group,'Trials','A conflict must not move the run');
+failure='';
+await vm.runInContext('resetRunGroup(runEntries[0]);',context);
+assert.equal(get('run-options').querySelectorAll('input').find(input=>input.dataset.runId==='a').value,'Trials');
+vm.runInContext('labelRun=null;renderRunLabel();',context);
 get('run-display-name').value='Unsaved draft';
 vm.runInContext('renderRunPicker();',context);
 assert.equal(get('run-display-name').value,'Unsaved draft','Polling must not overwrite an in-progress label edit');
-context.localStorage.setItem=()=>{throw new Error('quota exceeded');};
-vm.runInContext('saveRunLabel({preventDefault(){}});',context);
-assert.match(get('run-label-status').textContent,/Could not save.*quota exceeded/);
+failure='Run metadata changed';
+await vm.runInContext('saveRunLabel({preventDefault(){}});',context);
+assert.match(get('run-label-status').textContent,/Could not save.*changed/);
 assert.notEqual(evaluate("runTitle(runEntries[0])"),'Unsaved draft','Failed writes must not look saved');
-context.localStorage.setItem=(key,value)=>saved.set(key,value);
+assert.equal(get('run-display-name').value,'Unsaved draft','Conflicts must preserve the draft');
+failure='';
 get('run-display-name').value='';
 get('run-notes').value='';
-vm.runInContext('saveRunLabel({preventDefault(){}});',context);
+await vm.runInContext('saveRunLabel({preventDefault(){}});',context);
 assert.equal(evaluate("runTitle(runEntries[0])"),'Shield axe','Clearing the label restores the recorded name');
+saved.set('cambium.run-labels.v1',JSON.stringify({'/runs/a':{name:'old',notes:'old notes'},
+    '/runs/b':{name:'imported',notes:'browser notes'},'/runs/missing':{name:'lost',notes:''}}));
+vm.runInContext('loadRunPreferences();renderRunPicker();',context);
+assert.match(get('run-import-preview').textContent,/already exists.*Ready to import.*No matching run/);
+await vm.runInContext('importRunLabels();',context);
+assert.equal(shared.get('a').label.name,'','Import must not overwrite shared metadata');
+assert.equal(shared.get('b').label.name,'imported');
+assert.match(get('run-import-status').textContent,/Imported 1/);
+assert.ok(saved.has('cambium.run-labels.v1'),'Import must retain browser labels');
 saved.set('cambium.run-labels.v1','[]');
 vm.runInContext('loadRunPreferences();',context);
-assert.match(get('run-label-status').textContent,/Could not load.*invalid format/);
+assert.match(get('run-import-status').textContent,/Could not load.*invalid format/);
 vm.runInContext('showPage("results");',context);
 assert.equal(get('results').hidden,false);
 assert.equal(get('recent-updates').hidden,false);
 assert.equal(get('overview').hidden,true);
 assert.equal(get('world').hidden,true);
-assert.equal(links[1].attributes['aria-current'],'page');
-assert.equal(links[0].attributes['aria-current'],undefined);
+assert.equal(links[2].attributes['aria-current'],'page');
+assert.equal(links[1].attributes['aria-current'],undefined);
 assert.equal(document.events.at(-1).detail.page,'results');
 vm.runInContext('showPage("overview");',context);
 assert.equal(get('curriculum').hidden,true,'Unavailable curriculum must not be exposed by navigation');
@@ -692,16 +836,13 @@ context.window.location.hash='#unknown';
 vm.runInContext('navigateHash();',context);
 assert.equal(get('overview').hidden,false);
 vm.runInContext('let refreshCount=0; refresh=()=>{refreshCount++;};',context);
-get('run-options').children[0].focus();
+get('run-options').querySelectorAll('button')[0].focus();
 const focused=document.activeElement.dataset.runId;
 vm.runInContext('runEntries[0].modified++; renderRunPicker();',context);
 assert.equal(document.activeElement.dataset.runId,focused,'Polling must preserve keyboard focus in the picker');
-get('run-picker').listeners.keydown({key:'Escape',preventDefault(){},target:get('run-search')});
-assert.equal(get('run-picker').open,false);
-assert.equal(document.activeElement,get('run-picker-toggle'));
 vm.runInContext('selectRun("b");',context);
 assert.equal(get('run').value,'b');
-assert.equal(get('run-display-name').value,'');
+assert.equal(get('run-display-name').value,'imported');
 assert.equal(evaluate('refreshCount'),1);
 context.Chart={helpers:{getRelativePosition:event=>({x:event.x,y:event.y})}};
 const chart={canvas:new Node('canvas'),data:{datasets:[{},{},{}]},visible:[true,true,true],updates:0,
@@ -735,6 +876,7 @@ chart.data.datasets=[{}];chart.visible=[true];
 vm.runInContext('soloLegend(chart,0);legendSolo.afterInit(chart);',context);
 assert.deepEqual(chart.visible,[true]);
 assert.equal(chart.canvas.listeners.contextmenu,undefined,'Single-series charts retain normal context menus');
+})().catch(error=>{console.error(error);process.exitCode=1;});
 """, str(script)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -782,6 +924,56 @@ vm.runInContext('initTheme()',context);
 assert.equal(document.documentElement.dataset.theme,'dark');
 toggle.click();
 assert.equal(document.documentElement.dataset.theme,'light');
+""", str(script)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for dashboard chart checks")
+    def test_reward_chart_displays_nonzero_contributions_in_window(self):
+        script = Path(__file__).with_name("dashboard") / "dashboard.js"
+        result = subprocess.run(["node", "-e", r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const empty = {};
+const document = {documentElement:{dataset:{}}, getElementById:()=>empty};
+const context = vm.createContext({document, Intl});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8').split('\ntry {\n    initTheme();')[0], context);
+const evaluate = code => JSON.parse(JSON.stringify(vm.runInContext(code, context)));
+vm.runInContext(`
+records = [
+    {update:1, reward_types:{death:0, doing_damage:4}, bridge_reward_score:1,
+        bridge_reward_opponent_score:-2, bridge_reward_toward:3, bridge_reward_away:0},
+    {update:2, reward_types:{death:-1, doing_damage:0}, bridge_reward_score:0,
+        bridge_reward_opponent_score:0, bridge_reward_toward:0, bridge_reward_away:-1},
+    {update:3, reward_types:{death:0, doing_damage:0}, bridge_reward_score:0,
+        bridge_reward_opponent_score:0, bridge_reward_toward:0, bridge_reward_away:0},
+];
+windowMode = 'all';
+chart = {data:{datasets:[]}, options:{plugins:{legend:{}}}, canvas:{addEventListener(){}}, visible:[],
+    isDatasetVisible(index){return this.visible[index] ?? true;},
+    setDatasetVisibility(index, value){this.visible[index] = value;}};
+updateRewardDatasets(chart, windowRows(chartRows()), false);
+`, context);
+assert.deepEqual(evaluate('chart.data.datasets.map(dataset => dataset.label)'),
+    ['Damage dealt', 'Death', 'Bridge score', 'Bridge opponent score', 'Bridge toward objective', 'Bridge away from objective']);
+assert.deepEqual(evaluate('chart.data.datasets.find(dataset => dataset.label === "Bridge opponent score").data.map(point => point.y)'), [-2, 0, 0]);
+vm.runInContext(`chart.visible[0] = false; windowMode='range'; windowStart=2; windowEnd=2;
+    updateRewardDatasets(chart, windowRows(chartRows()), false);`, context);
+assert.deepEqual(evaluate('chart.data.datasets.map(dataset => dataset.label)'), ['Death', 'Bridge away from objective']);
+vm.runInContext(`windowMode='all'; updateRewardDatasets(chart, windowRows(chartRows()), false);`, context);
+assert.equal(evaluate('chart.isDatasetVisible(0)'), false);
+vm.runInContext(`windowMode='range'; windowStart=3; windowEnd=3;
+    updateRewardDatasets(chart, windowRows(chartRows()), false);`, context);
+assert.equal(evaluate('chart.data.datasets.length'), 0);
+assert.equal(empty.hidden, false);
+assert.match(empty.textContent, /No non-zero/);
+vm.runInContext(`smoothing=3; updateRewardDatasets(chart, windowRows(chartRows()), false);`, context);
+assert.ok(evaluate('chart.data.datasets.length') > 0, 'Smoothed nonzero values are plotted');
+vm.runInContext(`smoothing=1; records=[{update:1,bridge_reward_toward:3}, {update:2,bridge_reward_toward:3}];
+    windowMode='all'; updateRewardDatasets(chart, windowRows(chartRows()), true);`, context);
+assert.equal(evaluate('chart.data.datasets.length'), 0, 'Zero derivative has no legend or tooltip entry');
+vm.runInContext(`records=[{update:1}]; updateRewardDatasets(chart, windowRows(chartRows()), false);`, context);
+assert.match(empty.textContent, /No per-type reward data/);
 """, str(script)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -848,6 +1040,38 @@ assert.equal(evaluate(`duration(90000)`),'1d 1h');
         self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for performance chart checks")
+    def test_opponent_window_aggregation_weights_episodes_and_preserves_missing_data(self):
+        script = Path(__file__).with_name("dashboard") / "dashboard.js"
+        result = subprocess.run(["node", "-e", r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const context = vm.createContext({document:{getElementById(){return null;}}, Intl});
+vm.runInContext(fs.readFileSync(process.argv[1],'utf8').split('function renderPerformanceMode')[0],context);
+const rows = [
+    {training_opponents:{alpha:{training_episodes:999,training_win_rate:1}}, training_rollout:{training_episodes:2,
+        training_opponents:{alpha:{training_episodes:2,training_win_rate:.5,training_loss_rate:.5,
+            training_timeout_rate:0,training_draw_rate:0,training_return:4,training_length:10}}}},
+    {training_rollout:{training_episodes:8,training_opponents:{alpha:{training_episodes:8,training_win_rate:1,
+        training_loss_rate:0,training_timeout_rate:0,training_draw_rate:0,training_return:-1,training_length:20}}}},
+    {training_rollout:{training_episodes:3,training_opponents:{beta:{training_episodes:3,training_win_rate:0}}}},
+    {training_rollout:{training_episodes:4,source:'recovered_rewards',training_opponents:{}}},
+    {training_episodes:1000,training_opponents:{alpha:{training_win_rate:1}}}
+];
+context.rows=rows;
+const result=JSON.parse(JSON.stringify(vm.runInContext('aggregateOpponents(rows)',context)));
+assert.equal(result.incompleteUpdates,3);
+assert.equal(result.opponents[0].name,'alpha');
+assert.equal(result.opponents[0].episodes,10);
+assert.equal(result.opponents[0].training_win_rate,.9);
+assert.equal(result.opponents[0].training_return,0);
+assert.equal(result.opponents[0].training_length,18);
+assert.equal(result.opponents[1].training_win_rate,0);
+assert.equal(result.opponents[1].training_return,null);
+""", str(script)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for performance chart checks")
     def test_performance_metrics_and_selection_dom(self):
         script = Path(__file__).with_name("dashboard") / "dashboard.js"
         self.assertNotIn('id="training-aggregation', script.with_name("index.html").read_text())
@@ -877,7 +1101,8 @@ vm.runInContext(`metricCatalog=catalog; chartAxis='samples'; windowSize=0; smoot
 records=[
     {update:1,samples:10,stage:'aim',stage_index:0,training_rollout:{training_return:2}},
     {update:2,samples:20,stage:'aim',stage_index:0,training_rollout:{training_return:4},
-     evaluations:{combined_benchmark:{snapshot_update:2,win_rate:.75,reward_mean:9,episodes:40}}},
+    evaluations:{combined_benchmark:{snapshot_update:2,win_rate:.75,reward_mean:9,episodes:40},
+               archer:{snapshot_update:2,win_rate:.25,reward_mean:-4,episodes:20}}},
     {update:3,samples:30,stage:'combat',stage_index:1,training_return:-99,training_win_rate:.1,
      training_episodes:1000,training_episode_window:1000,
      training_opponents:{past:{training_win_rate:.05,training_return:-50,training_episodes:20}},
@@ -885,12 +1110,19 @@ records=[
          training_opponents:{past:{training_win_rate:.25,training_loss_rate:.75,training_return:-3,training_length:25,training_episodes:20}}},
      evaluations:{combined_benchmark:{snapshot_update:2,win_rate:.75,reward_mean:9,episodes:40}}}
 ]; renderPerformance();`,context);
+assert.equal(document.getElementById('stat-benchmark').textContent,'--');
+assert.match(document.getElementById('stat-benchmark-detail').textContent,/2 benchmark suites/);
+assert.match(document.getElementById('stat-benchmark-age').textContent,/Select a suite/);
+document.getElementById('benchmark-suite').value='combined_benchmark';
+vm.runInContext('renderPerformance();',context);
 assert.equal(document.getElementById('stat-benchmark').textContent,'75%');
 assert.match(document.getElementById('stat-benchmark-detail').textContent,/40 episodes/);
 assert.match(document.getElementById('stat-benchmark-age').textContent,/1 updates ago/);
 assert.equal(document.getElementById('stat-training-win').textContent,'50%');
 assert.deepEqual(evaluate("metricPoints('win_rate').map(({x,y})=>({x,y}))"),[{x:20,y:75}]);
 assert.deepEqual(evaluate("metricPoints('evaluation_reward').map(point=>point.y)"),[9]);
+assert.deepEqual(evaluate("metricPoints('win_rate',false,'archer').map(({x,y})=>({x,y}))"),[{x:20,y:25}]);
+assert.deepEqual(evaluate("metricPoints('evaluation_reward',false,'archer').map(point=>point.y)"),[-4]);
 assert.equal(evaluate("metricPoints('training_return').at(-1).y"),100,'EMA must restart at stage boundary');
 assert.equal(evaluate("metricPoints('training_return',true).at(-1).y"),null,'Derivative must restart at stage boundary');
 document.getElementById('training-opponent').value='past';
@@ -911,9 +1143,34 @@ assert.equal(document.getElementById('optimization-title').hidden,undefined);
 assert.equal(document.getElementById('runtime-title').hidden,undefined);
 assert.equal(document.getElementById('stat-training-win').textContent,'70%');
 assert.match(document.getElementById('episode-status').textContent,/1,200 completed episodes in this rollout/);
-context.Chart=class {static defaults={font:{}};constructor(canvas,config){this.data=config.data;this.options=config.options;this.plugins=config.plugins;}update(){}};
+context.Chart=class {static defaults={font:{}};constructor(canvas,config){this.canvas=canvas;this.data=config.data;this.options=config.options;this.plugins=config.plugins;this.visibility=new Map();}
+    isDatasetVisible(index){return this.visibility.get(this.data.datasets[index]) ?? true;}
+    setDatasetVisibility(index,visible){this.visibility.set(this.data.datasets[index],visible);}
+    update(){}};
 vm.runInContext('initCharts(); redrawCharts();',context);
 assert.equal(evaluate("[...charts.values()].every(chart=>chart.plugins.some(plugin=>plugin.id==='legendSolo'))"),true);
+document.getElementById('benchmark-suite').value='';
+vm.runInContext('renderPerformance(); redrawCharts();',context);
+assert.deepEqual(evaluate("charts.get('benchmark-win-chart').data.datasets.map(dataset=>[dataset.label,dataset.data.map(point=>point.y)])"),
+    [['archer',[25]],['combined_benchmark',[75]]]);
+assert.deepEqual(evaluate("charts.get('benchmark-return-chart').data.datasets.map(dataset=>[dataset.label,dataset.data.map(point=>point.y)])"),
+    [['archer',[-4]],['combined_benchmark',[9]]]);
+assert.equal(evaluate("charts.get('benchmark-win-chart').options.plugins.legend.display"),true);
+assert.equal(evaluate("charts.get('benchmark-win-chart').options.normalized"),false);
+assert.equal(evaluate("charts.get('benchmark-win-chart').options.interaction.mode"),'nearest');
+assert.notEqual(evaluate("charts.get('benchmark-win-chart').data.datasets[0].borderColor"),
+    evaluate("charts.get('benchmark-win-chart').data.datasets[1].borderColor"));
+vm.runInContext("charts.get('benchmark-win-chart').setDatasetVisibility(0,false); redrawCharts();",context);
+assert.equal(evaluate("charts.get('benchmark-win-chart').isDatasetVisible(0)"),false,'Refresh preserves legend visibility');
+document.getElementById('benchmark-suite').value='combined_benchmark';
+vm.runInContext('renderPerformance(); redrawCharts();',context);
+assert.equal(evaluate("charts.get('benchmark-win-chart').data.datasets.length"),1);
+assert.equal(evaluate("charts.get('benchmark-win-chart').options.plugins.legend.display"),false);
+document.getElementById('benchmark-suite').value='';
+vm.runInContext('renderPerformance(); redrawCharts();',context);
+assert.equal(evaluate("charts.get('benchmark-win-chart').isDatasetVisible(0)"),false,'Switching suites preserves legend visibility');
+document.getElementById('benchmark-suite').value='combined_benchmark';
+vm.runInContext('renderPerformance(); redrawCharts();',context);
 assert.equal(evaluate("charts.get('training-outcomes-chart').data.datasets[0].data.at(-1).y"),70);
 assert.equal(evaluate("charts.get('training-outcomes-chart').options.scales.y.max"),100);
 assert.equal(evaluate("charts.get('training-outcomes-chart').options.scales.x.title.text"),'Learner transitions');
@@ -1058,6 +1315,46 @@ assert.equal(document.getElementById('window-size').disabled,true);
 assert.equal(document.getElementById('window-start').disabled,true);
 assert.equal(document.getElementById('window-stage').disabled,true);
 assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/);
+vm.runInContext(`chartAxis='update'; smoothing=1; windowMode='all'; records=[
+    {update:1,terminated_duels:4,timeouts:2}, {update:2,terminated_matches:7,timeouts:1},
+    {update:3,terminated_matches:3,terminated_duels:99,timeouts:0}, {update:4,timeouts:1}
+]; redrawCharts();`,context);
+assert.deepEqual(evaluate("charts.get('duels-chart').data.datasets[0].data.map(point=>point.y)"),[4,7,3,null]);
+assert.deepEqual(evaluate("charts.get('duels-chart').data.datasets[1].data.map(point=>point.y)"),[2,1,0,1]);
+vm.runInContext(`performanceMode='opponents'; selectedOpponent=''; configuration=null;
+    chartAxis='update'; smoothing=1; windowMode='all'; records=[
+    {update:10,stage:'warmup',stage_index:0,training_rollout:{training_episodes:3,training_opponents:{
+        alpha:{training_episodes:2,training_win_rate:.5,training_loss_rate:.5,training_timeout_rate:0,training_draw_rate:0,training_return:4,training_length:10},
+        '<opponent>':{training_episodes:1,training_win_rate:0,training_loss_rate:1,training_timeout_rate:0,training_draw_rate:0,training_return:-2,training_length:5}}}},
+    {update:20,stage:'fight',stage_index:1,training_opponents:{alpha:{training_episodes:1000,training_win_rate:0}},
+        training_rollout:{training_episodes:8,training_opponents:{alpha:{training_episodes:8,training_win_rate:1,training_loss_rate:0,
+            training_timeout_rate:0,training_draw_rate:0,training_return:-1,training_length:20}}}},
+    {update:30,stage:'fight',stage_index:1,training_rollout:{source:'recovered_rewards',training_episodes:4,training_opponents:{}}},
+    {update:40,stage:'fight',stage_index:1,training_rollout:{training_episodes:0,training_opponents:{}}}
+]; renderPerformance(); redrawCharts();`,context);
+assert.equal(document.getElementById('opponent-performance').hidden,false);
+assert.equal(document.getElementById('training-performance').hidden,true);
+assert.equal(document.getElementById('benchmark-performance').hidden,true);
+assert.equal(document.getElementById('training-summary-win').hidden,false,'Opponent mode retains overview training summaries');
+assert.equal(document.getElementById('training-summary-return').hidden,false);
+const comparison=()=>document.getElementById('opponent-comparison').children[0].children.map(row=>row.children.map(cell=>cell.textContent));
+assert.deepEqual(comparison(),[['<opponent>','1','0%','100%','0%','0%','-2','5'],['alpha','10','90%','10%','0%','0%','0','18']]);
+assert.match(document.getElementById('opponent-comparison-status').textContent,/11 recorded episodes.*1 updates with incomplete/);
+assert.deepEqual(evaluate("charts.get('opponent-win-chart').data.datasets.map(dataset=>[dataset.label,dataset.data.map(point=>point.y)])"),
+    [['<opponent>',[0,null,null,null]],['alpha',[50,100,null,null]]]);
+assert.equal(evaluate("charts.get('opponent-win-chart').options.scales.y.max"),100);
+assert.equal(document.getElementById('opponent-win-chart-empty').hidden,true);
+vm.runInContext("charts.get('opponent-win-chart').setDatasetVisibility(1,false); windowMode='range'; windowStart=20; windowEnd=30; redrawCharts();",context);
+assert.deepEqual(comparison(),[['alpha','8','100%','0%','0%','0%','-1','20']]);
+assert.match(document.getElementById('opponent-comparison-status').textContent,/8 recorded episodes.*1 updates with incomplete/);
+assert.equal(evaluate("charts.get('opponent-win-chart').isDatasetVisible(0)"),false,'Visibility must follow opponent names across windows');
+vm.runInContext("windowMode='stage'; windowStage='0'; document.getElementById('window-stage').value='0'; redrawCharts();",context);
+assert.deepEqual(comparison(),[['<opponent>','1','0%','100%','0%','0%','-2','5'],['alpha','2','50%','50%','0%','0%','4','10']]);
+vm.runInContext("windowMode='latest'; windowSize=1; redrawCharts();",context);
+assert.match(comparison()[0][0],/No per-opponent episodes/);
+assert.equal(document.getElementById('opponent-win-chart-empty').hidden,false);
+vm.runInContext("windowMode='all'; redrawCharts();",context);
+assert.equal(evaluate("charts.get('opponent-win-chart').isDatasetVisible(1)"),false,'Refresh and window changes preserve legend selection');
 """, str(script), json.dumps(CATALOG)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1073,6 +1370,24 @@ assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/
         opponent = result["metrics"][0]["training_opponents"]["<past>"]
         self.assertEqual(opponent["training_win_rate"], .5)
         self.assertNotIn("ignored", opponent)
+        self.assertIn("Skipped 1", result["warnings"][0])
+
+    def test_match_counts_are_validated_and_not_recovered_as_duels(self):
+        config = {"metadata": {"learner": "opponent_pool"}, "experiment": {"stages": [
+            {"name": "combat", "rewards": {"weights": {"won_duel": 20, "death": -20}}}]}}
+        (self.run_dir / "config.json").write_text(json.dumps(config))
+        row = {"update": 1, "stage_index": 0, "stage": "combat", "terminated_matches": 8,
+             "terminated_duels": 8, "timeouts": 2, "bridge_goals_for": 5, "bridge_wins": 3,
+             "reward_types": {"won_duel": 120, "death": -40}}
+        invalid = {**row, "update": 2, "terminated_matches": -1}
+        self.metrics.write_text(json.dumps(row) + "\n" + json.dumps(invalid) + "\n")
+        result = self.store.read(self.store.list_runs()[0]["id"])
+        self.assertEqual(result["metrics"][0]["terminated_matches"], 8)
+        self.assertEqual(result["metrics"][0]["bridge_goals_for"], 5)
+        self.assertEqual(result["metrics"][0]["bridge_wins"], 3)
+        self.assertIn("bridge_goals_for", result["metric_catalog"])
+        self.assertNotIn("training_rollout", result["metrics"][0])
+        self.assertEqual(len(result["metrics"]), 1)
         self.assertIn("Skipped 1", result["warnings"][0])
 
     def test_historical_rollout_recovery_is_conservative_and_read_only(self):
@@ -1182,6 +1497,69 @@ assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/
         self.assertEqual(self.store.list_runs()[0]["warnings"], [])
         self.assertNotIn("experiment_name", self.store.list_runs()[0])
 
+    def test_run_labels_are_atomic_versioned_and_do_not_touch_training(self):
+        identity = self.store.list_runs()[0]["id"]
+        label = {"name": "Baseline", "notes": "First", "group": "Experiments", "tags": ["wide", "seed-1"]}
+        config_before = (self.run_dir / "config.json").read_bytes()
+        metrics_before = self.metrics.read_bytes()
+        first = self.store.write_label(identity, None, label)
+        self.assertEqual(self.store.list_runs()[0]["label"], first)
+        with self.assertRaises(LabelConflict):
+            self.store.write_label(identity, None, {**label, "name": "stale"})
+        self.assertEqual(self.store.read_label(self.run_dir), first)
+        with mock.patch("simulator.training.dashboard.os.replace", side_effect=OSError("disk failure")):
+            with self.assertRaisesRegex(OSError, "disk failure"):
+                self.store.write_label(identity, first["revision"], {**label, "name": "new"})
+        self.assertEqual(self.store.read_label(self.run_dir), first)
+        self.assertFalse((self.run_dir / LABEL_LOCK_FILENAME).exists())
+        self.assertFalse(list(self.run_dir.glob(f"{LABEL_FILENAME}.*.tmp")))
+        second = self.store.write_label(identity, first["revision"], {**label, "name": "new"})
+        self.assertNotEqual(first["revision"], second["revision"])
+        self.assertEqual((self.run_dir / "config.json").read_bytes(), config_before)
+        self.assertEqual(self.metrics.read_bytes(), metrics_before)
+        (self.run_dir / LABEL_LOCK_FILENAME).write_text("stale")
+        with self.assertRaisesRegex(LabelConflict, "stale lock"):
+            self.store.write_label(identity, second["revision"], label)
+        (self.run_dir / LABEL_LOCK_FILENAME).unlink()
+        (self.run_dir / LABEL_FILENAME).write_text("{invalid")
+        entry = self.store.list_runs()[0]
+        self.assertIn("Invalid run metadata", entry["label_error"])
+        with self.assertRaises(ValueError):
+            self.store.write_label(identity, None, label)
+        self.assertEqual((self.run_dir / LABEL_FILENAME).read_text(), "{invalid")
+
+    def test_concurrent_dashboard_writers_cannot_overwrite(self):
+        identity = self.store.list_runs()[0]["id"]
+        label = {"name": "first", "notes": "", "group": "", "tags": []}
+        barrier = threading.Barrier(2)
+        outcomes = []
+        def write(name):
+            store = RunStore(self.root / "runs")
+            barrier.wait(timeout=5)
+            try:
+                store.write_label(identity, None, {**label, "name": name})
+                outcomes.append("saved")
+            except LabelConflict:
+                outcomes.append("conflict")
+        workers = [threading.Thread(target=write, args=(name,)) for name in ("one", "two")]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+        self.assertCountEqual(outcomes, ["saved", "conflict"])
+        self.assertIn(self.store.read_label(self.run_dir)["label"]["name"], ("one", "two"))
+
+    def test_run_summary_reads_only_last_complete_stage(self):
+        config = {"metadata": {"model": {"name": "deep_voxel", "options": {"hidden_dim": 128}}}}
+        (self.run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        self.metrics.write_bytes(b'{"update":1,"stage":"aim"}\n{"update":2,"stage":"fight"}\n{"update":3,')
+        summary = self.store.list_runs()[0]
+        self.assertEqual((summary["model_name"], summary["hidden_dim"], summary["latest_stage"]),
+                         ("deep_voxel", 128, "fight"))
+        self.metrics.write_bytes(b'{"update":1,"stage":"aim"}\n' + b"x" * (256 * 1024) + b"\n")
+        self.assertNotIn("latest_stage", self.store.list_runs()[0])
+
     def test_run_order_uses_activity_dates_not_names(self):
         for path in (self.metrics, self.run_dir / "config.json"):
             os.utime(path, (100, 100))
@@ -1244,7 +1622,8 @@ assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/
         row.update(evaluation_seconds=0.125, evaluation_episodes=4, replay_seconds=0.25,
                iteration_seconds=1.0, cuda_peak_allocated_bytes=1024, cuda_peak_reserved_bytes=2048)
         row["evaluations"]["held"].update(worlds=4, seconds=0.125, snapshot_update=2, stage="aim", stage_index=0,
-                           self_launch_rate=0.5, mace_smash_rate=0.25, launch_smash_rate=0.125)
+                           self_launch_rate=0.5, mace_smash_rate=0.25, launch_smash_rate=0.125,
+                           min_seat_win_rate=0.625)
         row.update(update=3, next_stage_index=None, completed_curriculum=True)
         row["curriculum_boundary"]["next_stage"] = None
         with self.metrics.open("a", encoding="utf-8") as output:
@@ -1266,6 +1645,7 @@ assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/
               for value in (float("nan"), float("inf"), -0.1, 1.1, True, None)),
             {"evaluations": {"held": {"win_rate": 0.5, "reward_mean": float("inf"), "episodes": 2}}},
             {"evaluations": {"held": {"win_rate": 0.5, "reward_mean": 0, "episodes": 2, "launch_smash_rate": 1.1}}},
+            {"evaluations": {"held": {"win_rate": 0.5, "reward_mean": 0, "episodes": 2, "min_seat_win_rate": -0.1}}},
             {"evaluations": {"held": {"win_rate": 0.5, "reward_mean": 1, "episodes": 2.5}}},
                         *({"evaluations": {"held": {"win_rate": 0.5, "reward_mean": 1, "episodes": 2, **extra}}}
                             for extra in ({"worlds": True}, {"seconds": -1}, {"seconds": float("inf")},
@@ -1327,6 +1707,10 @@ assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/
         data = self.store.read_replay(identity, replays[0]["id"])
         self.assertEqual([frame["tick"] for frame in data["frames"]], [0, 1, 2])
         self.assertEqual([actor["id"] for actor in data["frames"][0]["actors"]], [0, 1])
+        original_v3 = path.read_bytes()
+        path.write_bytes(original_v3.replace(b'"version": 3', b'"version": 2'))
+        self.assertEqual(self.store.read_replay(identity, replays[0]["id"])["header"]["version"], 2)
+        path.write_bytes(original_v3)
         with self.assertRaises(FileNotFoundError):
             self.store.read_replay(identity, "../latest.pt")
         with self.assertRaises(FileNotFoundError):
@@ -1345,6 +1729,93 @@ assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/
             self.assertEqual(self.store.list_replays(identity), [])
             with self.assertRaises(ValueError):
                 self.store.read_replay(identity, replays[0]["id"])
+
+    def test_bridge_replay_validation(self):
+        path = self.write_replay()
+        identity = self.store.list_runs()[0]["id"]
+        replay_id = self.store.list_replays(identity)[0]["id"]
+        header, *frames = [json.loads(line) for line in path.read_text().splitlines()]
+        header.update(version=4, environment={"bounds": {"min": [0, 0, 0], "size": [4, 4, 4]}, "blocks": [],
+                             "players": [{"position": [0, 1, 0]}, {"position": [3, 1, 3]}]},
+                      bridge={"mode": {"name": "bridge", "version": 1},
+                              "goals": [{"min": [0, 0, 0], "max": [1, 1, 1]},
+                                        {"min": [3, 0, 3], "max": [4, 1, 4]}],
+                              "match": {"goals_to_win": 5, "max_ticks": 100, "cage_ticks": 0}})
+        for frame in frames:
+            frame["bridge"] = {"scores": [0, 0], "ticks": frame["tick"], "cage_remaining": 0,
+                               "outcome": "ongoing", "terminated": False, "truncated": False,
+                               **{name: [False, False] for name in ("scored", "died", "placed", "broke", "respawn")},
+                               "round_reset": False, "terrain_edits": [], "clear_overlay": False}
+        path.write_text("".join(json.dumps(value) + "\n" for value in [header, *frames]))
+        self.assertEqual(self.store.read_replay(identity, replay_id)["header"]["version"], 4)
+        def verify(candidate_header, candidate_frames, valid=False):
+            path.write_text("".join(json.dumps(value) + "\n" for value in [candidate_header, *candidate_frames]))
+            if valid:
+                self.store.read_replay(identity, replay_id)
+            else:
+                with self.assertRaises((ValueError, TypeError)):
+                    self.store.read_replay(identity, replay_id)
+
+        original = json.loads(json.dumps([header, *frames]))
+        modifications = [
+            lambda data: data[0].update(version=5),
+            lambda data: data[0]["bridge"]["mode"].update(version=True),
+            lambda data: data[0]["environment"]["bounds"].update(size=[1000, 1000, 1000]),
+            lambda data: data[0]["bridge"]["goals"][0].update(max=[float("nan"), 1, 1]),
+            lambda data: data[1]["bridge"].update(clear_overlay=True),
+            lambda data: data[2].update(tick=3),
+            lambda data: data[2]["bridge"].update(scores=[True, 0]),
+            lambda data: data[2]["bridge"].update(respawn=[False, 1]),
+            lambda data: data[2]["bridge"].update(outcome="unknown"),
+            lambda data: data[2]["bridge"].update(terminated=True, outcome="team0"),
+            lambda data: data[2]["bridge"].update(terrain_edits=[{"player": 0, "action": "place", "position": [4, 1, 1]}]),
+            lambda data: data[2]["bridge"].update(terrain_edits=[{"player": 0, "action": "place", "position": [1.5, 1, 1]}]),
+            lambda data: data[2]["bridge"].update(terrain_edits=[{"player": 0, "action": "remove", "position": [1, 1, 1]}]),
+            lambda data: data[2]["bridge"].update(terrain_edits=[{"player": 0, "action": "break", "position": [1, 1, 1]}]),
+            lambda data: data[2].update(projectiles=[{"id": 0, "owner": 0, "age": 1,
+                                                       "in_ground": False, "position": [0, 1, 0], "velocity": [0, float("inf"), 0]}]),
+            lambda data: data[2]["actors"][0].update(weapon={}),
+            lambda data: data[2]["actors"][0].update(yaw=10**400),
+            lambda data: data[0]["environment"].update(players=[]),
+        ]
+        for change in modifications:
+            candidate = json.loads(json.dumps(original))
+            change(candidate)
+            with self.subTest(candidate=candidate):
+                verify(candidate[0], candidate[1:])
+        candidate = json.loads(json.dumps(original))
+        candidate[1]["bridge"]["initial_terrain"] = [{"player": 1, "position": [1, 1, 1]}]
+        candidate[2]["bridge"].update(broke=[True, False], terrain_edits=[
+            {"player": 0, "action": "remove", "position": [1, 1, 1]}])
+        verify(candidate[0], candidate[1:], valid=True)
+        candidate[1]["bridge"]["initial_terrain"].append({"player": 0, "position": [1, 1, 1]})
+        verify(candidate[0], candidate[1:])
+        candidate = json.loads(json.dumps(original))
+        candidate[2]["bridge"]["initial_terrain"] = []
+        verify(candidate[0], candidate[1:])
+        candidate = json.loads(json.dumps(original))
+        candidate[2]["bridge"].update(placed=[True, False], broke=[False, True], terrain_edits=[
+            {"player": 0, "action": "place", "position": [1, 1, 1]},
+            {"player": 1, "action": "remove", "position": [1, 1, 1]}])
+        candidate[3]["bridge"].update(placed=[True, False], terrain_edits=[
+            {"player": 0, "action": "place", "position": [2, 1, 1]}], round_reset=True, clear_overlay=True)
+        verify(candidate[0], candidate[1:], valid=True)
+        candidate[2]["bridge"]["terrain_edits"].reverse()
+        verify(candidate[0], candidate[1:])
+        candidate = json.loads(json.dumps(original))
+        candidate[0]["environment"]["blocks"] = [{"from": [1, 1, 1], "to": [1, 1, 1], "block": "minecraft:stone"}]
+        candidate[2]["bridge"].update(placed=[True, False], terrain_edits=[
+            {"player": 0, "action": "place", "position": [1, 1, 1]}])
+        verify(candidate[0], candidate[1:])
+        candidate[0]["environment"]["blocks"] = []
+        candidate[2]["bridge"].update(placed=[False, False], broke=[True, False], terrain_edits=[
+            {"player": 0, "action": "remove", "position": [1, 1, 1]}])
+        verify(candidate[0], candidate[1:])
+        candidate = json.loads(json.dumps(original))
+        candidate[-1]["bridge"].update(terminated=True, outcome="draw")
+        verify(candidate[0], candidate[1:], valid=True)
+        candidate[-1]["bridge"].update(terminated=False, truncated=True, outcome="ongoing")
+        verify(candidate[0], candidate[1:], valid=True)
 
     def test_configured_replay_directory(self):
         path = self.write_replay(self.root / "exports")
@@ -1399,6 +1870,41 @@ assert.match(document.getElementById('window-info').textContent,/0 of 0 updates/
         self.assertEqual(status["request"]["optimization_profile"], profile)
         self.assertEqual(status["request"]["update"], 8)
         self.assertNotEqual(self.store.request_analytics(identity)["request_id"], request["request_id"])
+
+    def test_http_run_labels_report_conflicts_permissions_and_origin(self):
+        identity = self.store.list_runs()[0]["id"]
+        label = {"name": "Test", "notes": "", "group": "Group", "tags": ["tag"]}
+        with make_server(self.store, 0) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                url = base + f"/api/runs/{identity}/label"
+                def request(origin=base, revision=None):
+                    body = json.dumps({"revision": revision, "label": label}).encode()
+                    return Request(url, body, headers={"Content-Type": "application/json", "Origin": origin})
+                for origin in ("http://example.com", ""):
+                    with self.assertRaises(HTTPError) as failure:
+                        urlopen(request(origin), timeout=3)
+                    self.assertEqual(failure.exception.code, 403)
+                    failure.exception.close()
+                with urlopen(request(), timeout=3) as response:
+                    saved = json.load(response)["label"]
+                    self.assertEqual(saved["label"], label)
+                with self.assertRaises(HTTPError) as failure:
+                    urlopen(request(), timeout=3)
+                self.assertEqual(failure.exception.code, 409)
+                failure.exception.close()
+                with mock.patch.object(self.store, "write_label", side_effect=PermissionError("read-only")):
+                    with self.assertRaises(HTTPError) as failure:
+                        urlopen(request(revision=saved["revision"]), timeout=3)
+                self.assertEqual(failure.exception.code, 403)
+                self.assertIn("Permission denied", json.load(failure.exception)["error"])
+                failure.exception.close()
+                self.assertEqual(self.store.read_label(self.run_dir), saved)
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
 
     def test_http_replay_request_routes(self):
         self.write_replay()

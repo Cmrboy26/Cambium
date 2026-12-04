@@ -3,9 +3,12 @@
 from copy import deepcopy
 import hashlib
 import io
+import json
+import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 from types import ModuleType
 import unittest
 from unittest import mock
@@ -14,13 +17,14 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from backend.fast_rl_model import ActorCritic
-from simulator.training.contract import FEATURES, fingerprint, from_legacy, project_observations, validate_contract
+from backend.fast_rl_model import ActorCritic, BridgeActorCritic
+from simulator.training.contract import (FEATURES, bridge_observation_descriptor, fingerprint, from_legacy,
+                                         project_observations, validate_contract)
 from simulator.training.controllers import (
     BasicMeleeController, CheckpointController, Controller, CONTROLLER_REGISTRY, FrozenSelfPlayController,
     SelfPlayController, StationaryTargetController, checkpoint_sha256, create_controller, register_controller,
 )
-from simulator.training.environment import SCHEMA, SCHEMA_V2
+from simulator.training.environment import Environment, ROOT, SCHEMA, SCHEMA_V2
 
 
 def policy(observations=None, actions=None):
@@ -89,6 +93,358 @@ def decoded(contract, actions, name):
 
 
 class ScriptedChecks(unittest.TestCase):
+    def test_bridge_fixed_lane_attacks_and_resumes_building(self):
+        contract = policy(observations=[{"feature": name} for name in (
+            "self.yaw_fraction", "self.pitch_fraction", "opponent.alive", "relative.x", "relative.z",
+            "target.distance_fraction", "target.yaw_error", "target.pitch_error", "self.weapon_slot")], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "yaw", "values": [-20, -2, 0, 2, 20]},
+            {"name": "pitch", "values": [-10, 0, 10]},
+            {"name": "jump", "values": [False, True]}, {"name": "sprint", "values": [False, True]},
+            {"name": "attack", "values": [False, True]}, {"name": "weapon", "values": [0, 3]},
+            {"name": "use_item", "values": [False, True]},
+        ])
+        definition = {"type": "scripted", "controller": "bridge_fixed_lane", "options": {
+            "jump": True, "sprint": True, "place_blocks": True, "block_slot": 3,
+            "attack_nearby": True, "sword_slot": 0}}
+        controller = create_controller(definition, contract, 2)
+        features = {"self.yaw_fraction": [0, 1], "opponent.alive": [1, 1], "relative.z": [0.2, -0.2],
+                    "target.distance_fraction": [0.2, 0.2], "self.weapon_slot": [3, 3]}
+        actions = controller.act(observations(contract, 2, **features))
+        for name, expected in (("movement", "neutral"), ("weapon", 0), ("jump", False),
+                               ("sprint", False), ("use_item", False), ("attack", False)):
+            self.assertEqual(decoded(contract, actions, name).tolist(), [expected, expected])
+        features["self.weapon_slot"] = [0, 0]
+        actions = controller.act(observations(contract, 2, **features))
+        self.assertEqual(decoded(contract, actions, "attack").tolist(), [True, True])
+        saved = controller.state_dict()
+        self.assertFalse(decoded(contract, controller.act(observations(contract, 2, **features)), "attack").any())
+        restored = create_controller(definition, contract, 2)
+        restored.load_state_dict(saved)
+        np.testing.assert_array_equal(controller.act(observations(contract, 2, **features)),
+                                      restored.act(observations(contract, 2, **features)))
+        features["relative.z"] = [-0.2, 0.2]
+        actions = controller.act(observations(contract, 2, **features))
+        for name, expected in (("movement", "forward"), ("weapon", 3), ("jump", True),
+                               ("sprint", True), ("use_item", True), ("attack", False)):
+            self.assertEqual(decoded(contract, actions, name).tolist(), [expected, expected])
+        with self.assertRaises(ValueError):
+            create_controller({**definition, "options": {**definition["options"], "sword_slot": 3}}, contract, 1)
+        for missing in ("opponent.alive", "relative.x", "relative.z", "target.distance_fraction",
+                        "target.yaw_error", "target.pitch_error", "self.weapon_slot"):
+            incomplete = policy(observations=[item for item in contract["observations"] if item["feature"] != missing],
+                                actions=contract["actions"])
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                create_controller(definition, incomplete, 1)
+        features.update({"relative.z": [0.2, -0.2], "relative.x": [0.2, 0], "opponent.alive": [1, 0]})
+        actions = controller.act(observations(contract, 2, **features))
+        self.assertEqual(decoded(contract, actions, "use_item").tolist(), [True, True])
+        controller.reset(np.array([True, False]))
+        self.assertEqual(controller.state_dict()["attack_cooldowns"][0], 0)
+
+    def test_bridge_fixed_lane_sprint_option(self):
+        contract = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "yaw", "values": [-2, 0, 2]},
+            {"name": "sprint", "values": [True, False]},
+        ])
+        initial = observations(contract, 2, **{"self.yaw_fraction": [0, 1]})
+        for enabled in (False, True):
+            controller = create_controller({"type": "scripted", "controller": "bridge_fixed_lane",
+                                            "options": {"sprint": enabled}}, contract, 2)
+            self.assertEqual(decoded(contract, controller.act(initial), "sprint").tolist(), [enabled, enabled])
+        with self.assertRaises(ValueError):
+            create_controller({"type": "scripted", "controller": "bridge_fixed_lane",
+                               "options": {"sprint": "true"}}, contract, 1)
+        missing = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "yaw", "values": [-2, 0, 2]},
+        ])
+        with self.assertRaises(ValueError):
+            create_controller({"type": "scripted", "controller": "bridge_fixed_lane",
+                               "options": {"sprint": True}}, missing, 1)
+
+    def test_bridge_fixed_lane_places_blocks_while_jumping(self):
+        contract = policy(observations=[{"feature": "self.yaw_fraction"}, {"feature": "self.pitch_fraction"}], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "yaw", "values": [-2, 0, 2]},
+            {"name": "pitch", "values": [-10, 0, 10]},
+            {"name": "jump", "values": [False, True]},
+            {"name": "weapon", "values": [0, 3]},
+            {"name": "use_item", "values": [False, True]},
+        ])
+        definition = {"type": "scripted", "controller": "bridge_fixed_lane",
+                      "options": {"jump": True, "place_blocks": True, "block_slot": 3}}
+        controller = create_controller(definition, contract, 2)
+        actions = controller.act(observations(contract, 2, **{"self.yaw_fraction": [0, 1],
+                                                              "self.pitch_fraction": [0, 1]}))
+        self.assertEqual(decoded(contract, actions, "movement").tolist(), ["forward", "forward"])
+        self.assertEqual(decoded(contract, actions, "jump").tolist(), [True, True])
+        self.assertEqual(decoded(contract, actions, "pitch").tolist(), [10, 0])
+        self.assertEqual(decoded(contract, actions, "weapon").tolist(), [3, 3])
+        self.assertEqual(decoded(contract, actions, "use_item").tolist(), [True, True])
+        with self.assertRaises(ValueError):
+            create_controller({"type": "scripted", "controller": "bridge_fixed_lane",
+                               "options": {"place_blocks": True}}, contract, 1)
+
+    def test_bridge_fixed_lane_jump_and_sneak_options(self):
+        contract = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "yaw", "values": [-2, 0, 2]},
+            {"name": "jump", "values": [False, True]},
+            {"name": "sneak", "values": [False, True]},
+        ])
+        initial = observations(contract, 2, **{"self.yaw_fraction": [0, 1]})
+        for jump in (False, True):
+            for sneak in (False, True):
+                options = {"jump": jump, "sneak": sneak}
+                definition = {"type": "scripted", "controller": "bridge_fixed_lane", "options": options}
+                controller = create_controller(definition, contract, 2, seed=17)
+                clone = create_controller(definition, contract, 2, seed=17)
+                for _ in range(3):
+                    actions = controller.act(initial)
+                    self.assertEqual(decoded(contract, actions, "jump").tolist(), [jump, jump])
+                    self.assertEqual(decoded(contract, actions, "sneak").tolist(), [sneak, sneak])
+                    self.assertEqual(decoded(contract, actions, "movement").tolist(), ["forward", "forward"])
+                clone.load_state_dict(controller.state_dict())
+                np.testing.assert_array_equal(controller.act(initial), clone.act(initial))
+                self.assertEqual(controller.describe["options"], options)
+        for name in ("jump", "sneak"):
+            for value in (1, "true", None):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    create_controller({"type": "scripted", "controller": "bridge_fixed_lane",
+                                       "options": {name: value}}, contract, 1)
+            missing = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+                {"name": "movement", "values": ["neutral", "forward"]},
+                {"name": "yaw", "values": [-2, 0, 2]},
+            ])
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                create_controller({"type": "scripted", "controller": "bridge_fixed_lane",
+                                   "options": {name: True}}, missing, 1)
+
+    def test_bridge_fixed_lane_seats_sub_batches_and_restore(self):
+        contract = policy(observations=[
+            {"feature": "self.on_ground", "encoding": "one_hot", "categories": [1, 0]},
+            {"feature": "self.yaw_fraction", "scale": -2},
+        ], actions=[
+            {"name": "yaw", "values": [10, 0, -10, 20, -20, 2, -2]},
+            {"name": "attack", "values": [True, False]},
+            {"name": "movement", "values": ["forward", "neutral"]},
+            {"name": "jump", "values": [True, False]},
+        ])
+        definition = {"type": "scripted", "controller": "bridge_fixed_lane"}
+        controller = create_controller(definition, contract, 3, seed=17)
+        clone = create_controller(definition, contract, 3, seed=17)
+        initial = observations(contract, 3, **{"self.yaw_fraction": [0, 1, 0]})
+        batched = controller.act(initial)
+        self.assertEqual(decoded(contract, batched, "movement").tolist(), ["forward"] * 3)
+        self.assertFalse(decoded(contract, batched, "attack").any())
+        self.assertFalse(decoded(contract, batched, "jump").any())
+        for actor in (2, 0, 1):
+            np.testing.assert_array_equal(batched[actor], clone.act(initial[actor:actor + 1], [actor])[0])
+        turned = observations(contract, 3, **{"self.yaw_fraction": [0.25, -0.75, -0.25]})
+        saved = controller.state_dict()
+        clone.load_state_dict(saved)
+        actions = controller.act(turned)
+        np.testing.assert_array_equal(actions, clone.act(turned))
+        self.assertEqual(decoded(contract, actions, "yaw").tolist(), [-20, -20, 20])
+        self.assertEqual(decoded(contract, actions, "movement").tolist(), ["neutral"] * 3)
+        near_heading = observations(contract, 3, **{"self.yaw_fraction": [0.5 / 180, 179.5 / 180, -0.5 / 180]})
+        self.assertEqual(decoded(contract, controller.act(near_heading), "movement").tolist(), ["forward"] * 3)
+        self.assertEqual(controller.act(observations(contract, 0)).shape, (0, len(contract["actions"])))
+        controller.reset(np.array([False, True, False]))
+        self.assertEqual(controller.state_dict()["directions"], [0, -1, 0])
+        controller.act(initial[0:1], [1])
+        self.assertEqual(controller.state_dict()["directions"], [0, 0, 0])
+        controller.load_state_dict(saved)
+        invalid = deepcopy(saved)
+        invalid["directions"][1] = 3
+        with self.assertRaises(ValueError):
+            controller.load_state_dict(invalid)
+        self.assertEqual(controller.state_dict(), saved)
+
+    def test_bridge_fixed_lane_rejects_missing_contract_and_ambiguous_spawn(self):
+        definition = {"type": "scripted", "controller": "bridge_fixed_lane"}
+        with self.assertRaisesRegex(ValueError, "self.yaw_fraction"):
+            create_controller(definition, policy(), 1)
+        zero_scale = policy(observations=[{"feature": "self.yaw_fraction", "scale": 0}])
+        with self.assertRaisesRegex(ValueError, "self.yaw_fraction"):
+            create_controller(definition, zero_scale, 1)
+        for movements in (["neutral"], ["forward"]):
+            contract = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+                {"name": "movement", "values": movements},
+                {"name": "yaw", "values": [-2, 0, 2]},
+            ])
+            with self.subTest(movements=movements), self.assertRaises(ValueError):
+                create_controller(definition, contract, 1)
+        for yaw in ([0, 2], [-2, 2], [-10, 0, 10]):
+            contract = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+                {"name": "movement", "values": ["neutral", "forward"]},
+                {"name": "yaw", "values": yaw},
+            ])
+            with self.assertRaises(ValueError):
+                create_controller(definition, contract, 1)
+        clipped = policy(observations=[{"feature": "self.yaw_fraction", "clip": [-0.5, 0.5]}], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "yaw", "values": [-2, 0, 2]},
+        ])
+        with self.assertRaisesRegex(ValueError, "unclipped"):
+            create_controller(definition, clipped, 1)
+        contract = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "yaw", "values": [-2, 0, 2]},
+        ])
+        controller = create_controller(definition, contract, 1)
+        with self.assertRaises(ValueError):
+            create_controller({**definition, "options": {"unknown": True}}, contract, 1)
+        with self.assertRaisesRegex(ValueError, "spawn-facing"):
+            controller.act(observations(contract, 1, **{"self.yaw_fraction": [0.5]}))
+        self.assertEqual(controller.state_dict()["directions"], [-1])
+        for head in ({"name": "pitch", "values": [-2, 2]}, {"name": "attack", "values": [True]},
+                 {"name": "weapon", "values": [1]}):
+            unsupported = policy(observations=[{"feature": "self.yaw_fraction"}], actions=[
+                {"name": "movement", "values": ["neutral", "forward"]},
+                {"name": "yaw", "values": [-2, 0, 2]}, head,
+            ])
+            with self.subTest(head=head["name"]), self.assertRaises(ValueError):
+                create_controller(definition, unsupported, 1)
+
+    @unittest.skipUnless(os.environ.get("MCSIM_TEST_CPU_LIBRARY"), "MCSIM_TEST_CPU_LIBRARY not set")
+    def test_bridge_fixed_lane_native_attacks_both_seats(self):
+        contract = policy(observations=[{"feature": name} for name in (
+            "self.yaw_fraction", "self.pitch_fraction", "self.weapon_slot", "opponent.alive",
+            "opponent.health_fraction", "relative.x", "relative.z", "target.distance_fraction",
+            "target.yaw_error", "target.pitch_error")], actions=[
+            {"name": "movement", "values": ["neutral", "forward"]},
+            {"name": "jump", "values": [False, True]}, {"name": "sprint", "values": [False, True]},
+            {"name": "attack", "values": [False, True]},
+            {"name": "yaw", "values": [-20, -10, -5, -2, 0, 2, 5, 10, 20]},
+            {"name": "pitch", "values": [-10, -5, -2, 0, 2, 5, 10]},
+            {"name": "weapon", "values": [0, 3]}, {"name": "use_item", "values": [False, True]},
+        ])
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text(encoding="utf-8"))
+        scene["bounds"] = {"min": [-5, -4, -12], "size": [11, 10, 24]}
+        scene["blocks"] = [{"from": [-3, 0, -11], "to": [3, 0, 11], "block": "minecraft:stone"}]
+        for player, position, yaw in zip(scene["players"], ([0, 1, -2.5], [0, 1, 2.5]), (0, 180), strict=True):
+            player.update(position=position, yaw=yaw, pitch=90)
+            player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:air", "minecraft:air", "minecraft:air"],
+                                 "selected": 0, "offhand": "minecraft:air", "arrows": 0}
+        kit = {"slots": ["sword", "empty", "empty", "blocks"],
+               "blocks": 64, "golden_apples": 0}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [-2, 1, -11], "max": [2, 3, -10]},
+                            {"min": [-2, 1, 10], "max": [2, 3, 11]}],
+                  "void_y": -3, "match": {"goals_to_win": 3, "max_ticks": 1200, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 1, "win": 5, "loss": -5}, "kits": [kit, deepcopy(kit)],
+                  "building": {"zones": [{"min": [-3, 0, -9], "max": [4, 5, 10]}],
+                               "block_range": 4.5, "entity_range": 3.0, "hardness": 0.8,
+                               "mining_speed": 1.0, "correct_tool": True}}
+        definition = {"type": "scripted", "controller": "bridge_fixed_lane", "options": {
+            "jump": True, "sprint": True, "place_blocks": True, "block_slot": 3,
+            "attack_nearby": True, "sword_slot": 0}}
+        attack_column = contract["action_names"].index("attack")
+        use_column = contract["action_names"].index("use_item")
+        health_column = next(index for index, item in enumerate(contract["observations"])
+                     if item["feature"] == "opponent.health_fraction")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "combat.json"
+            for seat in (0, 1):
+                with self.subTest(seat=seat):
+                    scene["players"][seat]["position"][0] = 0
+                    scene["players"][1 - seat]["position"][0] = 0.3
+                    path.write_text(json.dumps(scene), encoding="utf-8")
+                    controller = create_controller(definition, contract, 1)
+                    target = StationaryTargetController(contract, 1)
+                    with Environment(1, "cpu", path, os.environ["MCSIM_TEST_CPU_LIBRARY"],
+                                     max_ticks=1200, seed=42, contract=contract, bridge=bridge) as environment:
+                        current = environment.observe()
+                        hits = 0
+                        placing = 0
+                        for _ in range(80):
+                            actions = np.empty((1, 2, len(contract["actions"])), dtype=np.int64)
+                            actions[:, seat] = controller.act(current[:, seat])
+                            actions[:, 1 - seat] = target.act(current[:, 1 - seat])
+                            hits += int(actions[0, seat, attack_column] == 1)
+                            placing += int(actions[0, seat, use_column] == 1)
+                            current, _, terminated, truncated = environment.step(actions)
+                            health = current[0, seat, health_column]
+                            if health < 1:
+                                break
+                            self.assertFalse(terminated[0] or truncated[0])
+                        self.assertGreater(hits, 0)
+                        self.assertGreater(placing, 0)
+                        self.assertLess(health, 1)
+                        self.assertLess(abs(environment.replay_frame()["actors"][seat]["position"][0]), 0.05)
+
+    @unittest.skipUnless(os.environ.get("MCSIM_TEST_CPU_LIBRARY"), "MCSIM_TEST_CPU_LIBRARY not set")
+    def test_bridge_fixed_lane_native_scores_both_seats(self):
+        contract = policy(observations=[{"feature": name} for name in (
+            "self.health_fraction", "self.yaw_fraction", "self.pitch_fraction",
+            "self.velocity.x", "self.velocity.y", "self.velocity.z", "self.on_ground",
+            "opponent.alive", "opponent.health_fraction", "relative.x", "relative.y", "relative.z",
+            *(f"arena.ray_world_{angle}" for angle in range(0, 360, 45)),
+            "target.distance_fraction", "target.aim_dot", "target.yaw_error", "target.pitch_error",
+        )], actions=[
+            {"name": "movement", "values": ["neutral", "forward", "forward_right", "right", "backward_right",
+                                           "backward", "backward_left", "left", "forward_left"]},
+            {"name": "jump", "values": [False, True]},
+            {"name": "sprint", "values": [False, True]},
+            {"name": "attack", "values": [False, True]},
+            {"name": "yaw", "values": [-20, -10, -5, -2, 0, 2, 5, 10, 20]},
+            {"name": "pitch", "values": [-5, -2, 0, 2, 5]},
+        ])
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text(encoding="utf-8"))
+        scene["bounds"] = {"min": [-5, -4, -12], "size": [11, 10, 24]}
+        scene["blocks"] = [
+            {"from": [-3, 0, -11], "to": [3, 0, -6], "block": "minecraft:stone"},
+            {"from": [-1, 0, -5], "to": [1, 0, 5], "block": "minecraft:stone"},
+            {"from": [-3, 0, 6], "to": [3, 0, 11], "block": "minecraft:stone"},
+        ]
+        bridge = {
+            "mode": {"name": "bridge", "version": 1},
+            "goals": [{"min": [-2, 1, -11], "max": [2, 3, -10]},
+                      {"min": [-2, 1, 10], "max": [2, 3, 11]}],
+            "void_y": -3, "match": {"goals_to_win": 3, "max_ticks": 1200, "cage_ticks": 40,
+                                      "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+            "task_rewards": {"score": 1, "win": 5, "loss": -5},
+        }
+        definition = {"type": "scripted", "controller": "bridge_fixed_lane"}
+        relative_column = next(index for index, descriptor in enumerate(contract["observations"])
+                       if descriptor["feature"] == "relative.z")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lane.json"
+            for seat in (0, 1):
+                with self.subTest(seat=seat):
+                    scene["players"][0].update(position=[0, 1, -8], yaw=0)
+                    scene["players"][1].update(position=[0, 1, 8], yaw=180)
+                    for player in scene["players"]:
+                        player["loadout"] = {"weapons": ["minecraft:diamond_sword"], "selected": 0,
+                                             "offhand": "minecraft:air", "arrows": 0}
+                    scene["players"][1 - seat]["position"][0] = 2.5
+                    path.write_text(json.dumps(scene), encoding="utf-8")
+                    controller = create_controller(definition, contract, 1, seed=42)
+                    target = StationaryTargetController(contract, 1)
+                    with Environment(1, "cpu", path, os.environ["MCSIM_TEST_CPU_LIBRARY"],
+                                     max_ticks=1500, seed=42, contract=contract, bridge=bridge) as environment:
+                        current = environment.observe()
+                        initial_relative = current[0, seat, relative_column]
+                        for tick in range(1200):
+                            actions = np.empty((1, 2, len(contract["actions"])), dtype=np.int64)
+                            actions[:, seat] = controller.act(current[:, seat])
+                            actions[:, 1 - seat] = target.act(current[:, 1 - seat])
+                            current, _, terminated, truncated = environment.step(actions)
+                            if tick == 59:
+                                relative = current[0, seat, relative_column]
+                                self.assertGreater((initial_relative - relative) * (1 if seat == 0 else -1), 0.1)
+                            if terminated[0] or truncated[0]:
+                                break
+                        state = environment.bridge_state()[0]
+                        self.assertTrue(terminated[0])
+                        self.assertFalse(truncated[0])
+                        self.assertEqual(state["outcome"], f"team{seat}")
+                        self.assertEqual(state["scores"], [3, 0] if seat == 0 else [0, 3])
+
     def test_encoded_features_preserve_scripted_actions_and_offsets(self):
         scalar = from_legacy(SCHEMA_V2)
         encoded = deepcopy(scalar)
@@ -209,6 +565,95 @@ class ScriptedChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             create_controller({"type": "scripted", "controller": "random_walk",
                                "options": {"sneak": "yes"}}, contract, 1)
+
+    def test_structured_self_play_sub_batches_rng_and_frozen_snapshots(self):
+        contract = policy()
+        model = BridgeActorCritic(contract["observation_dim"], bridge_observation_descriptor(), 8,
+                                  dict(zip(contract["action_names"], contract["action_sizes"])))
+        inputs = {"scalar": np.arange(9, dtype=np.float32).reshape(3, 3),
+                  "match": np.arange(30, dtype=np.float32).reshape(3, 10) / 30,
+                  "voxels": np.zeros((3, 5, 9, 9), dtype=np.uint8)}
+        inputs["voxels"][0, 0, 1, 2] = 2
+        inputs["voxels"][1, 2, 3, 4] = 3
+        inputs["voxels"][2, 4, 5, 6] = 4
+        first = create_controller({"type": "self_play"}, contract, 3, seed=7, learner=model)
+        second = create_controller({"type": "self_play"}, contract, 3, seed=7, learner=model)
+        with mock.patch("torch.rand", wraps=torch.rand) as random_draws, \
+                mock.patch("torch.multinomial", side_effect=AssertionError("unbatched sampling")):
+            batched = first.act(inputs)
+        self.assertEqual(random_draws.call_count, 3)
+        reordered = np.empty_like(batched)
+        for actor in (2, 0, 1):
+            batch = {name: value[actor:actor + 1] for name, value in inputs.items()}
+            reordered[actor] = second.act(batch, [actor])[0]
+        np.testing.assert_array_equal(batched, reordered)
+        saved = first.state_dict()
+        restored = create_controller({"type": "self_play"}, contract, 3, seed=7, learner=model)
+        restored.load_state_dict(saved)
+        first.reset(np.array([True, False, True]))
+        np.testing.assert_array_equal(first.act(inputs), restored.act(inputs))
+        with self.assertRaisesRegex(ValueError, "structured Bridge observations"):
+            first.act({**inputs, "voxels": inputs["voxels"].astype(np.float32)})
+        for invalid_name in (contract["action_names"][0], contract["action_names"][-1]):
+            logits = {name: torch.zeros((3, size)) for name, size in
+                      zip(contract["action_names"], contract["action_sizes"], strict=True)}
+            logits[invalid_name][1, 0] = float("nan")
+            with mock.patch.object(model, "forward", return_value=(logits, torch.zeros(3))), \
+                    self.assertRaisesRegex(ValueError, "non-finite logits"):
+                first.act(inputs)
+
+        definition = {"type": "frozen_self_play", "every_updates": 1}
+        frozen = create_controller(definition, contract, 3, seed=9, learner=model)
+        frozen.capture(model, 1, {"fixed": {"attack": False}})
+        frozen.reset(np.array([True, False, True]))
+        self.assertEqual(frozen.snapshot_updates.tolist(), [1, 0, 1])
+        seen = {}
+        handles = []
+        for update, (snapshot, _) in frozen.snapshots.items():
+            def capture(module, arguments, output, update=update):
+                seen[update] = {name: value.detach().cpu().numpy().copy()
+                                for name, value in arguments[0].items()}
+            handles.append(snapshot.register_forward_hook(capture))
+        try:
+            order = np.array([2, 1, 0])
+            frozen.act({name: value[order] for name, value in inputs.items()}, order)
+        finally:
+            for handle in handles:
+                handle.remove()
+        for name in inputs:
+            np.testing.assert_array_equal(seen[0][name], inputs[name][[1]])
+            np.testing.assert_array_equal(seen[1][name], inputs[name][[2, 0]])
+        saved = frozen.state_dict()
+        restored = create_controller(definition, contract, 3, seed=9, learner=model)
+        restored.load_state_dict(saved)
+        np.testing.assert_array_equal(frozen.act(inputs), restored.act(inputs))
+        frozen.reset(np.array([False, True, False]))
+        self.assertEqual(set(frozen.snapshots), {1})
+        bad_model = deepcopy(model)
+        bad_model.descriptor["version"] = 2
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            frozen.capture(bad_model, 2, {"fixed": {}}, force=True)
+
+    def test_structured_self_play_sampling_distribution_and_fixed_actions(self):
+        contract = policy(actions=[{"name": "movement", "values": ["neutral", "forward", "right"]}])
+        model = BridgeActorCritic(contract["observation_dim"], bridge_observation_descriptor(), 8,
+                                  dict(zip(contract["action_names"], contract["action_sizes"])))
+        count = 1024
+        controller = create_controller({"type": "self_play"}, contract, count, seed=7, learner=model)
+        inputs = {"scalar": np.zeros((count, contract["observation_dim"]), dtype=np.float32),
+                  "match": np.zeros((count, 10), dtype=np.float32),
+                  "voxels": np.zeros((count, 5, 9, 9), dtype=np.uint8)}
+        logits = torch.tensor([0.1, 0.2, 0.7]).log().expand(count, -1)
+        with mock.patch.object(model, "forward", return_value=({"movement": logits}, torch.zeros(count))):
+            actions = controller.act(inputs)
+            frequencies = np.bincount(actions[:, 0], minlength=3) / count
+            np.testing.assert_allclose(frequencies, [0.1, 0.2, 0.7], atol=0.05)
+            controller.set_controls({"fixed": {"movement": "forward"}})
+            before = [generator.get_state().clone() for generator in controller._actor_generators]
+            with mock.patch("torch.rand", side_effect=AssertionError("fixed action drew randomness")):
+                np.testing.assert_array_equal(controller.act(inputs), np.ones((count, 1), dtype=np.int64))
+            for generator, state in zip(controller._actor_generators, before, strict=True):
+                torch.testing.assert_close(generator.get_state(), state)
 
     def test_frozen_self_play_replacement_episode_pinning_and_resume(self):
         contract = policy()
@@ -622,6 +1067,105 @@ class CheckpointChecks(unittest.TestCase):
         controller.reset(np.ones(7, dtype=bool))
         with self.assertRaises(ValueError):
             controller.act(observations(self.contract, 8))
+
+    def test_structured_bridge_checkpoint_requires_explicit_compatible_descriptor(self):
+        descriptor = bridge_observation_descriptor()
+        model = BridgeActorCritic(self.contract["observation_dim"], descriptor, 8,
+                                  dict(zip(self.contract["action_names"], self.contract["action_sizes"])))
+        self.saved["metadata"].update(bridge_observation=descriptor,
+                                      scenario={"experimental_bridge": {"mode": {"name": "bridge", "version": 1}}})
+        self.saved["model"] = model.state_dict()
+        torch.save(self.saved, self.path)
+        with self.assertRaisesRegex(ValueError, "Structured Bridge checkpoints"):
+            CheckpointController(self.path, self.contract, 2)
+        controller = CheckpointController(self.path, self.contract, 2, bridge_observation=descriptor)
+        self.assertIsInstance(controller.model, BridgeActorCritic)
+        self.assertFalse(controller.model.training)
+        self.assertTrue(all(not parameter.requires_grad for parameter in controller.model.parameters()))
+        inputs = {"scalar": observations(self.contract, 2).astype(np.float32),
+                  "match": np.zeros((2, 10), dtype=np.float32),
+                  "voxels": np.zeros((2, 5, 9, 9), dtype=np.uint8)}
+        self.assertEqual(controller.act(inputs).shape, (2, len(self.contract["actions"])))
+        restored = CheckpointController(self.path, self.contract, 2, bridge_observation=descriptor)
+        restored.load_state_dict(controller.state_dict())
+        np.testing.assert_array_equal(controller.act(inputs), restored.act(inputs))
+        self.saved["metadata"]["bridge_observation"] = {**descriptor, "version": True}
+        torch.save(self.saved, self.path)
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=descriptor)
+        self.saved["metadata"]["bridge_observation"] = descriptor
+        self.saved["metadata"]["scenario"] = {}
+        torch.save(self.saved, self.path)
+        with self.assertRaisesRegex(ValueError, "not a Bridge policy"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=descriptor)
+
+    def test_explicit_v2_checkpoint_adapter_preserves_identity_and_actions(self):
+        source, target = bridge_observation_descriptor(2), bridge_observation_descriptor(3)
+        sizes = dict(zip(self.contract["action_names"], self.contract["action_sizes"]))
+        model = BridgeActorCritic(self.contract["observation_dim"], source, 8, sizes)
+        self.saved["metadata"].update(bridge_observation=source,
+                                      scenario={"experimental_bridge": {"mode": {"name": "bridge", "version": 1}}})
+        self.saved["model"] = model.state_dict()
+        torch.save(self.saved, self.path)
+        original_bytes = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "descriptor differs"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=target)
+        original = CheckpointController(self.path, self.contract, 2, deterministic=True, bridge_observation=source)
+        learner = BridgeActorCritic(self.contract["observation_dim"], target, 8, sizes)
+        adapted = create_controller({"type": "checkpoint", "path": str(self.path), "deterministic": True,
+                                     "observation_adapter": "bridge_v2_on_v3"},
+                                    self.contract, 2, learner=learner)
+        self.assertEqual(adapted.model.descriptor, source)
+        self.assertEqual(adapted.describe["bridge_observation"], source)
+        self.assertEqual(adapted.describe["input_bridge_observation"], target)
+        self.assertEqual(adapted.describe["observation_adapter"], "bridge_v2_on_v3")
+        inputs = {"scalar": observations(self.contract, 2).astype(np.float32),
+                  "match": np.linspace(0, 1, 34, dtype=np.float32).reshape(2, 17),
+                  "voxels": np.arange(2 * 5 * 9 * 9, dtype=np.uint16).reshape(2, 5, 9, 9).astype(np.uint8) % 5}
+        np.testing.assert_array_equal(adapted.act(inputs), original.act(inputs))
+        self.assertEqual(self.path.read_bytes(), original_bytes)
+
+        for invalid_target in (None, source, bridge_observation_descriptor(4)):
+            with self.subTest(target=invalid_target), self.assertRaisesRegex(ValueError, "adapter"):
+                CheckpointController(self.path, self.contract, 2, bridge_observation=invalid_target,
+                                     observation_adapter="bridge_v2_on_v3")
+        with self.assertRaisesRegex(ValueError, "Unsupported checkpoint observation adapter"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=target,
+                                 observation_adapter="unknown")
+        self.saved["metadata"]["model"] = {"format": "minecraft_sim_model", "version": 1,
+                                           "name": "spatial_voxel", "model_version": 1, "options": {}}
+        torch.save(self.saved, self.path)
+        with self.assertRaisesRegex(ValueError, "legacy v2"):
+            CheckpointController(self.path, self.contract, 2, bridge_observation=target,
+                                 observation_adapter="bridge_v2_on_v3")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_structured_cuda_actor_streams_are_independent_and_checkpointed(self):
+        descriptor = bridge_observation_descriptor()
+        model = BridgeActorCritic(self.contract["observation_dim"], descriptor, 8,
+                                  dict(zip(self.contract["action_names"], self.contract["action_sizes"])))
+        self.saved["metadata"].update(bridge_observation=descriptor,
+                                      scenario={"experimental_bridge": {"mode": {"name": "bridge", "version": 1}}})
+        self.saved["model"] = model.state_dict()
+        torch.save(self.saved, self.path)
+        first = CheckpointController(self.path, self.contract, 3, device="cuda", seed=7,
+                                     bridge_observation=descriptor)
+        second = CheckpointController(self.path, self.contract, 3, device="cuda", seed=7,
+                                      bridge_observation=descriptor)
+        inputs = {"scalar": observations(self.contract, 3).astype(np.float32),
+                  "match": np.zeros((3, 10), dtype=np.float32),
+                  "voxels": np.zeros((3, 5, 9, 9), dtype=np.uint8)}
+        cpu_rng, cuda_rng = torch.get_rng_state(), torch.cuda.get_rng_state()
+        batched = first.act(inputs)
+        reordered = np.empty_like(batched)
+        for actor in (2, 0, 1):
+            batch = {name: value[actor:actor + 1] for name, value in inputs.items()}
+            reordered[actor] = second.act(batch, [actor])[0]
+        np.testing.assert_array_equal(batched, reordered)
+        self.assertTrue(torch.equal(cpu_rng, torch.get_rng_state()))
+        self.assertTrue(torch.equal(cuda_rng, torch.cuda.get_rng_state()))
+        second.load_state_dict(first.state_dict())
+        np.testing.assert_array_equal(first.act(inputs), second.act(inputs))
 
     def test_rng_independence_and_checkpointable_sampling_roundtrip(self):
         learner_rng = torch.get_rng_state().clone()

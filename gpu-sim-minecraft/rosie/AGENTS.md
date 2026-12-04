@@ -56,9 +56,22 @@ through CMake configure, build and the library snapshot copy. It canonicalizes
 the build path before opening the lock, and releases/closes the lock before
 training. Keep this persistent lock file; deleting it can split lock ownership.
 
-Each job copies the completed `minecraft_sim_training.so` into a unique private
-directory under `SLURM_TMPDIR`, falling back to `TMPDIR` and then `/tmp`. The
-copy is read-only and Python's `--library` points to it, not the shared output.
+Select `--rollout-backend host|cuda-resident|auto` with `rosie/submit.sh`, or
+set `SIM_ROLLOUT_BACKEND` for `train.sbatch` and `train-local.sh`. Interactive
+submission recommends `cuda-resident` for compatible plans and otherwise uses
+`host`; an explicit flag overrides that recommendation. Line mode and direct
+launchers default to `host`. `cuda-resident` rejects unsupported plans; `auto`
+reports its reason when falling back to host. GPU-node library capabilities
+are checked again at startup. Portable structured Bridge plans can use resident
+collection; shared GPU sweeps currently use host collection.
+
+Each Slurm job tries to create a unique private directory under `SLURM_TMPDIR`,
+`TMPDIR`, `/tmp`, and finally the checkout's `simulator` directory, in that
+order. Failed locations are reported before trying the next one. The launcher
+exports the private directory as `TMPDIR` for build and training processes.
+Local training uses `TMPDIR` or `/tmp`. Each job copies the completed
+`minecraft_sim_training.so` into its private directory; the copy is read-only
+and Python's `--library` points to it, not the shared output.
 Later builds cannot change an already-running job's library. The private
 directory is removed on normal/error exit and handled termination; forced
 SIGKILL/node failure may leave scratch for site cleanup. Build/copy/lock failures
@@ -119,12 +132,52 @@ and stage progress instead; resume requires the original plan and compatible
 world-count, rollout, and model settings, and cannot be combined with
 initialization or stage selection. Checkpoint controls, stage selection, and a
 custom save cadence are not supported in shared-GPU sweep mode.
-The wizard changes to the project root. Choose GPU and plan first (Enter accepts
-their defaults), then use the editable terminal form: Up/Down or Tab/Shift+Tab
-select a row, type to edit, Ctrl+U clears its value, and Ctrl+C/Ctrl+D cancel.
-Values start populated; use the usual Left/Right/Home/End/Backspace editing keys.
-Enter moves to the next row; Enter on the bottom **Submit** row authorizes the
-selected jobs, without a second confirmation prompt. Errors leave the form open.
+The wizard changes to the project root. Choose the GPU, then type to filter
+curriculum paths; Up/Down selects a match and Enter opens it. In the editable
+terminal form, Up/Down or Tab/Shift+Tab selects a row, type to edit, Ctrl+U
+clears its value, and Ctrl+C/Ctrl+D cancels. Left/Right cycles the backend,
+workload preset and duration preset; other fields use ordinary editing keys.
+Enter moves to the next row; Enter on **Submit** validates settings and shows a
+review and command preview. Confirm explicitly to start or submit. Errors leave
+the form open.
+For explicitly trusted schema-bearing agents, the form instead shows the
+registered model's fields, initialized from `model.options` in the selected
+plan. Numbers are entered as numbers; booleans and literal choices can be
+cycled with Left/Right. Lists, maps, nested records and optional values use
+JSON; commas inside those fields are never sweeps. A model field is not itself
+sweepable. Per-run overrides beat plan options, which beat declared defaults.
+Errors include the offending option path. Legacy factories retain **Hidden
+width** and its existing sweep behavior; schema-bearing agents show it only
+when they declare `hidden_dim`. `--hidden-dim N` overrides that declared
+field or the legacy width and rejects an inapplicable override.
+
+Explicitly authorize each registration module with repeatable
+`--trusted-model-module package.module`; plan and checkpoint metadata never
+authorize imports. `--model-options '{"channels":[8,16]}'` supplies model
+overrides to either form or line mode. Only use modules whose code, dataclass
+defaults and validation hooks are trusted: schema discovery executes them.
+Unknown registrations, unloadable modules, malformed JSON, unknown fields and
+invalid values fail before submission. The review prints complete resolved
+model settings per run. The source plan is not modified.
+
+After confirmation, normal independent submissions create exclusive,
+read-only `simulator/training/submissions/<run>.json` snapshots. Files are
+created once, never overwritten; their containing checkout must remain
+available to queued jobs, and a user with filesystem write privileges can
+still change permissions and tamper with them. A failed submission retains the
+snapshots; select a new run name rather than replacing them. Dry runs and
+cancellation write nothing. The snapshot path and each explicitly trusted
+module travel as separate quoted launcher arguments, not JSON or module lists
+inside Slurm's comma-delimited export. Existing shared-GPU sweeps retain their
+frozen trial plans and do not yet support model options, plugin flags or these
+snapshots.
+
+Schema-bearing agent and trainer submissions can use the registered host path
+or an eligible CUDA-resident path. Training revalidates the snapshot and
+passes the semantic policy to the adapter; explicit model/trainer trust flags
+remain required. Periodic and dashboard replays are supported. Shared-GPU
+plugin trials and registered-trainer profiling remain unsupported. See
+[training handoff](#model-options-training-handoff).
 The form scrolls on shorter terminals and keeps Submit visible. `--dry-run` uses
 the same form but only previews commands, submitting/writing nothing. Install the
 updated training requirements for `prompt-toolkit` (or rerun `rosie/setup.sh`).
@@ -137,21 +190,29 @@ filename remain distinguishable; submission retains the full selected path.
 After selection, the wizard runs `python -m simulator.training.validate_plans`
 on that file before reading defaults or prompting for training settings, including
 in `--dry-run` mode. Invalid JSON, missing references or invalid plan semantics
-abort with the validator's diagnostic and submit nothing. Only the selected
-plan is checked, so another person's unfinished curriculum does not block yours.
+show the validator's diagnostic and submit nothing; interactive mode can return
+to the picker. Only the selected plan is checked, so another person's unfinished
+curriculum does not block yours.
 This uses `.venv-rosie/bin/python`, falling back to `python3` on `PATH`; that
 interpreter needs the training Python requirements. Validation does not load the
 native library, train, compile CUDA or submit a job. Run the validator without
 paths separately to check all curricula.
 
-| Preset | Partition | GPU / CUDA architecture | Worlds | Rollout | Wall-Time |
+| GPU | Partition | GPU / CUDA architecture | Large worlds | Rollout | Wall-Time |
 | --- | --- | --- | --- | --- | --- |
 | `h100` (default) | `dgxh100` | H100 / 90 | 8,192 | 128 | 1 day |
 | `v100` | `dgx` | V100 / 70 | 2,048 | 128 | 1 day |
 | `teaching` | `teaching` | T4 / 75 | 256 | 64 | 2 hours |
 
-World counts are starting points, not benchmarked optima. Each job requests one
-GPU, eight CPUs and 24 GB host RAM by default. Other prompts cover plan selection,
+Interactive workload presets use small = large/16, medium = large/4 and large =
+the world counts in the table (rounded down, minimum one). Medium is the default
+for fresh interactive runs. Duration presets independently set the maximum update
+count to short = min(20, standard), standard = plan-derived default, or extended
+= twice standard. A short cap can stop before completing a curriculum stage;
+evaluation gates can also require more than the standard cap. Manual edits mark
+the affected preset custom. These are starting points, not benchmarked optima.
+Line mode retains the table's world defaults. Each job requests one GPU, eight
+CPUs and 24 GB host RAM by default. Other prompts cover plan selection,
 job name, update cap, learner settings, CPU threads, replay cadence, checkpoint
 controls and profiling/checkpoint intervals. Learner defaults come from the
 selected plan; the default update cap sums plain update budgets, or falls back
@@ -356,8 +417,9 @@ do not pass historical concrete scenario files directly to the trainer.
 Windows DLL paths and `%APPDATA%`/`$env:APPDATA` do not exist on Rosie. With
 `SIM_REPLAY_EVERY=50000`, files go to
 `simulator/training/runs/rosie-<JOB_ID>/replays` unless `SIM_REPLAY_DIR` is set.
-Replay cadence counts completed duels, not optimizer updates. CUDA training
-still stages observations and rewards through the CPU.
+Replay cadence counts completed duels, not optimizer updates. The default host
+collector stages CUDA observations and rewards through the CPU; the opt-in
+resident collector avoids that staging for supported plans.
 The hidden size is part of checkpoint compatibility; changing it starts a new
 model rather than resuming a checkpoint with a different hidden dimension.
 
@@ -365,6 +427,30 @@ SLURM output and error logs are `rosie/logs/gpu-sim-<JOB_ID>.out` and `.err`.
 The trainer writes metrics and checkpoints under its run directory. A one-update
 smoke job is a wiring check, not a useful training duration; check its logs before
 scaling up.
+
+### Model Options Training Handoff
+
+The version-1 `minecraft_sim_submission_options` snapshot is JSON containing
+`model` (the complete `minecraft_sim_model` descriptor and resolved `options`),
+`trainer` (the resolved `minecraft_sim_algorithm` descriptor, or null for
+ordinary legacy PPO), and, for legacy factories only, `legacy_hidden_dim`. It contains
+no import authorization. Both launchers forward `--resolved-options PATH`,
+`--trainer NAME`, `--trainer-version N`, `--trainer-options JSON`, and repeated
+`--trusted-model-module` / `--trusted-trainer-module` arguments as distinct
+arguments. Training revalidates the snapshot against the selected plan and
+trusted schema before constructing the model, and persists the separately
+resolved trainer identity/options. CLI trainer identity and options override
+the setup algorithm; resume rejects incompatible identities.
+
+Registered trainers may use `host`, eligible `cuda-resident`, or `auto` with
+reported fallback. Resident PPO requires trainer option
+`{"sample_style":"resident"}`; custom resident agents and trainers must declare
+that capability. Registered-trainer profiling and shared-GPU plugin trials
+remain unsupported. Compatible checkpoints may initialize weights. Explicit
+trust flags must accompany every process that imports plugins. Serving,
+evaluation and checkpoint opponents support the new agent training/policy
+formats without instantiating the trainer.
+See [trainer runtime](../simulator/training/TRAINER_ADAPTER_WIRING.md).
 
 ## SSH Key Setup
 
@@ -396,18 +482,20 @@ still required after key setup.
 
 ## Dashboard And SSH Tunnel
 
-Start `bash ./rosie/dashboard-connect.sh`
+Start `bash ./rosie/dashboard-connect.sh --remote`
 from PowerShell in the local `gpu-sim-minecraft` directory (Git Bash must be
-installed and available as `bash`), or `bash rosie/dashboard-connect.sh` from
+installed and available as `bash`), or `bash rosie/dashboard-connect.sh --remote` from
 Git Bash.
-Connect to GlobalVPN first. By default, the script starts the read-only,
+Connect to GlobalVPN first. Remote mode starts the read-only,
 standard-library Python dashboard directly on the management node without
 querying Slurm or requiring/submitting an allocation. It reads saved run files,
 so training can start or stop independently. Set `ROSIE_PROJECT_DIR` to the
 remote checkout when connecting from another computer without a job ID;
 there is no assumed checkout location. When invoked on a management node,
 the default is the script's own checkout. Missing or unspecified checkouts
-fail with an explicit configuration diagnostic.
+fail with an explicit configuration diagnostic. `--local` always hosts the local
+checkout. Without a mode, the existing automatic selection remains available:
+on non-Rosie hosts without remote settings or a job ID it hosts local runs.
 
 An explicit job ID (positional or `ROSIE_JOB_ID`) retains compute-node hosting
 with `srun --jobid ... --overlap`, using that job's working directory and SSH
@@ -455,7 +543,9 @@ and waits up to two minutes for login. Closing that console before connection
 fails the operation; a timeout leaves it open so login can finish before retrying.
 The terminal stays open across completed operations and is separate from the
 inference process. Stop/disconnect does not close an already established terminal
-session. Close it explicitly with Ctrl+C when finished.
+session. Close it explicitly with Ctrl+C when finished. After authenticating,
+the connection checks that the configured remote runs directory is readable
+before it saves a session descriptor. A first training run creates that directory.
 On other platforms, open
 `scripts/rosie-play.ps1 -Connect -MinecraftDirectory <game>` in a **local terminal**
 first. This manual command remains available on Windows too.
@@ -485,9 +575,11 @@ key/agent use still opens noninteractive SSH
 The SSH command/agent must then be available to Minecraft's process. Offline
 mode ignores the descriptor. Do not disable host-key checking.
 
-The default remote root is
-`~/minecraftlol/Cambium/gpu-sim-minecraft/simulator/training/runs`; override with
-`-RemoteRunsDirectory` at setup. SSH runs a bundled, standard-library Python 3
+Setup prompts for the remote `gpu-sim-minecraft` checkout and derives its runs
+directory. Supply `-RemoteCambiumDirectory` or `-RemoteRunsDirectory` to avoid
+that prompt; direct Python setup requires `--runs-directory`. Setup does not
+connect, so a wrong path is reported on connection or an artifact request. SSH
+runs a bundled, standard-library Python 3
 artifact reader on the management host. Only saved files are read, not training
 or inference. No public port or active SLURM allocation is needed. The password-
 session reader runs only while `-Connect` is open; key-based requests run the

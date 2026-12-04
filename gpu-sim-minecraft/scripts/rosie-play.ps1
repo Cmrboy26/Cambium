@@ -22,7 +22,8 @@ param(
     [string] $MinecraftDirectory,
     [string] $SshHost = $env:ROSIE_SSH_JUMP,
     [string] $SshUser = $env:ROSIE_SSH_USER,
-    [string] $RemoteRunsDirectory = '~/minecraftlol/Cambium/gpu-sim-minecraft/simulator/training/runs',
+    [string] $RemoteCambiumDirectory = $env:ROSIE_REMOTE_CAMBIUM_DIR,
+    [string] $RemoteRunsDirectory,
     [string] $Python,
     [switch] $Offline,
     [switch] $DryRun
@@ -51,6 +52,16 @@ if ($Setup) {
     }
     if (-not $SshUser) { throw 'Specify -SshUser for your Rosie account.' }
     if ($SshUser -notmatch '@') { $SshUser += '@ad.msoe.edu' }
+    if (-not $RemoteRunsDirectory) {
+        if ($RemoteCambiumDirectory) {
+            $remoteProject = "$($RemoteCambiumDirectory.TrimEnd('/'))/gpu-sim-minecraft"
+        } else {
+            if ($DryRun) { throw 'Specify -RemoteCambiumDirectory or -RemoteRunsDirectory for setup with -DryRun.' }
+            $remoteProject = (Read-Host 'Remote gpu-sim-minecraft directory on Rosie (run pwd there)').Trim()
+        }
+        if (-not $remoteProject) { throw 'Specify your remote gpu-sim-minecraft directory.' }
+        $RemoteRunsDirectory = "$($remoteProject.TrimEnd('/'))/simulator/training/runs"
+    }
     $command += @('setup', '--minecraft-directory', $game, '--host', $SshHost,
         '--user', $SshUser, '--runs-directory', $RemoteRunsDirectory)
 } elseif ($Connect) {

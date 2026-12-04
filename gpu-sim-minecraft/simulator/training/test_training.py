@@ -1,6 +1,9 @@
 import contextlib
+from copy import deepcopy
+import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -23,8 +26,9 @@ from simulator.training.environment import (
 )
 from simulator.training.contract import FEATURES, from_legacy, validate_contract, resolve_scenario
 from simulator.training.controllers import CONTROLLER_REGISTRY
+from simulator.training.policies import policy_actions
 from simulator.training.serve import DuelPolicy, Policy, make_server
-from simulator.training.compatibility_training import ReplaySamples, collect_rollout, compute_gae, main
+from simulator.training.compatibility_training import ReplaySamples, arguments as compatibility_arguments, collect_rollout, compute_gae, main
 
 
 def neutral(count, heads=6):
@@ -51,6 +55,176 @@ class InferenceChecks(unittest.TestCase):
                                    "environment": json.loads((ROOT / "simulator/environments/duel.json").read_text())},
                       "model": ActorCritic(22, 16, 9).state_dict()}
         torch.save(self.saved, self.path)
+
+    def test_bridge_descriptor_registry_preserves_checkpoint_identities(self):
+        from simulator.training.contract import bridge_observation_descriptor, validate_bridge_observation_descriptor
+
+        hashes = {
+            1: "d708928f0009e2176270447a1bd327edb265ed66fb5ae4ba964c66ab21196380",
+            2: "6c073518d3c85671184a0120166926af19cae9335bf7c43eee0df18c7d495201",
+            3: "1e51cb9cb9abde061619a3fe9acfa43c00825048f022643b2253e9acdf14f658",
+        }
+        for version, expected in hashes.items():
+            descriptor = bridge_observation_descriptor(version)
+            encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode()
+            self.assertEqual(hashlib.sha256(encoded).hexdigest(), expected)
+            self.assertEqual(validate_bridge_observation_descriptor(descriptor), descriptor)
+            descriptor["match_features"].reverse()
+            with self.assertRaisesRegex(ValueError, "descriptor"):
+                validate_bridge_observation_descriptor(descriptor)
+            self.assertNotEqual(bridge_observation_descriptor(version), descriptor)
+        descriptor = bridge_observation_descriptor(4)
+        self.assertEqual(descriptor["match_features"][-1], "own_respawn_age")
+        self.assertEqual(descriptor["match_scales"][-1], "100_ticks_clipped")
+        self.assertEqual(descriptor["match_features"][:-1], bridge_observation_descriptor(3)["match_features"])
+        self.assertEqual(validate_bridge_observation_descriptor(descriptor), descriptor)
+        descriptor["match_features"][-1] = "opponent_respawn_age"
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            validate_bridge_observation_descriptor(descriptor)
+        placement = bridge_observation_descriptor(5)
+        self.assertEqual(placement["voxel_categories"], 3)
+        self.assertEqual(placement["match_features"], bridge_observation_descriptor(3)["match_features"])
+        self.assertEqual(validate_bridge_observation_descriptor(placement), placement)
+        for version in (0, 6, True, "3"):
+            with self.assertRaisesRegex(ValueError, "descriptor"):
+                bridge_observation_descriptor(version)
+
+    def test_structured_bridge_inference_supports_both_seats(self):
+        from backend.fast_rl_model import BridgeActorCritic
+        from simulator.training.contract import bridge_observation_descriptor
+        from simulator.training.serve import BridgeDuelPolicy, BridgePolicy
+
+        descriptor = bridge_observation_descriptor(2)
+        contract = from_legacy(SCHEMA)
+        scenario = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text())
+        scenario["experimental_bridge"] = {
+            "mode": {"name": "bridge", "version": 1},
+            "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                      {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+            "void_y": -2,
+            "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                      "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+            "task_rewards": {"score": 2.0, "win": 5.0, "loss": -3.0},
+        }
+        self.saved["metadata"].update(schema=contract, contract=contract, scenario=scenario,
+                                      bridge_observation=descriptor)
+        self.saved["model"] = BridgeActorCritic(contract["observation_dim"], descriptor, 16,
+            dict(zip(contract["action_names"], contract["action_sizes"]))).state_dict()
+        self.saved["model"]["policy.jump_head.weight"].zero_()
+        self.saved["model"]["policy.jump_head.bias"][:] = torch.tensor([20.0, 0.0])
+        torch.save(self.saved, self.path)
+        with self.assertRaisesRegex(ValueError, "Structured Bridge"):
+            Policy(self.path)
+        policy = BridgePolicy(self.path, deterministic=True)
+        self.assertEqual(policy.info["environment"]["experimental_bridge"], scenario["experimental_bridge"])
+        self.assertEqual(policy.info["max_ticks"], 300)
+        self.assertEqual(policy.info["environment"]["experimental_bridge"]["match"]["max_ticks"], 100)
+        invalid_scenarios = [deepcopy(scenario) for _ in range(3)]
+        del invalid_scenarios[0]["experimental_bridge"]
+        del invalid_scenarios[1]["experimental_bridge"]["goals"]
+        invalid_scenarios[2]["experimental_bridge"]["match"]["goals_to_win"] = 0
+        for invalid_scenario in invalid_scenarios:
+            self.saved["metadata"]["scenario"] = invalid_scenario
+            torch.save(self.saved, self.path)
+            with self.assertRaises(ValueError):
+                BridgePolicy(self.path, deterministic=True)
+        self.saved["metadata"]["scenario"] = scenario
+        torch.save(self.saved, self.path)
+        observations = {"scalar": np.zeros((2, contract["observation_dim"])).tolist(),
+                        "match": np.zeros((2, 17)).tolist(),
+                        "voxels": np.zeros((2, 5, 9, 9), dtype=np.uint8).tolist()}
+        request = {"protocol": 2, "session": "bridge", "tick": 0, "players": [0, 1],
+                   "contract_hash": policy.info["contract_hash"],
+                   "bridge_observation_hash": policy.info["bridge_observation_hash"],
+                   "observations": observations}
+        actions = policy.act(request)["actions"]
+        self.assertEqual(len(actions), 2)
+        other = Path(self.directory.name) / "other.pt"
+        other_saved = deepcopy(self.saved)
+        other_saved["model"]["policy.jump_head.bias"][:] = torch.tensor([0.0, 20.0])
+        torch.save(other_saved, other)
+        duel = BridgeDuelPolicy(self.path, other, deterministic=True)
+        self.assertEqual(duel.info["environment"], policy.info["environment"])
+        self.assertEqual([fighter["checkpoint"] for fighter in duel.info["fighters"]], [str(self.path), str(other)])
+        jump = contract["action_names"].index("jump")
+        self.assertEqual([action[jump] for action in duel.act(request)["actions"]], [0, 1])
+        reversed_request = {**request, "players": [1, 0],
+                            "observations": {name: values[::-1] for name, values in observations.items()}}
+        self.assertEqual([action[jump] for action in duel.act(reversed_request)["actions"]], [1, 0])
+        for seat in (0, 1):
+            single = {**request, "players": [seat],
+                      "observations": {name: [values[seat]] for name, values in observations.items()}}
+            self.assertEqual(duel.act(single)["actions"][0][jump], seat)
+        for seat in (0, 1):
+            single = {**request, "players": [seat],
+                      "observations": {name: [values[seat]] for name, values in observations.items()}}
+            self.assertEqual(policy.act(single)["actions"], [actions[seat]])
+        self.assertFalse(policy.info["minecraft_bridge_supported"])
+        invalid_observations = {**observations, "voxels": np.full((2, 5, 9, 9), 5).tolist()}
+        invalid_shape = {**observations, "match": [[0.0] * 16] * 2}
+        invalid_finite = {**observations, "match": [[float("nan")] * 17] * 2}
+        invalid_voxel_type = {**observations, "voxels": np.zeros((2, 5, 9, 9), dtype=float).tolist()}
+        for invalid in ({**request, "protocol": 1}, {**request, "contract_hash": "0" * 64},
+                        {**request, "bridge_observation_hash": "0" * 64}, {**request, "players": [0, 0]},
+                        {**request, "players": [True, 1]}, {**request, "observations": invalid_observations},
+                {**request, "observations": invalid_shape}, {**request, "observations": invalid_finite},
+                {**request, "observations": invalid_voxel_type}):
+            with self.assertRaises(ValueError):
+                policy.act(invalid)
+            with self.assertRaises(ValueError):
+                duel.act(invalid)
+        other_contract = deepcopy(other_saved)
+        changed_contract = deepcopy(contract)
+        changed_contract["observations"][0]["scale"] = 0.5
+        other_contract["metadata"].update(schema=changed_contract, contract=changed_contract)
+        torch.save(other_contract, other)
+        with self.assertRaisesRegex(ValueError, "matching policy and observation contracts"):
+            BridgeDuelPolicy(self.path, other, deterministic=True)
+        torch.save(other_saved, other)
+        with make_server(policy, 0) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                with urlopen(base + "/info", timeout=3) as response:
+                    self.assertEqual(json.load(response)["bridge_observation"], descriptor)
+                with urlopen(Request(base + "/act", json.dumps(request).encode(),
+                                     {"Content-Type": "application/json"}), timeout=3) as response:
+                    self.assertEqual(json.load(response)["actions"], actions)
+                with self.assertRaises(HTTPError) as failure:
+                    urlopen(Request(base + "/act", json.dumps({**request, "players": [0, 0]}).encode(),
+                                   {"Content-Type": "application/json"}), timeout=3)
+                self.assertEqual(failure.exception.code, 400)
+                failure.exception.close()
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
+
+        with make_server(duel, 0) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                with urlopen(Request(base + "/act", json.dumps(reversed_request).encode(),
+                                     {"Content-Type": "application/json"}), timeout=3) as response:
+                    self.assertEqual([action[jump] for action in json.load(response)["actions"]], [1, 0])
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
+
+        descriptor = bridge_observation_descriptor(1)
+        self.saved["metadata"]["bridge_observation"] = descriptor
+        self.saved["model"] = BridgeActorCritic(contract["observation_dim"], descriptor, 16,
+            dict(zip(contract["action_names"], contract["action_sizes"]))).state_dict()
+        torch.save(self.saved, self.path)
+        version_one = BridgePolicy(self.path, deterministic=True)
+        with self.assertRaisesRegex(ValueError, "matching policy and observation contracts"):
+            BridgeDuelPolicy(self.path, other, deterministic=True)
+        version_one_request = {**request, "bridge_observation_hash": version_one.info["bridge_observation_hash"],
+                               "observations": {**observations, "match": [[0.0] * 10] * 2}}
+        self.assertEqual(len(version_one.act(version_one_request)["actions"]), 2)
+        with self.assertRaises(ValueError):
+            version_one.act(request)
 
     def test_single_player_inference_keeps_duel_protocol_and_fixed_controls(self):
         self.saved["metadata"]["controls"] = {"fixed": {"attack": False}}
@@ -356,6 +530,46 @@ class InferenceChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "compatible"):
             Policy(self.path)
 
+    def test_live_policy_rejects_bridge_checkpoints(self):
+        self.assertTrue(Policy(self.path).info["minecraft_bridge_supported"])
+        self.saved["metadata"]["experiment"] = {"name": "bridge"}
+        torch.save(self.saved, self.path)
+        self.assertTrue(Policy(self.path).info["minecraft_bridge_supported"])
+        for field in ("scenario", "environment"):
+            with self.subTest(field=field):
+                original = self.saved["metadata"].get(field)
+                self.saved["metadata"][field] = {**self.saved["metadata"]["environment"],
+                                                  "experimental_bridge": {"mode": {"name": "bridge", "version": 1}}}
+                torch.save(self.saved, self.path)
+                with self.assertRaisesRegex(ValueError, "Bridge checkpoints.*live duel"):
+                    Policy(self.path)
+                if original is None:
+                    del self.saved["metadata"][field]
+                else:
+                    self.saved["metadata"][field] = original
+
+    def test_live_duel_rejects_bridge_reference_and_fighter(self):
+        source = Policy(self.path)
+        definition = {"format": "minecraft_sim_duel", "version": 1,
+                      "policy": source.contract, "environment": source.info["environment"],
+                      "fighters": [{"type": "checkpoint", "path": "policy.pt"},
+                                   {"type": "scripted", "controller": "stationary_target"}]}
+        path = self.path.parent / "duel.json"
+        path.write_text(json.dumps(definition))
+        DuelPolicy(path)
+        definition["fighters"][0]["sha256"] = None
+        path.write_text(json.dumps(definition))
+        DuelPolicy(path)
+        self.saved["metadata"]["scenario"] = {**self.saved["metadata"]["environment"],
+                                               "experimental_bridge": {"mode": {"name": "bridge", "version": 1}}}
+        torch.save(self.saved, self.path)
+        with self.assertRaisesRegex(ValueError, "Bridge checkpoints.*live duel"):
+            DuelPolicy(path)
+        definition["reference"] = "policy.pt"
+        path.write_text(json.dumps(definition))
+        with self.assertRaisesRegex(ValueError, "Bridge checkpoints.*live duel"):
+            DuelPolicy(path)
+
     def test_equipment_inference_contract(self):
         self.saved["metadata"]["schema"] = SCHEMA_V2
         self.saved["metadata"]["environment"]["profile"] = "unarmored_sword_axe_shield"
@@ -468,6 +682,163 @@ class InferenceChecks(unittest.TestCase):
                 process.stdout.close()
                 reader.join(timeout=3)
 
+    def save_bridge_fixture(self, version):
+        from backend.fast_rl_model import BridgeActorCritic
+        from simulator.training.contract import bridge_observation_descriptor
+
+        contract = validate_contract({"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+            "ticks_per_action": 1, "requires": ["movement"],
+            "observations": [{"feature": "self.health_fraction"}],
+            "actions": [{"name": "movement", "values": ["neutral", "forward"]},
+                        {"name": "jump", "values": [False, True]}]})
+        scenario = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text())
+        scenario["experimental_bridge"] = {
+            "mode": {"name": "bridge", "version": 1},
+            "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                      {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+            "void_y": -2,
+            "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                      "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+            "task_rewards": {"score": 2.0, "win": 5.0, "loss": -3.0},
+        }
+        descriptor = bridge_observation_descriptor(version)
+        self.saved["metadata"].update(schema=contract, contract=contract, scenario=scenario,
+                                      bridge_observation=descriptor)
+        self.saved["model"] = BridgeActorCritic(contract["observation_dim"], descriptor, 16,
+            dict(zip(contract["action_names"], contract["action_sizes"]))).state_dict()
+        torch.save(self.saved, self.path)
+        return contract
+
+    def test_bridge_v4_http_observation_shape_and_checkpoint_compatibility(self):
+        from simulator.training.contract import bridge_observation_descriptor
+        from simulator.training.serve import BridgePolicy
+
+        contract = self.save_bridge_fixture(4)
+        policy = BridgePolicy(self.path, deterministic=True)
+        descriptor = bridge_observation_descriptor(4)
+        self.assertEqual(policy.info["bridge_observation"], descriptor)
+        match = np.zeros((2, 18), dtype=np.float32)
+        match[:, 17] = [0.37, 1]
+        request = {"protocol": 2, "session": "bridge-v4", "tick": 7, "players": [0, 1],
+                   "contract_hash": policy.info["contract_hash"],
+                   "bridge_observation_hash": policy.info["bridge_observation_hash"],
+                   "observations": {"scalar": np.zeros((2, contract["observation_dim"])).tolist(),
+                                    "match": match.tolist(),
+                                    "voxels": np.zeros((2, 5, 9, 9), dtype=np.uint8).tolist()}}
+        with make_server(policy, 0) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/act"
+                with urlopen(Request(url, json.dumps(request).encode(), {"Content-Type": "application/json"}), timeout=3) as response:
+                    self.assertEqual(len(json.load(response)["actions"]), 2)
+                request["observations"]["match"] = match[:, :17].tolist()
+                with self.assertRaises(HTTPError) as failure:
+                    urlopen(Request(url, json.dumps(request).encode(), {"Content-Type": "application/json"}), timeout=3)
+                self.assertEqual(failure.exception.code, 400)
+                failure.exception.close()
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
+        self.saved["metadata"]["bridge_observation"] = bridge_observation_descriptor(3)
+        torch.save(self.saved, self.path)
+        with self.assertRaises(ValueError):
+            BridgePolicy(self.path, deterministic=True)
+
+    @unittest.skipUnless(os.environ.get("MCSIM_INFERENCE_EXECUTABLE"), "No bundled inference executable selected")
+    def test_bundled_bridge_v3_helper(self):
+        contract = self.save_bridge_fixture(3)
+        with tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen([os.environ["MCSIM_INFERENCE_EXECUTABLE"], "local-bridge",
+                "--checkpoint", str(self.path), "--minecraft-directory", str(Path(self.directory.name) / "game"),
+                "--offline", "--json"], cwd=ROOT, stdout=subprocess.PIPE, stderr=errors)
+            try:
+                events = queue.Queue()
+                reader = threading.Thread(target=lambda: events.put(next((line for line in process.stdout
+                    if json.loads(line)["event"] in ("policy", "error")), b"")), daemon=True)
+                reader.start()
+                event = json.loads(events.get(timeout=90))
+                self.assertEqual(event["event"], "policy", event)
+                self.assertEqual(event["protocol"], 2)
+                base = f"http://127.0.0.1:{event['port']}"
+                with urlopen(base + "/info", timeout=3) as response:
+                    info = json.load(response)
+                self.assertEqual(info["bridge_observation"]["version"], 3)
+                body = {"protocol": 2, "session": "bundled-bridge", "tick": 0, "players": [0, 1],
+                        "contract_hash": info["contract_hash"], "bridge_observation_hash": info["bridge_observation_hash"],
+                        "observations": {"scalar": np.zeros((2, contract["observation_dim"])).tolist(),
+                                         "match": np.zeros((2, 17)).tolist(),
+                                         "voxels": np.zeros((2, 5, 9, 9), dtype=np.uint8).tolist()}}
+                with urlopen(Request(base + "/act", json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=3) as response:
+                    self.assertEqual(len(json.load(response)["actions"]), 2)
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+                process.stdout.close()
+                reader.join(timeout=3)
+
+    @unittest.skipUnless(os.environ.get("MCSIM_LIVE_JAVA_CHECK") == "1", "Explicit Java/Python integration check")
+    def test_java_structured_bridge_versions(self):
+        from backend.fast_rl_model import BridgeActorCritic
+        from simulator.training.serve import BridgePolicy
+
+        wrapper = ROOT / "cambiummod" / ("gradlew.bat" if os.name == "nt" else "gradlew")
+        command = [str(wrapper)] if os.name == "nt" else ["bash", str(wrapper)]
+        cases = [(version, None) for version in (1, 2, 3, 4)] + [(3, 1), (3, 2)]
+        for version, obstacle in cases:
+            with self.subTest(version=version, obstacle=obstacle):
+                contract = self.save_bridge_fixture(version)
+                if obstacle:
+                    scenario = deepcopy(self.saved["metadata"]["scenario"])
+                    scenario["bounds"] = {"min": [-3, 0, -6], "size": [7, 4, 12]}
+                    scenario["blocks"] = [{"from": [0, 0, -6], "to": [0, 0, 5], "block": "minecraft:stone"}]
+                    for player, position in zip(scenario["players"], ([0.5, 1, -4.5], [0.5, 1, 3.5])):
+                        player["position"] = position
+                        player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:air"], "selected": 0}
+                    kit = {"slots": ["sword", "blocks"], "blocks": 64, "golden_apples": 0}
+                    scenario["experimental_bridge"].update(
+                        goals=[{"min": [0, 1, -6], "max": [1, 3, -5]}, {"min": [0, 1, 4], "max": [1, 3, 5]}],
+                        kits=[kit, kit],
+                        building={"zones": [{"min": [-3, 0, -3], "max": [4, 4, 3]}],
+                                  "block_range": 4.5, "entity_range": 3.0, "hardness": 0.8,
+                                  "mining_speed": 1.0, "correct_tool": True},
+                        terrain_generation={"bridge": {"min": [0, 0, -3], "max": [1, 1, 3]},
+                                            "patterns": [{"type": "constant", "location": "top",
+                                                          "value": obstacle, "percent": 1}]})
+                    self.saved["metadata"].update(schema=contract, contract=contract, scenario=scenario)
+                    self.saved["model"] = BridgeActorCritic(contract["observation_dim"], self.saved["metadata"]["bridge_observation"], 16,
+                        dict(zip(contract["action_names"], contract["action_sizes"]))).state_dict()
+                    torch.save(self.saved, self.path)
+                policy = BridgePolicy(self.path, deterministic=True)
+                with make_server(policy, 0) as server:
+                    worker = threading.Thread(target=server.serve_forever, daemon=True)
+                    worker.start()
+                    try:
+                        subprocess.run([*command, "-p", str(ROOT / "cambiummod"), "replayAnalysisChecks",
+                                        f"-PbridgePolicyPort={server.server_port}", "--console=plain", "--no-daemon"],
+                                       cwd=ROOT, check=True)
+                    finally:
+                        server.shutdown()
+                        worker.join(timeout=3)
+
+    @unittest.skipUnless(os.environ.get("MCSIM_BRIDGE_CHECKPOINT"), "No Bridge checkpoint selected")
+    def test_java_structured_bridge(self):
+        from simulator.training.serve import BridgePolicy
+
+        policy = BridgePolicy(os.environ["MCSIM_BRIDGE_CHECKPOINT"], deterministic=True)
+        with make_server(policy, 0) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                wrapper = ROOT / "cambiummod" / ("gradlew.bat" if os.name == "nt" else "gradlew")
+                command = [str(wrapper)] if os.name == "nt" else ["bash", str(wrapper)]
+                subprocess.run([*command, "-p", str(ROOT / "cambiummod"), "replayAnalysisChecks",
+                                f"-PbridgePolicyPort={server.server_port}", "--console=plain", "--no-daemon"],
+                               cwd=ROOT, check=True)
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
+
     @unittest.skipUnless(os.environ.get("MCSIM_LIVE_JAVA_CHECK") == "1", "Explicit Java/Python integration check")
     def test_java_bridge(self):
         for configured in (False, True, "encoded", "bow"):
@@ -521,6 +892,756 @@ class InferenceChecks(unittest.TestCase):
 
 
 class TrainingChecks(unittest.TestCase):
+    def test_bridge_pattern_terrain_validation_reset_and_replay(self):
+        from simulator.training.bridge import validate_bridge
+
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text())
+        scene["bounds"] = {"min": [-3, 0, -6], "size": [7, 4, 12]}
+        scene["blocks"] = [{"from": [0, 0, -6], "to": [0, 0, 5], "block": "minecraft:stone"}]
+        for player, position in zip(scene["players"], ([0.5, 1, -4.5], [0.5, 1, 3.5])):
+            player["position"] = position
+            player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:air"], "selected": 0}
+        kit = {"slots": ["sword", "blocks"], "blocks": 64, "golden_apples": 0}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, -6], "max": [1, 3, -5]},
+                            {"min": [0, 1, 4], "max": [1, 3, 5]}], "void_y": -1,
+                  "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                            "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 1, "win": 1, "loss": -1}, "kits": [kit, kit],
+                  "building": {"zones": [{"min": [-3, 0, -3], "max": [4, 4, 3]}],
+                               "block_range": 4.5, "entity_range": 3.0, "hardness": 0.8,
+                               "mining_speed": 1.0, "correct_tool": True},
+                  "terrain_generation": {"bridge": {"min": [0, 0, -3], "max": [1, 1, 3]},
+                                         "patterns": [{"type": "constant", "location": "top", "value": 2, "percent": 1},
+                                                      {"type": "random", "location": "side", "min": 1, "max": 2, "percent": 0.5},
+                                                      {"type": "function", "location": "top", "function": "half-sine",
+                                                       "min": 0, "max": 2, "percent": 0.7}]}}
+        validate_bridge(bridge, scene)
+        for field, value in (("percent", 1.1), ("location", "middle"), ("value", -1)):
+            invalid = deepcopy(bridge)
+            invalid["terrain_generation"]["patterns"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_bridge(invalid, scene)
+        invalid = deepcopy(bridge)
+        invalid["terrain_generation"]["bridge"]["max"][2] = 5
+        with self.assertRaises(ValueError):
+            validate_bridge(invalid, scene)
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "weapon", "values": [0, 1]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pattern-scene.json"
+            path.write_text(json.dumps(scene), encoding="utf-8")
+            options = {"environment": path, "contract": contract, "bridge": bridge, "seed": 31,
+                       "library": os.environ.get("MCSIM_TEST_CPU_LIBRARY")}
+            with Environment(2, **options) as environment, Environment(2, **options) as duplicate:
+                initial = [environment.replay_frame(world)["bridge"]["initial_terrain"] for world in range(2)]
+                self.assertEqual(initial, [duplicate.replay_frame(world)["bridge"]["initial_terrain"] for world in range(2)])
+                for terrain in initial:
+                    positions = {tuple(block["position"]) for block in terrain}
+                    self.assertTrue(all((0, 2, z_coord) in positions for z_coord in range(-3, 3)))
+                    self.assertTrue(any(x_coord != 0 and y_coord == 0 for x_coord, y_coord, _ in positions))
+                environment.reset([False, True])
+                self.assertEqual(environment.replay_frame(0)["bridge"]["initial_terrain"], initial[0])
+                self.assertNotEqual(environment.replay_frame(1)["bridge"]["initial_terrain"], initial[1])
+            from simulator.training.controllers import create_controller
+            runner_contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                               "ticks_per_action": 1,
+                               "observations": [{"feature": "self.yaw_fraction"}, {"feature": "self.pitch_fraction"}],
+                               "actions": [{"name": "movement", "values": ["neutral", "forward"]},
+                                           {"name": "yaw", "values": [-2, 0, 2]},
+                                           {"name": "pitch", "values": [-10, 0, 10]},
+                                           {"name": "jump", "values": [False, True]},
+                                           {"name": "weapon", "values": [0, 1]},
+                                           {"name": "use_item", "values": [False, True]}]}
+            definition = {"type": "scripted", "controller": "bridge_fixed_lane",
+                          "options": {"jump": True, "place_blocks": True, "block_slot": 1}}
+            runner = create_controller(definition, runner_contract, 2)
+            target = create_controller({"type": "scripted", "controller": "stationary_target"}, runner_contract, 2)
+            runner_scene = deepcopy(scene)
+            runner_scene["blocks"] = [{"from": [-3, 0, -6], "to": [3, 0, 5], "block": "minecraft:stone"}]
+            path.write_text(json.dumps(runner_scene), encoding="utf-8")
+            runner_bridge = deepcopy(bridge)
+            runner_bridge.pop("terrain_generation")
+            with Environment(2, environment=path, contract=runner_contract, bridge=runner_bridge, seed=31,
+                             library=os.environ.get("MCSIM_TEST_CPU_LIBRARY")) as environment:
+                current = environment.observe()
+                placements = [0, 0]
+                for _ in range(100):
+                    actions = np.empty((2, 2, len(runner_contract["actions"])), dtype=np.int32)
+                    for seat in (0, 1):
+                        actions[seat, seat] = runner.act(current[seat:seat + 1, seat], [seat])[0]
+                        actions[seat, 1 - seat] = target.act(current[seat:seat + 1, 1 - seat], [seat])[0]
+                    current, _, _, _ = environment.step(actions)
+                    states = environment.bridge_state()
+                    for seat in (0, 1):
+                        placements[seat] += int(states[seat]["placed"][seat])
+                self.assertTrue(all(count > 0 for count in placements), placements)
+
+    def test_bridge_reset_episode_snapshot_and_restore(self):
+        path = ROOT / "simulator/tests/reset_environment.json"
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "relative.z"}],
+                    "actions": [{"name": "movement", "values": ["neutral", "forward"]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+        options = dict(environments=2, environment=path, contract=contract, seed=91, bridge=bridge)
+        with Environment(**options) as original, Environment(**options) as restored:
+            players = original.episode_scenario(0)["players"]
+            players[0]["health"] = 13
+            original.reset_players([players, None], [True, False])
+            restored.reset_players([players, None], [True, False])
+            snapshot = original.bridge_reset_episodes()
+            self.assertEqual(snapshot.dtype, np.uint64)
+            np.testing.assert_array_equal(snapshot, [3, 2])
+            expected = original.reset()
+            actual = restored.restore_bridge_reset_episodes(snapshot)
+            np.testing.assert_array_equal(actual, expected)
+            self.assertEqual(restored.episode_scenario(0)["players"], players)
+            np.testing.assert_array_equal(restored.bridge_reset_episodes(), original.bridge_reset_episodes())
+            original.step(np.zeros((2, 2, 1), dtype=np.int32))
+            restored.step(np.zeros((2, 2, 1), dtype=np.int32))
+            self.assertEqual(restored.bridge_state(), original.bridge_state())
+            before_state = restored.bridge_state()
+            before_observations = restored.observe()
+            before_counters = restored.bridge_reset_episodes()
+            invalid = ([1], [[1, 2]], [1.0, 2.0], [True, False], [-1, 2],
+                       np.array([1, np.iinfo(np.uint64).max], dtype=np.uint64), [1, 2**64])
+            for value in invalid:
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    restored.restore_bridge_reset_episodes(value)
+                np.testing.assert_array_equal(restored.bridge_reset_episodes(), before_counters)
+                np.testing.assert_array_equal(restored.observe(), before_observations)
+                self.assertEqual(restored.bridge_state(), before_state)
+            for name, operation in (("mcsim_bridge_reset_episodes", restored.bridge_reset_episodes),
+                                    ("mcsim_set_bridge_reset_episodes",
+                                     lambda: restored.restore_bridge_reset_episodes(snapshot))):
+                with mock.patch.object(restored.native, name, None), self.assertRaisesRegex(RuntimeError, "Rebuild"):
+                    operation()
+            restored.restore_bridge_reset_episodes([2**63, 2**64 - 2])
+            np.testing.assert_array_equal(restored.bridge_reset_episodes(),
+                                          np.array([2**63 + 1, 2**64 - 1], dtype=np.uint64))
+        with Environment(1, environment=path, contract=contract) as duel:
+            with self.assertRaisesRegex(RuntimeError, "Bridge is not configured"):
+                duel.bridge_reset_episodes()
+            with self.assertRaisesRegex(RuntimeError, "Bridge is not configured"):
+                duel.restore_bridge_reset_episodes([1])
+            with self.assertRaisesRegex(RuntimeError, "Bridge is not configured"):
+                duel.bridge_local_voxels()
+            duel._cuda_resident_ready = True
+            with self.assertRaisesRegex(RuntimeError, "resident mode"):
+                duel.bridge_local_voxels()
+            duel._cuda_resident_ready = False
+
+    def test_bridge_reset_episode_seed_continuation(self):
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text(encoding="utf-8"))
+        for player in scene["players"]:
+            player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:bow"],
+                                 "selected": 1, "arrows": 1, "offhand": "minecraft:air"}
+        scene["players"][1]["position"][0] = -1.5
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "requires": ["bow"],
+                    "observations": [{"feature": name} for name in
+                                     ("arrow.present", "arrow.relative.velocity.x",
+                                      "arrow.relative.velocity.y", "arrow.relative.velocity.z")],
+                    "actions": [{"name": "weapon", "values": [0, 1]},
+                                {"name": "use_item", "values": [False, True]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bridge-seeds.json"
+            path.write_text(json.dumps(scene), encoding="utf-8")
+            options = dict(environments=2, environment=path, contract=contract, seed=91, bridge=bridge)
+            with Environment(**options) as original, Environment(**options) as restored, Environment(**options) as replayed:
+                original.reset([True, False])
+                snapshot = original.bridge_reset_episodes()
+                original.reset()
+                restored.restore_bridge_reset_episodes(snapshot)
+                actions = np.zeros((2, 2, 2), dtype=np.int32)
+                actions[:, :, 0] = 1
+                actions[:, 0, 1] = 1
+                for _ in range(3):
+                    for environment in (original, restored, replayed):
+                        environment.step(actions)
+                actions[:, 0, 1] = 0
+                expected, actual, stale = [environment.step(actions)[0]
+                                           for environment in (original, restored, replayed)]
+                self.assertEqual(expected[0, 1, 0], 1)
+                np.testing.assert_array_equal(actual, expected)
+                self.assertFalse(np.array_equal(expected[0, 1, 1:], stale[0, 1, 1:]))
+
+    def test_experimental_bridge_batch_and_unsupported_adapters(self):
+        path = ROOT / "simulator/tests/reset_environment.json"
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "relative.z"}],
+                    "actions": [{"name": "movement", "values": ["neutral", "forward"]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+        invalid = {**bridge, "match": {**bridge["match"], "arrow_refill_ticks": 80}}
+        with self.assertRaisesRegex(RuntimeError, "arrow refill"):
+            Environment(1, environment=path, contract=contract, bridge=invalid)
+        with tempfile.TemporaryDirectory() as directory:
+            scene = json.loads(path.read_text(encoding="utf-8"))
+            scene["mode"] = bridge["mode"]
+            unsupported_path = Path(directory) / "unsupported-bridge.json"
+            unsupported_path.write_text(json.dumps(scene), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Bridge scene fields are unsupported"):
+                Environment(1, environment=unsupported_path, contract=contract)
+        with Environment(2, environment=path, contract=contract, max_ticks=100, bridge=bridge) as environment:
+            self.assertEqual(environment.episode_scenario(0)["experimental_bridge"], bridge)
+            self.assertNotIn("reward_weights", environment.episode_scenario(0))
+            actions = np.zeros((2, 2, 1), dtype=np.int32)
+            actions[0, 0, 0] = 1
+            goal_rewards = []
+            for _ in range(30):
+                _, rewards, terminated, truncated = environment.step(actions)
+                states = environment.bridge_state()
+                self.assertEqual(states[1]["scores"], [0, 0])
+                recorded = environment.replay_frame(0)["bridge"]
+                self.assertEqual(recorded.pop("terrain_edits"), [])
+                self.assertFalse(recorded.pop("clear_overlay"))
+                self.assertEqual(recorded, states[0])
+                if states[0]["scored"][0]:
+                    goal_rewards.append(rewards[0].tolist())
+                if terminated[0]:
+                    self.assertFalse(truncated[0])
+                    break
+            self.assertEqual(goal_rewards, [[2.0, 0.0], [7.0, -3.0]])
+            self.assertEqual(environment.bridge_state()[0]["outcome"], "team0")
+            np.testing.assert_array_equal(environment.losses(np.array([True, False]))[0], [False, True])
+            other_ticks = environment.bridge_state()[1]["ticks"]
+            environment.reset(np.array([True, False]))
+            self.assertEqual(environment.bridge_state()[0]["scores"], [0, 0])
+            self.assertEqual(environment.bridge_state()[1]["ticks"], other_ticks)
+            self.assertEqual(environment.replay_frame(0)["bridge"]["scores"], [0, 0])
+            self.assertTrue(all(value == 0 for value in environment.step_reward_totals().values()))
+            environment.set_rewards({})
+            with self.assertRaisesRegex(ValueError, "portable observation descriptor"):
+                environment.register_cuda_resident()
+
+    def test_bridge_shared_combat_rewards_survive_respawn_and_timeout(self):
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text(encoding="utf-8"))
+        scene["players"][1]["health"] = 1
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "attack", "values": [False, True]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 2, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 0, "win": 0, "loss": 0, "draw": -5}}
+        weights = {"doing_damage": 20, "taking_damage": -20, "death": -3,
+                   "episode_timeout": -4, "no_damage_penalty": -2, "win_speed": 0.1}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "combat.json"
+            path.write_text(json.dumps(scene), encoding="utf-8")
+            with Environment(2, environment=path, contract=contract, max_ticks=10, bridge=bridge,
+                             weights=weights, library=os.environ.get("MCSIM_TEST_CPU_LIBRARY")) as environment:
+                actions = np.zeros((2, 2, 1), dtype=np.int32)
+                actions[0, 0, 0] = 1
+                _, rewards, terminated, truncated = environment.step(actions)
+                self.assertEqual(environment.bridge_state()[0]["died"], [False, True])
+                np.testing.assert_allclose(rewards, [[1, -4], [0, 0]])
+                self.assertFalse(terminated.any() or truncated.any())
+                totals = environment.step_reward_totals([[True, False], [False, False]])
+                self.assertAlmostEqual(totals["doing_damage"], 1)
+                self.assertEqual(totals["death"], 0)
+                actions.fill(0)
+                _, rewards, terminated, truncated = environment.step(actions)
+                np.testing.assert_allclose(rewards, [[-9, -11], [-11, -11]])
+                self.assertTrue(terminated.all())
+                self.assertFalse(truncated.any())
+                environment.reset([True, False])
+                self.assertEqual(environment.bridge_state()[1]["ticks"], 2)
+                environment.reset([False, True])
+                _, rewards, _, _ = environment.step(actions)
+                np.testing.assert_allclose(rewards[0], [0, 0])
+                _, rewards, _, _ = environment.step(actions)
+                np.testing.assert_allclose(rewards[0], [-11, -11])
+
+    def test_bridge_win_speed_and_native_capability(self):
+        path = ROOT / "simulator/tests/reset_environment.json"
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "movement", "values": ["neutral", "forward"]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.17], "max": [1, 3, -1.0]}],
+                  "void_y": -2, "match": {"goals_to_win": 1, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 5, "loss": -3, "draw": -5}}
+        library = os.environ.get("MCSIM_TEST_CPU_LIBRARY")
+        with Environment(1, environment=path, contract=contract, max_ticks=200, bridge=bridge,
+                         weights={"win_speed": 0.1}, library=library) as environment:
+            actions = np.array([[[1], [0]]], dtype=np.int32)
+            _, rewards, terminated, truncated = environment.step(actions)
+            self.assertTrue(terminated[0])
+            self.assertFalse(truncated[0])
+            np.testing.assert_allclose(rewards, [[7.099, -3]], atol=1e-6)
+            self.assertAlmostEqual(environment.step_reward_totals([[True, False]])["win_speed"], 0.099, places=6)
+            environment.reset()
+            np.testing.assert_allclose(environment.step(actions)[1], [[7.099, -3]], atol=1e-6)
+            environment.build_info["bridge_outcome_reward_version"] = 0
+            with self.assertRaisesRegex(RuntimeError, "Rebuild"):
+                environment.set_rewards({"win_speed": 0.1})
+        with Environment(1, environment=path, contract=contract, library=library) as environment:
+            environment.build_info["bridge_outcome_reward_version"] = 0
+            with self.assertRaisesRegex(RuntimeError, "Rebuild"):
+                environment.configure_bridge(bridge)
+            without_draw = {**bridge, "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+            with self.assertRaisesRegex(RuntimeError, "Rebuild"):
+                environment.configure_bridge(without_draw, weights={"win_speed": 0.1})
+
+    def test_bridge_shared_hit_is_preserved_through_goal_reset(self):
+        path = ROOT / "simulator/tests/reset_environment.json"
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "movement", "values": ["neutral", "forward"]},
+                                {"name": "attack", "values": [False, True]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.17], "max": [1, 3, -1.0]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 2, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 0, "loss": 0}}
+        weights = {"doing_damage": 20, "taking_damage": -20, "no_damage_penalty": -2}
+        with Environment(1, environment=path, contract=contract, max_ticks=10, bridge=bridge, weights=weights,
+                         library=os.environ.get("MCSIM_TEST_CPU_LIBRARY")) as environment:
+            actions = np.zeros((1, 2, 2), dtype=np.int32)
+            actions[0, 0] = [1, 1]
+            _, rewards, terminated, _ = environment.step(actions)
+            self.assertTrue(environment.bridge_state()[0]["round_reset"])
+            self.assertFalse(terminated[0])
+            np.testing.assert_allclose(rewards, [[9, -7]])
+            totals = environment.step_reward_totals([[True, False]])
+            self.assertEqual(totals["doing_damage"], 7)
+            _, rewards, terminated, _ = environment.step(np.zeros_like(actions))
+            self.assertTrue(terminated[0])
+            np.testing.assert_allclose(rewards, [[0, -2]])
+            bridge["match"].update(goals_to_win=1, max_ticks=1)
+            weights["episode_timeout"] = -4
+            with Environment(1, environment=path, contract=contract, max_ticks=10, bridge=bridge, weights=weights,
+                     library=os.environ.get("MCSIM_TEST_CPU_LIBRARY")) as environment:
+                _, rewards, terminated, truncated = environment.step(actions)
+                self.assertTrue(terminated[0])
+                self.assertFalse(truncated[0])
+                np.testing.assert_allclose(rewards, [[9, -7]])
+
+    def test_bridge_shared_external_timeout_and_override(self):
+        path = ROOT / "simulator/tests/reset_environment.json"
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "attack", "values": [False, True]}]}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 0, "win": 0, "loss": 0}}
+        with Environment(1, environment=path, contract=contract, max_ticks=1, bridge=bridge,
+                         library=os.environ.get("MCSIM_TEST_CPU_LIBRARY")) as environment:
+            self.assertTrue(all(value == 0 for value in environment.weights.values()))
+            environment.set_rewards({"no_damage_penalty": -2, "episode_timeout": -4})
+            for name in ("won_duel",):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "duel win rewards"):
+                    environment.set_rewards({name: 1})
+            self.assertEqual(environment.episode_scenario(0)["reward_weights"]["no_damage_penalty"], -2)
+            _, rewards, terminated, truncated = environment.step(np.zeros((1, 2, 1), dtype=np.int32))
+            np.testing.assert_allclose(rewards, [[-6, -6]])
+            self.assertFalse(terminated[0])
+            self.assertTrue(truncated[0])
+            totals = environment.step_reward_totals([[False, True]])
+            self.assertEqual(totals["episode_timeout"], -4)
+            self.assertEqual(totals["no_damage_penalty"], -2)
+            environment.reset()
+            environment.build_info["bridge_shared_reward_version"] = 0
+            with self.assertRaisesRegex(RuntimeError, "Rebuild"):
+                environment.set_rewards({"doing_damage": 1})
+        with Environment(1, environment=path, contract=contract, max_ticks=1,
+                         library=os.environ.get("MCSIM_TEST_CPU_LIBRARY")) as environment:
+            old_weights = environment.weights.copy()
+            with self.assertRaises(RuntimeError):
+                environment.configure_bridge({**bridge, "void_y": 100})
+            self.assertEqual(environment.weights, old_weights)
+            environment.configure_bridge(bridge)
+            self.assertTrue(all(value == 0 for value in environment.weights.values()))
+
+    def test_compatibility_learning_rate_default_and_override(self):
+        self.assertEqual(compatibility_arguments([]).lr, 0.0003)
+        self.assertEqual(compatibility_arguments(["--lr", "0.001"]).lr, 0.001)
+
+    def test_experimental_bridge_kits_and_arrow_refill(self):
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text(encoding="utf-8"))
+        for player in scene["players"]:
+            player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:bow", "minecraft:air",
+                                             "minecraft:air", "minecraft:air"],
+                                 "selected": 1, "arrows": 1, "offhand": "minecraft:air"}
+        scene["players"][1]["position"][0] = -1.5
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "requires": ["bow"],
+                    "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "weapon", "values": [0, 1, 2, 3, 4]},
+                                {"name": "use_item", "values": [False, True]},
+                                {"name": "attack", "values": [False, True]}]}
+        kit = {"slots": ["sword", "bow", "pickaxe", "blocks", "golden_apple"],
+               "blocks": 64, "golden_apples": 2}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 3},
+                  "kits": [kit, kit], "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bridge-kits.json"
+            path.write_text(json.dumps(scene), encoding="utf-8")
+            with Environment(2, environment=path, contract=contract, max_ticks=100, bridge=bridge) as environment:
+                self.assertEqual(environment.bridge_kits(0)[0],
+                                 {"blocks": 64, "golden_apples": 2, "arrows": 1,
+                                  "arrow_refill_elapsed": 0, "selected_slot": 1,
+                                  "use_delay": 0, "break_delay": 0, "break_progress": 0.0})
+                actions = np.zeros((2, 2, 3), dtype=np.int32)
+                actions[:, :, 0] = 1
+                actions[0, 0, 1] = 1
+                actions[1, 0] = [2, 1, 1]
+                for _ in range(3):
+                    environment.step(actions)
+                actions[0, 0, 1] = 0
+                environment.step(actions)
+                self.assertEqual(environment.bridge_kits(0)[0]["arrows"], 0)
+                self.assertEqual(environment.bridge_kits(0)[0]["arrow_refill_elapsed"], 0)
+                for tick in range(1, 4):
+                    environment.step(actions)
+                    current = environment.bridge_kits(0)[0]
+                    self.assertEqual(current["arrows"], int(tick == 3))
+                    self.assertEqual(current["arrow_refill_elapsed"], 0 if tick == 3 else tick)
+                environment.reset(np.array([True, False]))
+                self.assertEqual(environment.bridge_kits(0)[0]["selected_slot"], 1)
+                self.assertEqual(environment.bridge_kits(0)[1]["selected_slot"], 2)
+                with self.assertRaises(ValueError):
+                    environment.bridge_kits(2)
+
+    def test_bridge_generated_terrain_resets_and_mining(self):
+        from simulator.training.bridge import validate_bridge
+        from simulator.training.compiler import _Authoring
+
+        setup = _Authoring(ROOT).environment("simulator/setups/environments/bridge/progression-narrow-generated.json")
+        scenario = setup["scenario"]
+        scene, bridge = scenario["arenas"][0]["environment"], scenario["bridge"]
+        bridge["match"]["cage_ticks"] = 0
+        bridge["building"]["mining_speed"] = 30
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "weapon", "values": list(range(9))},
+                                {"name": "attack", "values": [False, True]}]}
+        for field, value in (("segments", 0), ("segments", True), ("start_z", -8), ("floor_y", 3)):
+            invalid = json.loads(json.dumps(bridge))
+            invalid["terrain_generation"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                validate_bridge(invalid, scene)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "generated.json"
+            path.write_text(json.dumps(scene), encoding="utf-8")
+            options = {"environment": path, "contract": contract, "bridge": bridge, "seed": 31,
+                       "library": os.environ.get("MCSIM_TEST_CPU_LIBRARY")}
+            with Environment(2, **options) as environment, Environment(2, **options) as duplicate:
+                def terrain(env, world):
+                    return env.replay_frame(world)["bridge"]["initial_terrain"]
+
+                initial = [terrain(environment, world) for world in range(2)]
+                self.assertTrue(all(initial))
+                self.assertNotEqual(initial[0], initial[1])
+                self.assertEqual(initial, [terrain(duplicate, world) for world in range(2)])
+                self.assertTrue(np.isin(environment.bridge_local_voxels(), [2, 3]).any())
+                counters = environment.bridge_reset_episodes()
+                environment.reset([False, True])
+                self.assertEqual(terrain(environment, 0), initial[0])
+                next_terrain = terrain(environment, 1)
+                self.assertNotEqual(next_terrain, initial[1])
+                duplicate.restore_bridge_reset_episodes(counters)
+                self.assertEqual(terrain(duplicate, 1), next_terrain)
+
+                before = environment.bridge_reset_episodes()
+                environment.reset([True, False])
+                snapshot = terrain(environment, 0)
+                floor = next(block for block in snapshot if abs(block["position"][0]) == 1
+                             and block["position"][1] == 0
+                             and not any(other["position"] == [block["position"][0], 1, block["position"][2]]
+                                         for other in snapshot))
+                x_coord, _, z_coord = floor["position"]
+                players = environment.episode_scenario(0)["players"]
+                players[0]["position"] = [0.5, 1, z_coord + 0.5]
+                players[0]["yaw"] = -90 if x_coord > 0 else 90
+                players[0]["pitch"] = math.degrees(math.atan2(2.62 - 0.5, 1))
+                players[0]["loadout"]["selected"] = 2
+                environment.reset_players([players, None], [True, False])
+                environment.restore_bridge_reset_episodes(before)
+                self.assertEqual(terrain(environment, 0), snapshot)
+                actions = np.zeros((2, 2, 2), dtype=np.int32)
+                actions[0, 0] = [2, 1]
+                environment.step(actions)
+                edits = environment.replay_frame(0)["bridge"]["terrain_edits"]
+                self.assertEqual(edits, [{"player": 0, "action": "remove", "position": floor["position"]}])
+
+            invalid = json.loads(json.dumps(bridge))
+            invalid["terrain_generation"]["start_z"] = -8
+            with self.assertRaisesRegex(RuntimeError, "center lane"):
+                Environment(1, **{**options, "bridge": invalid})
+
+            for persist in (False, True):
+                config = json.loads(json.dumps(bridge))
+                config["match"]["persist_blocks_on_goal"] = persist
+                with self.subTest(persist=persist), Environment(1, **{**options, "bridge": config}) as environment:
+                    players = environment.episode_scenario(0)["players"]
+                    players[0]["position"] = [0.5, 1, 9.5]
+                    players[0]["velocity"][2] = 0.3
+                    players[1]["position"] = [0.5, 1, 0.5]
+                    environment.reset_players([players], [True])
+                    initial_voxels = environment.bridge_local_voxels()[0, 1].copy()
+                    self.assertTrue(np.isin(initial_voxels, [2, 3]).any())
+                    environment.step(np.zeros((1, 2, 2), dtype=np.int32))
+                    frame = environment.replay_frame(0)["bridge"]
+                    self.assertTrue(frame["round_reset"])
+                    self.assertEqual(frame["clear_overlay"], not persist)
+                    resulting_voxels = environment.bridge_local_voxels()[0, 1]
+                    if persist:
+                        np.testing.assert_array_equal(resulting_voxels, initial_voxels)
+                    else:
+                        self.assertFalse(np.isin(resulting_voxels, [2, 3]).any())
+
+    @unittest.skipUnless(os.getenv("MCSIM_TEST_CUDA") == "1", "Set MCSIM_TEST_CUDA=1 on a CUDA build")
+    def test_bridge_generated_terrain_cuda_parity(self):
+        from simulator.training.compiler import _Authoring
+
+        scenario = _Authoring(ROOT).environment(
+            "simulator/setups/environments/bridge/progression-narrow-generated.json")["scenario"]
+        scenario["bridge"]["match"]["cage_ticks"] = 0
+        scenario["bridge"]["building"]["mining_speed"] = 30
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "self.health_fraction"}],
+                    "actions": [{"name": "weapon", "values": list(range(9))},
+                                {"name": "attack", "values": [False, True]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "generated.json"
+            path.write_text(json.dumps(scenario["arenas"][0]["environment"]), encoding="utf-8")
+            options = {"environment": path, "contract": contract, "bridge": scenario["bridge"], "seed": 31,
+                       "library": os.environ.get("MCSIM_TEST_CUDA_LIBRARY")}
+            with Environment(3, "cpu", **options) as cpu, Environment(3, "cuda", **options) as gpu:
+                for mask in ([False, False, False], [True, False, True], [False, True, False]):
+                    if any(mask):
+                        cpu.reset(mask)
+                        gpu.reset(mask)
+                    np.testing.assert_array_equal(cpu.bridge_local_voxels(), gpu.bridge_local_voxels())
+                    for world in range(3):
+                        self.assertEqual(cpu.replay_frame(world)["bridge"].get("initial_terrain"),
+                                         gpu.replay_frame(world)["bridge"].get("initial_terrain"))
+                    actions = np.zeros((3, 2, 2), dtype=np.int32)
+                    cpu.step(actions)
+                    gpu.step(actions)
+                    np.testing.assert_array_equal(cpu.bridge_local_voxels(), gpu.bridge_local_voxels())
+                counters = cpu.bridge_reset_episodes()
+                cpu.reset([True, False, False])
+                snapshot = cpu.replay_frame(0)["bridge"]["initial_terrain"]
+                floor = next(block for block in snapshot if abs(block["position"][0]) == 1
+                             and block["position"][1] == 0
+                             and not any(other["position"] == [block["position"][0], 1, block["position"][2]]
+                                         for other in snapshot))
+                x_coord, _, z_coord = floor["position"]
+                players = cpu.episode_scenario(0)["players"]
+                players[0]["position"] = [0.5, 1, z_coord + 0.5]
+                players[0]["yaw"] = -90 if x_coord > 0 else 90
+                players[0]["pitch"] = math.degrees(math.atan2(2.62 - 0.5, 1))
+                players[0]["loadout"]["selected"] = 2
+                for environment in (cpu, gpu):
+                    environment.reset_players([players, None, None], [True, False, False])
+                    environment.restore_bridge_reset_episodes(counters)
+                    actions = np.zeros((3, 2, 2), dtype=np.int32)
+                    actions[0, 0] = [2, 1]
+                    environment.step(actions)
+                    self.assertEqual(environment.replay_frame(0)["bridge"]["terrain_edits"],
+                                     [{"player": 0, "action": "remove", "position": floor["position"]}])
+
+    def test_experimental_bridge_building_updates_world_observations(self):
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text(encoding="utf-8"))
+        scene["blocks"].append({"from": [0, 2, 1], "to": [0, 2, 1], "block": "minecraft:stone"})
+        scene["players"][1]["position"][0] = -2.5
+        for player in scene["players"]:
+            player["velocity"][1] = -0.0784000015258789
+            player["loadout"] = {"weapons": ["minecraft:diamond_sword", "minecraft:air", "minecraft:air"],
+                                 "selected": 1, "arrows": 0, "offhand": "minecraft:air"}
+        contract = {"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                    "ticks_per_action": 1, "observations": [{"feature": "arena.ray_world_0"}],
+                    "actions": [{"name": "weapon", "values": [0, 1, 2]},
+                                {"name": "use_item", "values": [False, True]},
+                                {"name": "attack", "values": [False, True]}]}
+        kit = {"slots": ["sword", "blocks", "pickaxe"], "blocks": 4, "golden_apples": 0}
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "kits": [kit, kit], "task_rewards": {"score": 2, "win": 5, "loss": -3},
+                  "building": {"zones": [{"min": [-3, 0, -3], "max": [4, 4, 4]}],
+                               "block_range": 4.5, "entity_range": 3.0,
+                               "hardness": 1.0, "mining_speed": 15.0, "correct_tool": True}}
+        def check_frame(environment, world, edits, clear=False):
+            recorded = environment.replay_frame(world)["bridge"]
+            self.assertEqual(recorded.pop("terrain_edits"), edits)
+            self.assertEqual(recorded.pop("clear_overlay"), clear)
+            self.assertEqual(recorded, environment.bridge_state()[world])
+
+        place0 = {"player": 0, "action": "place", "position": [0, 2, 0]}
+        remove0 = {**place0, "action": "remove"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bridge-building.json"
+            path.write_text(json.dumps(scene), encoding="utf-8")
+            with Environment(2, environment=path, contract=contract, max_ticks=100, bridge=bridge) as environment:
+                actions = np.zeros((2, 2, 3), dtype=np.int32)
+                actions[0, 0] = [1, 1, 0]
+                observations, _, _, _ = environment.step(actions)
+                self.assertTrue(environment.bridge_state()[0]["placed"][0])
+                check_frame(environment, 0, [place0])
+                check_frame(environment, 1, [])
+                self.assertAlmostEqual(float(observations[0, 0, 0]), 0.03, places=6)
+                self.assertAlmostEqual(float(observations[1, 0, 0]), 0.05, places=6)
+                snapshot = environment.bridge_reset_episodes()
+                reset = environment.restore_bridge_reset_episodes(snapshot)
+                self.assertAlmostEqual(float(reset[0, 0, 0]), 0.05, places=6)
+                np.testing.assert_array_equal(environment.bridge_reset_episodes(), snapshot + 1)
+                observations, _, _, _ = environment.step(actions)
+                self.assertTrue(environment.bridge_state()[0]["placed"][0])
+                check_frame(environment, 0, [place0])
+                observations = environment.reset(np.array([False, True]))
+                check_frame(environment, 0, [place0])
+                check_frame(environment, 1, [])
+                self.assertAlmostEqual(float(observations[0, 0, 0]), 0.03, places=6)
+                actions[0, 0] = [2, 0, 1]
+                for tick in range(3):
+                    observations, _, _, _ = environment.step(actions)
+                    check_frame(environment, 0, [remove0] if tick == 2 else [])
+                    check_frame(environment, 1, [])
+                self.assertTrue(environment.bridge_state()[0]["broke"][0])
+                self.assertAlmostEqual(float(observations[0, 0, 0]), 0.05, places=6)
+
+            paired = json.loads(json.dumps(scene))
+            paired["blocks"].append({"from": [-3, 2, -1], "to": [-3, 2, -1], "block": "minecraft:stone"})
+            paired_path = Path(directory) / "bridge-paired.json"
+            paired_path.write_text(json.dumps(paired), encoding="utf-8")
+            place1 = {"player": 1, "action": "place", "position": [-3, 2, 0]}
+            remove1 = {**place1, "action": "remove"}
+            with Environment(2, environment=paired_path, contract=contract, max_ticks=100, bridge=bridge) as environment:
+                initial = environment.bridge_local_voxels()
+                self.assertEqual((initial.shape, initial.dtype), ((2, 2, 5, 9, 9), np.dtype(np.uint8)))
+                self.assertEqual(initial[0, 0, 1, 4, 4], 1)
+                self.assertEqual(initial[0, 0, 2, 0, 4], 4)
+                self.assertEqual(initial[0, 0, 3, 4, 6], 0)
+                with mock.patch.dict(environment.build_info, {"bridge_local_voxels_version": 0}):
+                    with self.assertRaisesRegex(RuntimeError, "Rebuild"):
+                        environment.bridge_local_voxels()
+                with mock.patch.object(environment.native, "mcsim_bridge_local_voxels", None):
+                    with self.assertRaisesRegex(RuntimeError, "Rebuild"):
+                        environment.bridge_local_voxels()
+                with mock.patch.object(environment.native, "mcsim_bridge_local_voxels", mock.Mock(return_value=-1)):
+                    with mock.patch.object(environment.native, "mcsim_last_error", return_value=b"voxel failure"):
+                        with self.assertRaisesRegex(RuntimeError, "voxel failure"):
+                            environment.bridge_local_voxels()
+                players = environment.episode_scenario(0)["players"]
+                turned = json.loads(json.dumps(players))
+                turned[0]["yaw"] = 90
+                environment.reset_players([turned, None], [True, False])
+                turned_voxels = environment.bridge_local_voxels()
+                self.assertFalse(np.array_equal(turned_voxels[0, 0], initial[0, 0]))
+                np.testing.assert_array_equal(turned_voxels[0, 1], initial[0, 1])
+                np.testing.assert_array_equal(turned_voxels[1], initial[1])
+                environment.reset_players([players, None], [True, False])
+                actions = np.zeros((2, 2, 3), dtype=np.int32)
+                actions[0, :, :] = [1, 1, 0]
+                actions[1, 0] = [1, 1, 0]
+                observations, _, _, _ = environment.step(actions)
+                self.assertEqual(environment.bridge_state()[0]["placed"], [True, True])
+                voxels = environment.bridge_local_voxels()
+                self.assertEqual((voxels[0, 0, 3, 4, 6], voxels[0, 1, 3, 1, 5]), (2, 3))
+                self.assertEqual((voxels[0, 0, 3, 1, 6], voxels[0, 1, 3, 4, 5]), (3, 2))
+                self.assertEqual((voxels[1, 0, 3, 4, 6], voxels[1, 1, 3, 4, 5]), (2, 0))
+                self.assertEqual(initial[0, 0, 3, 4, 6], 0)
+                self.assertEqual([environment.bridge_kits(player)[0]["blocks"] for player in (0, 1)], [3, 3])
+                check_frame(environment, 0, [place0, place1])
+                check_frame(environment, 1, [place0])
+                self.assertAlmostEqual(float(observations[0, 0, 0]), 0.03, places=6)
+                observations = environment.reset(np.array([False, True]))
+                reset_voxels = environment.bridge_local_voxels()
+                np.testing.assert_array_equal(reset_voxels[0], voxels[0])
+                np.testing.assert_array_equal(reset_voxels[1], initial[1])
+                check_frame(environment, 0, [place0, place1])
+                check_frame(environment, 1, [])
+                self.assertAlmostEqual(float(observations[0, 0, 0]), 0.03, places=6)
+                self.assertAlmostEqual(float(observations[1, 0, 0]), 0.05, places=6)
+                actions.fill(0)
+                actions[0, :, :] = [2, 0, 1]
+                for tick in range(3):
+                    observations, _, _, _ = environment.step(actions)
+                    self.assertEqual(environment.bridge_state()[0]["broke"], [tick == 2, tick == 2])
+                    check_frame(environment, 0, [remove0, remove1] if tick == 2 else [])
+                    check_frame(environment, 1, [])
+                self.assertAlmostEqual(float(observations[0, 0, 0]), 0.05, places=6)
+                np.testing.assert_array_equal(environment.bridge_local_voxels(), initial)
+
+            mixed_config = {**bridge, "building": {**bridge["building"], "mining_speed": 30.0}}
+            with Environment(2, environment=paired_path, contract=contract, max_ticks=100,
+                             bridge=mixed_config) as environment:
+                players = environment.episode_scenario(0)["players"]
+                players[1]["position"] = [2.5, 1.0, 0.5]
+                players[1]["yaw"] = 90.0
+                environment.reset_players([players, None], np.array([True, False]))
+                actions = np.zeros((2, 2, 3), dtype=np.int32)
+                actions[0, 0] = [1, 1, 0]
+                actions[0, 1] = [2, 0, 1]
+                observations, _, _, _ = environment.step(actions)
+                state = environment.bridge_state()[0]
+                self.assertEqual(state["placed"], [True, False])
+                self.assertEqual(state["broke"], [False, True])
+                check_frame(environment, 0, [place0, {**remove0, "player": 1}])
+                check_frame(environment, 1, [])
+                self.assertAlmostEqual(float(observations[0, 0, 0]), 0.05, places=6)
+
+            for persist, cutoff, goals in ((True, 100, 2), (False, 100, 2), (False, 1, 2), (False, 100, 1)):
+                with self.subTest(persist=persist, cutoff=cutoff, goals=goals):
+                    config = {**bridge, "match": {**bridge["match"], "persist_blocks_on_goal": persist,
+                                                 "goals_to_win": goals}}
+                    with Environment(2, environment=path, contract=contract, max_ticks=cutoff,
+                                     bridge=config) as environment:
+                        players = environment.episode_scenario(0)["players"]
+                        players[0]["velocity"][2] = 0.2
+                        environment.reset_players([players, None], np.array([True, False]))
+                        actions = np.zeros((2, 2, 3), dtype=np.int32)
+                        actions[0, 0] = [1, 1, 0]
+                        observations, _, terminated, truncated = environment.step(actions)
+                        state = environment.bridge_state()[0]
+                        self.assertTrue(state["placed"][0] and state["scored"][0])
+                        self.assertEqual(bool(terminated[0]), goals == 1)
+                        self.assertEqual(bool(truncated[0]), cutoff == 1)
+                        self.assertEqual(state["round_reset"], cutoff != 1 and goals != 1)
+                        check_frame(environment, 0, [place0], clear=not persist and cutoff != 1 and goals != 1)
+                        check_frame(environment, 1, [])
+                        expected = 0.026 if cutoff == 1 or goals == 1 else (0.03 if persist else 0.05)
+                        self.assertAlmostEqual(float(observations[0, 0, 0]), expected, places=6)
+                        self.assertEqual(environment.bridge_local_voxels()[0, 0, 3, 4, 6],
+                                         2 if persist or cutoff == 1 or goals == 1 else 0)
+                        environment.reset([True, False])
+                        self.assertEqual(environment.bridge_local_voxels()[0, 0, 3, 4, 6], 0)
+
     def test_native_capture_records_selected_pre_step_state(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "capture.bin"
@@ -1127,7 +2248,8 @@ class TrainingChecks(unittest.TestCase):
         self.assertEqual(list(logits), SCHEMA_V2["action_names"])
         self.assertEqual([head.shape[-1] for head in logits.values()], SCHEMA_V2["action_sizes"])
         actions = [torch.zeros(3, dtype=torch.long) for _ in logits]
-        log_probs, _, entropy = model.evaluate_actions(observations, *actions)
+        _, log_probs, _, entropy = policy_actions(model, observations, model.action_names,
+                               actions=torch.stack(actions, dim=-1))
         expected = [torch.distributions.Categorical(logits=head) for head in logits.values()]
         torch.testing.assert_close(log_probs, sum(head.log_prob(action) for head, action in zip(expected, actions)))
         torch.testing.assert_close(entropy, sum(head.entropy() for head in expected))
@@ -1522,7 +2644,9 @@ class TrainingChecks(unittest.TestCase):
             observations = environment.reset()
             self.assertEqual(environment.reward_totals(), totals)
             model = ActorCritic(22, 16, 9)
-            rollout, _, _, _ = collect_rollout(model, environment, observations, 3, torch.device("cpu"))
+            with mock.patch("simulator.training.compatibility_training.compute_gae", wraps=compute_gae) as gae:
+                rollout, _, _, _ = collect_rollout(model, environment, observations, 3, torch.device("cpu"))
+            self.assertEqual(gae.call_args.args[-2:], (0.99, 0.95))
             self.assertEqual(rollout["reward_types"]["episode_timeout"], -120)
             self.assertEqual(rollout["reward_types"]["no_damage_penalty"], -120)
             np.testing.assert_allclose(sum(rollout["reward_types"].values()),
