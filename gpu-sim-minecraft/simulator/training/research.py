@@ -109,7 +109,7 @@ def scene_key(scenario):
 
 
 def requires_new_worlds(current, next_scenario):
-    if scene_key(current) != scene_key(next_scenario):
+    if len(next_scenario["arenas"]) > 1 or scene_key(current) != scene_key(next_scenario):
         return True
     return (current.get("bridge") is not None or next_scenario.get("bridge") is not None) and current != next_scenario
 

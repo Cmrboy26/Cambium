@@ -305,6 +305,147 @@ class ExperimentChecks(unittest.TestCase):
         self.write()
         self.assertEqual(self.resolve()["scenario"]["spawns"], {"sample": "episode"})
 
+    def test_arena_bridge_layout_supplies_spawns_and_goals(self):
+        bridge = deepcopy(self.bridge_setup())
+        self.arena["bridge_layout"] = {
+            "spawns": [{"position": [-2, 1, 0], "yaw": -90},
+                       {"position": [2, 1, 0], "yaw": 90}],
+            "goals": bridge["goals"], "void_y": bridge["void_y"],
+        }
+        self.environment["players"]["overrides"] = [{"yaw": -45}, {}]
+        self.environment["bridge"].pop("goals")
+        self.environment["bridge"].pop("void_y")
+        self.write()
+        resolved = self.resolve()
+        self.assertEqual(resolved["scenario"]["bridge"]["goals"], bridge["goals"])
+        self.assertEqual(resolved["scenario"]["bridge"]["void_y"], bridge["void_y"])
+        players = resolved["scenario"]["arenas"][0]["environment"]["players"]
+        self.assertEqual([player["position"] for player in players], [[-2, 1, 0], [2, 1, 0]])
+        self.assertEqual([player["yaw"] for player in players], [-45, 90])
+        self.assertEqual(resolve_plan(resolved), resolved)
+        self.environment["players"]["shared"]["pitch"] = 12
+        self.arena["bridge_layout"]["spawns"][1]["pitch"] = 4
+        self.write()
+        players = self.resolve()["scenario"]["arenas"][0]["environment"]["players"]
+        self.assertEqual([player["pitch"] for player in players], [12, 12])
+
+    def test_arena_bridge_building_layout_merges_with_environment_rules(self):
+        bridge = self.bridge_setup()
+        self.environment["players"]["shared"]["loadout"].update(weapons=["minecraft:iron_sword"])
+        kit = {"slots": ["sword", "pickaxe", "blocks", "golden_apple", *(["empty"] * 5)],
+               "blocks": 64, "golden_apples": 2}
+        bridge["kits"] = [deepcopy(kit), deepcopy(kit)]
+        bridge["building"] = {"block_range": 4.5, "entity_range": 3, "hardness": 0.8,
+                              "mining_speed": 1, "correct_tool": True}
+        zones = [{"min": [-6, 1, -6], "max": [7, 4, 7]}]
+        self.arena["bridge_layout"] = {"building": {"zones": zones}}
+        self.policy["observations"] = [{"feature": "self.health_fraction"}]
+        self.write()
+        building = self.resolve()["scenario"]["bridge"]["building"]
+        self.assertEqual(building["zones"], zones)
+        self.assertEqual(building["block_range"], 4.5)
+        override = [{"min": [-5, 1, -5], "max": [6, 4, 6]}]
+        bridge["building"]["zones"] = override
+        self.write()
+        self.assertEqual(self.resolve()["scenario"]["bridge"]["building"]["zones"], override)
+        self.arena["bridge_layout"]["building"]["block_range"] = 2
+        self.write()
+        with self.assertRaisesRegex(ValueError, "arena Bridge building layout"):
+            self.resolve()
+
+    def test_arena_bridge_generation_bounds_merge_with_environment_patterns(self):
+        bridge = self.bridge_setup()
+        self.arena["bounds"] = {"min": [-3, 0, -6], "size": [7, 4, 12]}
+        self.arena["blocks"] = [{"from": [0, 0, -6], "to": [0, 0, 5], "block": "minecraft:stone"}]
+        self.arena["bridge_layout"] = {
+            "spawns": [{"position": [0.5, 1, -4.5]}, {"position": [0.5, 1, 3.5]}],
+            "goals": [{"min": [0, 1, -6], "max": [1, 3, -5]},
+                      {"min": [0, 1, 4], "max": [1, 3, 5]}],
+            "void_y": -1,
+            "building": {"zones": [{"min": [-3, 0, -3], "max": [4, 4, 3]}]},
+            "terrain_generation": {"bridge": {"min": [0, 0, -3], "max": [1, 1, 3]}},
+        }
+        for field in ("goals", "void_y"):
+            bridge.pop(field)
+        self.environment["players"]["overrides"] = [{}, {}]
+        self.environment["players"]["shared"]["loadout"].update(weapons=["minecraft:iron_sword"])
+        kit = {"slots": ["sword", "blocks", *(["empty"] * 7)], "blocks": 64, "golden_apples": 0}
+        bridge["kits"] = [deepcopy(kit), deepcopy(kit)]
+        bridge["building"] = {"block_range": 4.5, "entity_range": 3, "hardness": 0.8,
+                              "mining_speed": 1, "correct_tool": True}
+        bridge["terrain_generation"] = {"patterns": [{"type": "constant", "location": "top",
+                                                       "value": 2, "percent": 1}]}
+        self.policy["observations"] = [{"feature": "self.health_fraction"}]
+        self.write()
+        generation = self.resolve()["scenario"]["bridge"]["terrain_generation"]
+        self.assertEqual(generation["bridge"], self.arena["bridge_layout"]["terrain_generation"]["bridge"])
+        self.assertEqual(generation["patterns"], bridge["terrain_generation"]["patterns"])
+        self.arena["bridge_layout"]["terrain_generation"]["bridge"]["max"][2] = 5
+        self.write()
+        with self.assertRaises(ValueError):
+            self.resolve()
+
+    def test_weighted_arena_authoring_and_world_assignments(self):
+        other = deepcopy(self.arena)
+        other["name"] = "other-arena"
+        other["blocks"].append({"from": [0, 1, 4], "to": [0, 1, 4], "block": "minecraft:stone"})
+        (self.arena_path.parent / "other.json").write_text(json.dumps(other), encoding="utf-8")
+        self.environment.pop("arena")
+        self.environment["arenas"] = [{"path": "../arenas/flat.json", "weight": 3},
+                                      {"path": "../arenas/other.json"}]
+        self.raw["stages"][0]["task_override"] = {"max_ticks": 123}
+        self.write()
+        resolved = self.resolve()
+        stage = resolved["stages"][0]
+        arenas = stage["scenario"]["arenas"]
+        self.assertEqual(stage["arena_names"], [self.arena["name"], other["name"]])
+        self.assertEqual([arena["weight"] for arena in arenas], [3, 1])
+        self.assertEqual([arena["environment"]["max_ticks"] for arena in arenas], [123, 123])
+        self.assertNotEqual(arenas[0]["environment"]["blocks"], arenas[1]["environment"]["blocks"])
+        self.assertEqual(resolve_plan(resolved), resolved)
+        sampler = EpisodeSampler(stage["scenario"], 128, 42)
+        assignments = sampler.arenas[:]
+        self.assertEqual(assignments, EpisodeSampler(stage["scenario"], 128, 42).arenas)
+        self.assertEqual(set(assignments), {0, 1})
+        for world in range(128):
+            sampler.players(world)
+            sampler.players(world)
+        self.assertEqual(sampler.arenas, assignments)
+        restored = EpisodeSampler(stage["scenario"], 128, 99)
+        restored.load_state_dict(sampler.state_dict())
+        self.assertEqual(restored.arenas, assignments)
+        from simulator.training.research import requires_new_worlds
+        self.assertTrue(requires_new_worlds(stage["scenario"], deepcopy(stage["scenario"])))
+        from simulator.training.research import resident_unsupported
+        self.assertIn("multiple arenas", resident_unsupported(resolved, "cuda"))
+
+    def test_weighted_arena_authoring_rejects_invalid_entries(self):
+        self.environment.pop("arena")
+        invalid = [[], [{"path": "../arenas/flat.json", "weight": -1}],
+                   [{"path": "../arenas/flat.json", "weight": 0}],
+                   [{"path": "../arenas/flat.json", "weight": True}],
+                   [{"path": "../arenas/flat.json", "weight": float("inf")}],
+                   [{"path": "../arenas/flat.json", "unexpected": 1}], [{}]]
+        for entries in invalid:
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                self.environment["arenas"] = entries
+                self.write()
+                self.resolve()
+        self.environment["arena"] = "../arenas/flat.json"
+        self.environment["arenas"] = [{"path": "../arenas/flat.json"}]
+        self.write()
+        with self.assertRaises(ValueError):
+            self.resolve()
+
+    def test_weighted_bridge_arenas_remain_unsupported(self):
+        self.bridge_setup()
+        self.environment.pop("arena")
+        self.environment["arenas"] = [{"path": "../arenas/flat.json"},
+                                      {"path": "../arenas/flat.json"}]
+        self.write()
+        with self.assertRaisesRegex(ValueError, "Bridge requires one fixed arena"):
+            self.resolve()
+
     def test_bridge_sampling_preparation_is_world_isolated_and_checkpointed(self):
         from simulator.training.bridge import validate_bridge
 

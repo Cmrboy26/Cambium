@@ -20,7 +20,7 @@ from simulator.training.environment import BRIDGE_UNSUPPORTED_REWARDS, REWARD_NA
 from simulator.training.models import validate_model_descriptor
 from simulator.training.algorithm import validate_algorithm_descriptor
 from simulator.training.plans import (
-    BridgeEpisodeSampler, EpisodeSampler, _choices, _opponent_mix, _scenario, advance_rule, fields, finite, positive,
+    BridgeEpisodeSampler, EpisodeSampler, _choices, _opponent_mix, _scenario, advance_rule, fields, finite, positive, weights,
 )
 from simulator.training.policies import fixed_indices
 
@@ -489,10 +489,23 @@ class _Authoring:
     def arena(self, reference, base_dir):
         raw, path = self.read(reference, base_dir)
         if path not in self.arenas:
-            fields(raw, ("format", "version", "minecraft", "name", "requires", "rules", "bounds", "blocks"), "arena")
+            fields(raw, ("format", "version", "minecraft", "name", "requires", "rules", "bounds", "blocks",
+                         "bridge_layout"), "arena")
             _version(raw, "minecraft_sim_arena", 1, "arena")
             _name(raw.get("name"), "Arena name")
             _geometry(raw)
+            if "bridge_layout" in raw:
+                layout = fields(raw["bridge_layout"], ("spawns", "goals", "void_y", "building",
+                                                       "terrain_generation"), "arena Bridge layout")
+                if "spawns" in layout:
+                    if not isinstance(layout["spawns"], list) or len(layout["spawns"]) != 2:
+                        raise ValueError("Arena Bridge layout needs exactly two spawns")
+                    for spawn in layout["spawns"]:
+                        fields(spawn, ("position", "yaw", "pitch"), "arena Bridge spawn")
+                if "building" in layout:
+                    fields(layout["building"], ("zones",), "arena Bridge building layout")
+                if "terrain_generation" in layout:
+                    fields(layout["terrain_generation"], ("bridge",), "arena Bridge terrain layout")
             raw["requires"] = sorted(set(raw.get("requires", [])))
             fall_damage = raw.get("rules", {}).get("simulate_fall_damage", False)
             raw["rules"] = dict(RULES)
@@ -504,30 +517,45 @@ class _Authoring:
     def environment(self, reference):
         raw, path = self.read(reference, self.base_dir)
         if path not in self.environments:
-            fields(raw, ("format", "version", "minecraft", "name", "arena", "players",
+            fields(raw, ("format", "version", "minecraft", "name", "arena", "arenas", "players",
                          "spawns", "equipment", "task", "bridge"), "environment")
             _version(raw, "minecraft_sim_environment", 2, "environment")
             _name(raw.get("name"), "Environment name")
-            arena = self.arena(raw.get("arena"), path.parent)
+            if ("arena" in raw) == ("arenas" in raw):
+                raise ValueError("Environment needs either arena or a weighted arenas list")
+            entries = raw.get("arenas", [{"path": raw.get("arena"), "weight": 1}])
+            weights(entries)
+            for entry in entries:
+                fields(entry, ("path", "weight"), "environment arena")
             players = fields(raw.get("players"), ("shared", "overrides"), "players")
             shared = fields(players.get("shared", {}), PLAYER_FIELDS, "shared player")
             overrides = players.get("overrides", [{}, {}])
             if not isinstance(overrides, list) or len(overrides) != 2:
                 raise ValueError("Player overrides must contain exactly two objects")
-            concrete = {
-                "format": "minecraft_sim_environment", "version": 1, "minecraft": "26.3",
-                "name": raw["name"], "profile": "configured", "requires": arena["requires"],
-                "bounds": arena["bounds"], "blocks": arena["blocks"], "rules": arena["rules"],
-                "players": [_patch(shared, fields(player, PLAYER_FIELDS, "player override")) for player in overrides],
-            }
             task = _task(raw.get("task", {}))
-            concrete.update(max_ticks=task["max_ticks"], reward_weights=task["rewards"])
-            scenario = {"arenas": [{"environment": _concrete(concrete), "weight": 1}]}
+            scenario = {"arenas": []}
+            arena_names = []
+            for entry in entries:
+                arena = self.arena(entry.get("path"), path.parent)
+                arena_names.append(arena["name"])
+                layout = arena.get("bridge_layout", {}) if "bridge" in raw else {}
+                spawns = layout.get("spawns", [{}, {}])
+                concrete = {
+                    "format": "minecraft_sim_environment", "version": 1, "minecraft": "26.3",
+                    "name": raw["name"], "profile": "configured", "requires": arena["requires"],
+                    "bounds": arena["bounds"], "blocks": arena["blocks"], "rules": arena["rules"],
+                    "players": [_patch(_patch(spawn, shared), fields(player, PLAYER_FIELDS, "player override"))
+                                for spawn, player in zip(spawns, overrides)],
+                }
+                concrete.update(max_ticks=task["max_ticks"], reward_weights=task["rewards"])
+                scenario["arenas"].append({"environment": _concrete(concrete), "weight": entry.get("weight", 1)})
             for component in ("spawns", "equipment", "bridge"):
                 if component in raw:
-                    scenario[component] = deepcopy(raw[component])
+                    scenario[component] = (_patch({key: value for key, value in layout.items() if key != "spawns"},
+                                                  raw[component])
+                                           if component == "bridge" else deepcopy(raw[component]))
             self.environments[path] = {
-                "scenario": _resolved_scenario(scenario), "environment_name": raw["name"], "arena_names": [arena["name"]],
+                "scenario": _resolved_scenario(scenario), "environment_name": raw["name"], "arena_names": arena_names,
             }
         return deepcopy(self.environments[path])
 
@@ -536,8 +564,9 @@ class _Authoring:
             result = self.environment(value.get("environment", default_environment))
             if base is not None:
                 source = base["scenario"]["arenas"][0]["environment"]
-                concrete = result["scenario"]["arenas"][0]["environment"]
-                concrete.update(max_ticks=source["max_ticks"], reward_weights=deepcopy(source["reward_weights"]))
+                for arena in result["scenario"]["arenas"]:
+                    arena["environment"].update(max_ticks=source["max_ticks"],
+                                                reward_weights=deepcopy(source["reward_weights"]))
         else:
             result = {key: deepcopy(base[key]) for key in RESOLVED_CONDITION_FIELDS if key in base}
         scenario = result["scenario"]
@@ -556,7 +585,8 @@ class _Authoring:
         task = {"max_ticks": concrete["max_ticks"], "rewards": concrete["reward_weights"]}
         task.update(changes)
         task = _task(task)
-        concrete.update(max_ticks=task["max_ticks"], reward_weights=task["rewards"])
+        for arena in scenario["arenas"]:
+            arena["environment"].update(max_ticks=task["max_ticks"], reward_weights=deepcopy(task["rewards"]))
         result["scenario"] = _resolved_scenario(scenario)
         if base is not None and "opponents" not in value:
             result["opponents"] = deepcopy(base["opponents"])
