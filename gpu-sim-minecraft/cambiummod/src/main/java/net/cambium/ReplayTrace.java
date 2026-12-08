@@ -142,7 +142,7 @@ final class ReplayTrace {
 				throw new IOException("Terrain buffers exceed MCSIM_TERRAIN_BUDGET_BYTES");
 			}
 			var fills = definition.getAsJsonArray("blocks");
-			if (fills.size() > 256) throw new IOException("Environment exceeds 256 fill regions");
+			if (fills.size() > 2048) throw new IOException("Environment exceeds 2048 fill regions");
 			cells = new byte[(int) volume];
 			for (JsonElement element : fills) {
 				JsonObject fill = element.getAsJsonObject();

@@ -107,8 +107,8 @@ struct Scene {
         }
         requireTerrainBudget(checkedTerrainProduct(volume, portable_arena_bytes_per_cell), terrainBudgetBytes());
         const auto& fills = definition.at("blocks");
-        if (!fills.is_array() || fills.size() > 256) {
-            throw std::invalid_argument("Environment blocks must be at most 256 fill regions");
+        if (!fills.is_array() || fills.size() > 2048) {
+            throw std::invalid_argument("Environment blocks must be at most 2048 fill regions");
         }
         cells.resize(volume, Block::air);
         blocks = {cells.data(), size[0], size[1], size[2], origin[0], origin[1], origin[2]};

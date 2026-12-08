@@ -1064,11 +1064,11 @@ public final class ReplayAnalysisChecks {
 		}
 		environment.getAsJsonObject("bounds").add("size", JsonParser.parseString("[32,48,96]"));
 		JsonArray fills = new JsonArray();
-		for (int index = 0; index < 257; index++) fills.add(new JsonObject());
+		for (int index = 0; index < 2049; index++) fills.add(new JsonObject());
 		environment.add("blocks", fills);
 		rejected = false;
 		try { new ReplayTrace.Environment(environment, Long.MAX_VALUE); } catch (java.io.IOException expected) { rejected = true; }
-		require(rejected, "More than 256 fill regions must fail");
+		require(rejected, "More than 2048 fill regions must fail");
 		require(ReplayTrace.Environment.terrainBudgetBytes(null) == 536870912L
 				&& ReplayTrace.Environment.terrainBudgetBytes("24") == 24, "Valid terrain budgets must parse");
 		for (String value : new String[]{"", "0", "-1", "+1", "1x", "9223372036854775808"}) {

@@ -117,8 +117,8 @@ def _geometry(value):
     if math.prod(size) * PORTABLE_ARENA_BYTES_PER_CELL > _terrain_budget_bytes():
         raise ValueError("Terrain buffers exceed MCSIM_TERRAIN_BUDGET_BYTES")
     blocks = value.get("blocks")
-    if not isinstance(blocks, list) or len(blocks) > 256:
-        raise ValueError("Arena blocks must be at most 256 fill regions")
+    if not isinstance(blocks, list) or len(blocks) > 2048:
+        raise ValueError("Arena blocks must be at most 2048 fill regions")
     for fill in blocks:
         fields(fill, ("from", "to", "block"), "block fill")
         lower = _vector(fill.get("from"), "fill minimum", integer=True, limit=4096)

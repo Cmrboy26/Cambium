@@ -613,7 +613,7 @@ Schema 1: `format: minecraft_sim_environment`, Minecraft `26.3`, legacy profile
 or `configured`, `bounds.min/size`, ordered inclusive `blocks` fills, two ordered
 players. Coordinates are origin-relative. Later fills override; unspecified
 cells are air. Only `minecraft:air`/`minecraft:stone` full cubes. Dimensions
-1..128, total volume <=262144, coordinates -4096..4096, <=256 fills.
+1..128, total volume <=262144, coordinates -4096..4096, <=2048 fills.
 
 `MCSIM_TERRAIN_BUDGET_BYTES` is a positive decimal integer, default 536870912
 (512 MiB), set separately in each compiler, native or Minecraft process. The
