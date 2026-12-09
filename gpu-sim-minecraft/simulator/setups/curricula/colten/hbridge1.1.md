@@ -2,6 +2,9 @@
 
 This separate, fresh-weight curriculum shares the HBridge1.0 arena, clear and
 hard environments, and policy. It does not use CBridge checkpoints.
+The [spatial](hbridge1.1-spatial-voxel.json) and
+[deep](hbridge1.1-deep-voxel.json) variants preserve these stages and use
+registered PPO with GPU-resident sampling.
 
 1. Clear crossing against a stationary target, without item use or building.
 2. Simple generated one-block-high bridge obstacles against a stationary target,
