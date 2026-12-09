@@ -11,3 +11,6 @@
 /simulator/training/diagnostics/
 /simulator/build-bow-baseline-cpu/
 /rosie/workdirs/
+/tools/bridge-maps/cache/
+/tools/bridge-maps/out/
+/tools/bridge-maps/out-*/

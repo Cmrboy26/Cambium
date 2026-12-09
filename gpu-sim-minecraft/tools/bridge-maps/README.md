@@ -1,0 +1,64 @@
+# Bridge map translator
+
+Converts archived Hypixel Bridge maps (Anvil `.mca` region files) into
+authored [simulator arenas](../../simulator/setups/arenas/) plus block-ID
+sidecars.
+
+Source maps: <https://github.com/5vl/BridgeMaps> (archived). Each map is a
+zip whose root contains `region/` (overworld, where the bridge lives),
+`DIM1/`, `DIM-1/`, `data/` and `level.dat`.
+
+## Layout
+
+| File | Purpose |
+| --- | --- |
+| `mca2arena.py` | CLI: decode a map's `region/` chunks, build the solid mask, pack it, write arena + sidecar. |
+| `packer.py` | Pure multi-orientation greedy box packer (all three slice orientations, largest-first, merge to fixed point). |
+| `validate_arena.py` | Standalone mirror of the repo compiler's authored-arena checks (format, bounds, fill cap, rules, capabilities). |
+| `smoke_compiler.py` | Runs the real `compiler._Authoring.arena` checks with the torch-dependent siblings stubbed. |
+| `cache/` | Downloaded maps (gitignored). |
+
+## Usage
+
+```powershell
+# 1. Download every map zip from 5vl/BridgeMaps into cache/ and extract
+#    (see the download loop in the shell history or use the raw URLs).
+
+# 2. Convert a map's overworld region
+python tools/bridge-maps/mca2arena.py Twilight `
+    --region tools/bridge-maps/cache/Twilight/region `
+    --out    tools/bridge-maps/out
+
+# 3. Validate standalone and against the repo compiler
+python tools/bridge-maps/validate_arena.py tools/bridge-maps/out/bridge-twilight.json
+python tools/bridge-maps/smoke_compiler.py tools/bridge-maps/out/bridge-twilight.json
+```
+
+`--arena-name` overrides the default `bridge-<slug>`. `--source-path`
+overrides the sidecar source path.
+
+Dependencies: `pip install numpy nbtlib`.
+
+## Output
+
+- `<arena-name>.json` — `minecraft_sim_arena` v1, `minecraft: "26.3"`,
+  stone-only geometry as box fills (last-write-wins, air-initialized).
+- `<arena-name>-blockids.json` — `minecraft_sim_bridge_block_source` v1:
+  every original `(id, meta)` block, the palette, and stats.
+
+## Notes and limits
+
+- Fill cap is **2048** box fills (the raised arena contract). The packer
+  reconstructs the solid mask exactly and the tool aborts if reconstruction
+  differs or the fill count exceeds the cap.
+- Per-axis arena size must be 1..128 and the cell count at most 262,144.
+- Geometry is stone/air only. Two non-solid blocks are excluded from the
+  stone mask but still recorded in the sidecar: tallgrass (31) and carpet
+  (171). Slabs, stairs, panes, fences and gates are approximated as full
+  cubes and flagged `approx: "full_cube"`.
+- Block names come from a best-effort `(id, meta)` table; unfamiliar pairs are
+  emitted as `block <id>:<meta>` and reported as a warning. The raw values are
+  always preserved, so the table can be extended later.
+- Maps are pre-1.13 legacy chunks (`Blocks` + `Data`); a defensive modern
+  `Palette`/`BlockStates` path exists for structural surprises.
+- Use the overworld `region/` directory, not `DIM1/` (its chunks are empty).
