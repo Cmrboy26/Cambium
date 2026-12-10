@@ -1,0 +1,8385 @@
+{
+  "format": "minecraft_sim_arena",
+  "version": 1,
+  "minecraft": "26.3",
+  "name": "hbridge-hypixel-galaxy",
+  "requires": [
+    "movement",
+    "melee"
+  ],
+  "rules": {
+    "simulate_food": false,
+    "natural_regeneration": false
+  },
+  "bounds": {
+    "min": [
+      -12,
+      80,
+      -53
+    ],
+    "size": [
+      23,
+      30,
+      107
+    ]
+  },
+  "blocks": [
+    {
+      "from": [
+        -1,
+        84,
+        -20
+      ],
+      "to": [
+        -1,
+        92,
+        20
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        91,
+        -35
+      ],
+      "to": [
+        -6,
+        98,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        91,
+        28
+      ],
+      "to": [
+        -6,
+        98,
+        33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        91,
+        -33
+      ],
+      "to": [
+        6,
+        98,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        91,
+        28
+      ],
+      "to": [
+        6,
+        98,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        87,
+        -32
+      ],
+      "to": [
+        4,
+        90,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        87,
+        29
+      ],
+      "to": [
+        4,
+        90,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        88,
+        -42
+      ],
+      "to": [
+        4,
+        90,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        88,
+        38
+      ],
+      "to": [
+        4,
+        90,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        -37
+      ],
+      "to": [
+        3,
+        100,
+        -32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        32
+      ],
+      "to": [
+        3,
+        100,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        89,
+        -28
+      ],
+      "to": [
+        2,
+        91,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        89,
+        22
+      ],
+      "to": [
+        2,
+        91,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        87,
+        -37
+      ],
+      "to": [
+        -4,
+        90,
+        -33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        87,
+        -37
+      ],
+      "to": [
+        4,
+        90,
+        -33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        87,
+        33
+      ],
+      "to": [
+        4,
+        90,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        92,
+        -24
+      ],
+      "to": [
+        8,
+        92,
+        -21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        92,
+        21
+      ],
+      "to": [
+        8,
+        92,
+        24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        109,
+        29
+      ],
+      "to": [
+        3,
+        109,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        104,
+        -35
+      ],
+      "to": [
+        3,
+        109,
+        -35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        90,
+        36
+      ],
+      "to": [
+        -7,
+        92,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        89,
+        -39
+      ],
+      "to": [
+        7,
+        92,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        89,
+        36
+      ],
+      "to": [
+        7,
+        92,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        85,
+        -41
+      ],
+      "to": [
+        4,
+        86,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        85,
+        40
+      ],
+      "to": [
+        4,
+        86,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        104,
+        -38
+      ],
+      "to": [
+        4,
+        105,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        104,
+        37
+      ],
+      "to": [
+        4,
+        105,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        87,
+        -43
+      ],
+      "to": [
+        2,
+        87,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        87,
+        38
+      ],
+      "to": [
+        2,
+        87,
+        43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        92,
+        -41
+      ],
+      "to": [
+        -6,
+        98,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        92,
+        40
+      ],
+      "to": [
+        -6,
+        98,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        92,
+        -41
+      ],
+      "to": [
+        6,
+        98,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        92,
+        40
+      ],
+      "to": [
+        6,
+        98,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        91,
+        -39
+      ],
+      "to": [
+        -7,
+        92,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        -39
+      ],
+      "to": [
+        9,
+        92,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        36
+      ],
+      "to": [
+        9,
+        92,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        98,
+        35
+      ],
+      "to": [
+        -6,
+        102,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        98,
+        -38
+      ],
+      "to": [
+        5,
+        102,
+        -35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        98,
+        -31
+      ],
+      "to": [
+        0,
+        100,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        98,
+        28
+      ],
+      "to": [
+        0,
+        100,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        104,
+        -34
+      ],
+      "to": [
+        -5,
+        109,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        99,
+        -38
+      ],
+      "to": [
+        -6,
+        102,
+        -35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        99,
+        35
+      ],
+      "to": [
+        5,
+        102,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        104,
+        -34
+      ],
+      "to": [
+        3,
+        109,
+        -30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        -44
+      ],
+      "to": [
+        -7,
+        92,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        91,
+        -44
+      ],
+      "to": [
+        8,
+        92,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        90,
+        -48
+      ],
+      "to": [
+        -8,
+        93,
+        -47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        90,
+        42
+      ],
+      "to": [
+        -8,
+        93,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        90,
+        47
+      ],
+      "to": [
+        -8,
+        93,
+        48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        90,
+        -48
+      ],
+      "to": [
+        7,
+        93,
+        -47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        90,
+        42
+      ],
+      "to": [
+        7,
+        93,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        90,
+        47
+      ],
+      "to": [
+        7,
+        93,
+        48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        105,
+        35
+      ],
+      "to": [
+        2,
+        107,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        97,
+        -41
+      ],
+      "to": [
+        3,
+        97,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        97,
+        -29
+      ],
+      "to": [
+        3,
+        97,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        97,
+        28
+      ],
+      "to": [
+        3,
+        97,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        97,
+        40
+      ],
+      "to": [
+        3,
+        97,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        85,
+        -32
+      ],
+      "to": [
+        3,
+        85,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        85,
+        31
+      ],
+      "to": [
+        3,
+        85,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -12,
+        91,
+        -20
+      ],
+      "to": [
+        -11,
+        92,
+        -17
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -12,
+        91,
+        17
+      ],
+      "to": [
+        -11,
+        92,
+        20
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        9,
+        91,
+        -20
+      ],
+      "to": [
+        10,
+        92,
+        -17
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        9,
+        91,
+        17
+      ],
+      "to": [
+        10,
+        92,
+        20
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        88,
+        -47
+      ],
+      "to": [
+        -4,
+        91,
+        -46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        88,
+        46
+      ],
+      "to": [
+        -4,
+        91,
+        47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        88,
+        -47
+      ],
+      "to": [
+        3,
+        91,
+        -46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        88,
+        46
+      ],
+      "to": [
+        3,
+        91,
+        47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        89,
+        -39
+      ],
+      "to": [
+        -8,
+        90,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        96,
+        -22
+      ],
+      "to": [
+        -4,
+        97,
+        -19
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        96,
+        19
+      ],
+      "to": [
+        -4,
+        97,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        96,
+        -22
+      ],
+      "to": [
+        3,
+        97,
+        -19
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        96,
+        19
+      ],
+      "to": [
+        3,
+        97,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        98,
+        -40
+      ],
+      "to": [
+        0,
+        99,
+        -39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        98,
+        39
+      ],
+      "to": [
+        0,
+        99,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        105,
+        29
+      ],
+      "to": [
+        -5,
+        106,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        101,
+        -38
+      ],
+      "to": [
+        0,
+        102,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        101,
+        37
+      ],
+      "to": [
+        0,
+        102,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        108,
+        -38
+      ],
+      "to": [
+        0,
+        109,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        108,
+        37
+      ],
+      "to": [
+        0,
+        109,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        92,
+        -27
+      ],
+      "to": [
+        -4,
+        94,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        92,
+        27
+      ],
+      "to": [
+        -4,
+        94,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        92,
+        -27
+      ],
+      "to": [
+        5,
+        94,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        92,
+        27
+      ],
+      "to": [
+        5,
+        94,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        96,
+        -26
+      ],
+      "to": [
+        -10,
+        97,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        96,
+        24
+      ],
+      "to": [
+        -10,
+        97,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        96,
+        -26
+      ],
+      "to": [
+        9,
+        97,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        96,
+        24
+      ],
+      "to": [
+        9,
+        97,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        86,
+        -41
+      ],
+      "to": [
+        -7,
+        90,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        86,
+        -29
+      ],
+      "to": [
+        -7,
+        90,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        86,
+        29
+      ],
+      "to": [
+        -7,
+        90,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        86,
+        40
+      ],
+      "to": [
+        -7,
+        90,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        86,
+        -41
+      ],
+      "to": [
+        5,
+        90,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        86,
+        29
+      ],
+      "to": [
+        5,
+        90,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        86,
+        40
+      ],
+      "to": [
+        5,
+        90,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        80,
+        -29
+      ],
+      "to": [
+        -7,
+        80,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        80,
+        29
+      ],
+      "to": [
+        -7,
+        80,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        80,
+        -29
+      ],
+      "to": [
+        5,
+        80,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        80,
+        29
+      ],
+      "to": [
+        5,
+        80,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        81,
+        -29
+      ],
+      "to": [
+        -6,
+        85,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        81,
+        29
+      ],
+      "to": [
+        -6,
+        85,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        81,
+        29
+      ],
+      "to": [
+        5,
+        85,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        84,
+        -29
+      ],
+      "to": [
+        -8,
+        87,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        84,
+        28
+      ],
+      "to": [
+        -8,
+        87,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        84,
+        28
+      ],
+      "to": [
+        6,
+        87,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        97,
+        -23
+      ],
+      "to": [
+        -4,
+        97,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        97,
+        23
+      ],
+      "to": [
+        -4,
+        97,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        97,
+        -23
+      ],
+      "to": [
+        8,
+        97,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        97,
+        23
+      ],
+      "to": [
+        8,
+        97,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        93,
+        -32
+      ],
+      "to": [
+        -9,
+        93,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        93,
+        31
+      ],
+      "to": [
+        -9,
+        93,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        89,
+        -32
+      ],
+      "to": [
+        7,
+        91,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        89,
+        31
+      ],
+      "to": [
+        7,
+        91,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        93,
+        -32
+      ],
+      "to": [
+        7,
+        93,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        93,
+        31
+      ],
+      "to": [
+        7,
+        93,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        89,
+        -32
+      ],
+      "to": [
+        -9,
+        91,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        89,
+        31
+      ],
+      "to": [
+        -9,
+        91,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        107,
+        -38
+      ],
+      "to": [
+        -2,
+        107,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        107,
+        37
+      ],
+      "to": [
+        -2,
+        107,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        0,
+        107,
+        -38
+      ],
+      "to": [
+        2,
+        107,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        0,
+        107,
+        37
+      ],
+      "to": [
+        0,
+        107,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        -48
+      ],
+      "to": [
+        -10,
+        92,
+        -47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        -19
+      ],
+      "to": [
+        -10,
+        92,
+        -19
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        19
+      ],
+      "to": [
+        -10,
+        92,
+        19
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        42
+      ],
+      "to": [
+        -10,
+        92,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        47
+      ],
+      "to": [
+        -10,
+        92,
+        48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        91,
+        -48
+      ],
+      "to": [
+        -7,
+        92,
+        -47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        91,
+        43
+      ],
+      "to": [
+        -7,
+        92,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        91,
+        47
+      ],
+      "to": [
+        -7,
+        92,
+        48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        91,
+        -48
+      ],
+      "to": [
+        5,
+        92,
+        -47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        91,
+        43
+      ],
+      "to": [
+        5,
+        92,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        91,
+        47
+      ],
+      "to": [
+        5,
+        92,
+        48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        -48
+      ],
+      "to": [
+        8,
+        92,
+        -47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        -19
+      ],
+      "to": [
+        8,
+        92,
+        -19
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        19
+      ],
+      "to": [
+        8,
+        92,
+        19
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        42
+      ],
+      "to": [
+        8,
+        92,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        47
+      ],
+      "to": [
+        8,
+        92,
+        48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        89,
+        -47
+      ],
+      "to": [
+        -6,
+        90,
+        -46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        89,
+        -44
+      ],
+      "to": [
+        -6,
+        90,
+        -44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        89,
+        44
+      ],
+      "to": [
+        -6,
+        90,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        89,
+        46
+      ],
+      "to": [
+        -6,
+        90,
+        47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        89,
+        -47
+      ],
+      "to": [
+        -3,
+        90,
+        -46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        89,
+        -44
+      ],
+      "to": [
+        -3,
+        90,
+        -44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        89,
+        44
+      ],
+      "to": [
+        -3,
+        90,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        89,
+        46
+      ],
+      "to": [
+        -3,
+        90,
+        47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        89,
+        -47
+      ],
+      "to": [
+        1,
+        90,
+        -46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        89,
+        46
+      ],
+      "to": [
+        1,
+        90,
+        47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        89,
+        -47
+      ],
+      "to": [
+        4,
+        90,
+        -46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        89,
+        46
+      ],
+      "to": [
+        4,
+        90,
+        47
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        89,
+        -44
+      ],
+      "to": [
+        4,
+        90,
+        -44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        89,
+        44
+      ],
+      "to": [
+        4,
+        90,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        -25
+      ],
+      "to": [
+        -9,
+        97,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        24
+      ],
+      "to": [
+        -9,
+        97,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        -25
+      ],
+      "to": [
+        7,
+        97,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        24
+      ],
+      "to": [
+        7,
+        97,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        91,
+        -51
+      ],
+      "to": [
+        -8,
+        92,
+        -51
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        91,
+        51
+      ],
+      "to": [
+        -8,
+        92,
+        51
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        91,
+        -51
+      ],
+      "to": [
+        6,
+        92,
+        -51
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        91,
+        51
+      ],
+      "to": [
+        6,
+        92,
+        51
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -12,
+        96,
+        -25
+      ],
+      "to": [
+        -12,
+        97,
+        -25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -12,
+        96,
+        25
+      ],
+      "to": [
+        -12,
+        97,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        10,
+        96,
+        -25
+      ],
+      "to": [
+        10,
+        97,
+        -25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        10,
+        96,
+        25
+      ],
+      "to": [
+        10,
+        97,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        90,
+        -53
+      ],
+      "to": [
+        -4,
+        90,
+        -53
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        90,
+        36
+      ],
+      "to": [
+        -4,
+        90,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        90,
+        53
+      ],
+      "to": [
+        -4,
+        90,
+        53
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        90,
+        -53
+      ],
+      "to": [
+        2,
+        90,
+        -53
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        90,
+        53
+      ],
+      "to": [
+        2,
+        90,
+        53
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        92,
+        -52
+      ],
+      "to": [
+        -9,
+        92,
+        -52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        92,
+        -41
+      ],
+      "to": [
+        -9,
+        92,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        92,
+        41
+      ],
+      "to": [
+        -9,
+        92,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        92,
+        52
+      ],
+      "to": [
+        -9,
+        92,
+        52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        92,
+        -52
+      ],
+      "to": [
+        7,
+        92,
+        -52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        92,
+        -41
+      ],
+      "to": [
+        7,
+        92,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        92,
+        -25
+      ],
+      "to": [
+        7,
+        92,
+        -25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        92,
+        25
+      ],
+      "to": [
+        7,
+        92,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        92,
+        41
+      ],
+      "to": [
+        7,
+        92,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        92,
+        52
+      ],
+      "to": [
+        7,
+        92,
+        52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        92,
+        -41
+      ],
+      "to": [
+        -5,
+        92,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        92,
+        41
+      ],
+      "to": [
+        -5,
+        92,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        92,
+        -41
+      ],
+      "to": [
+        -3,
+        92,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        92,
+        41
+      ],
+      "to": [
+        -3,
+        92,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        92,
+        -41
+      ],
+      "to": [
+        -1,
+        92,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        92,
+        41
+      ],
+      "to": [
+        -1,
+        92,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        92,
+        -41
+      ],
+      "to": [
+        1,
+        92,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        92,
+        41
+      ],
+      "to": [
+        1,
+        92,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        92,
+        -41
+      ],
+      "to": [
+        3,
+        92,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        92,
+        41
+      ],
+      "to": [
+        3,
+        92,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        92,
+        -25
+      ],
+      "to": [
+        -9,
+        92,
+        -25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        92,
+        25
+      ],
+      "to": [
+        -9,
+        92,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        92,
+        -25
+      ],
+      "to": [
+        3,
+        92,
+        -25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        92,
+        25
+      ],
+      "to": [
+        3,
+        92,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        90,
+        -52
+      ],
+      "to": [
+        -5,
+        90,
+        -52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        90,
+        -50
+      ],
+      "to": [
+        -5,
+        90,
+        -50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        90,
+        50
+      ],
+      "to": [
+        -5,
+        90,
+        50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        90,
+        52
+      ],
+      "to": [
+        -5,
+        90,
+        52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        90,
+        -52
+      ],
+      "to": [
+        3,
+        90,
+        -52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        90,
+        -50
+      ],
+      "to": [
+        3,
+        90,
+        -50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        90,
+        50
+      ],
+      "to": [
+        3,
+        90,
+        50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        90,
+        52
+      ],
+      "to": [
+        3,
+        90,
+        52
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        87,
+        33
+      ],
+      "to": [
+        -4,
+        89,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        90,
+        34
+      ],
+      "to": [
+        -6,
+        97,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        89,
+        -23
+      ],
+      "to": [
+        -5,
+        91,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        89,
+        22
+      ],
+      "to": [
+        -5,
+        91,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        -23
+      ],
+      "to": [
+        7,
+        91,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        22
+      ],
+      "to": [
+        7,
+        91,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        93,
+        -35
+      ],
+      "to": [
+        6,
+        97,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        86,
+        -32
+      ],
+      "to": [
+        2,
+        86,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        86,
+        29
+      ],
+      "to": [
+        2,
+        86,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        84,
+        -30
+      ],
+      "to": [
+        5,
+        86,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        84,
+        30
+      ],
+      "to": [
+        5,
+        86,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        84,
+        -30
+      ],
+      "to": [
+        -6,
+        86,
+        -30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        84,
+        30
+      ],
+      "to": [
+        -6,
+        86,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        89,
+        -43
+      ],
+      "to": [
+        4,
+        90,
+        -43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        89,
+        43
+      ],
+      "to": [
+        4,
+        90,
+        43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        91,
+        -21
+      ],
+      "to": [
+        9,
+        91,
+        -21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        91,
+        21
+      ],
+      "to": [
+        9,
+        91,
+        21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        105,
+        30
+      ],
+      "to": [
+        3,
+        108,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        87,
+        31
+      ],
+      "to": [
+        5,
+        90,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        82,
+        -28
+      ],
+      "to": [
+        -6,
+        90,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        82,
+        28
+      ],
+      "to": [
+        -6,
+        90,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        82,
+        28
+      ],
+      "to": [
+        5,
+        90,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        86,
+        -39
+      ],
+      "to": [
+        3,
+        86,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        86,
+        38
+      ],
+      "to": [
+        3,
+        86,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        -38
+      ],
+      "to": [
+        3,
+        99,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        38
+      ],
+      "to": [
+        3,
+        99,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        91,
+        -41
+      ],
+      "to": [
+        7,
+        91,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        91,
+        41
+      ],
+      "to": [
+        7,
+        91,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        97,
+        -39
+      ],
+      "to": [
+        -7,
+        98,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        88,
+        -39
+      ],
+      "to": [
+        6,
+        88,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        88,
+        36
+      ],
+      "to": [
+        6,
+        88,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        97,
+        -39
+      ],
+      "to": [
+        6,
+        98,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        88,
+        -39
+      ],
+      "to": [
+        -8,
+        88,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        88,
+        36
+      ],
+      "to": [
+        -8,
+        88,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        97,
+        36
+      ],
+      "to": [
+        -8,
+        98,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        89,
+        -35
+      ],
+      "to": [
+        6,
+        89,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        104,
+        -29
+      ],
+      "to": [
+        3,
+        105,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        109,
+        -29
+      ],
+      "to": [
+        3,
+        109,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        87,
+        -32
+      ],
+      "to": [
+        -7,
+        90,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        87,
+        31
+      ],
+      "to": [
+        -7,
+        90,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        97,
+        36
+      ],
+      "to": [
+        6,
+        98,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        88,
+        -28
+      ],
+      "to": [
+        1,
+        88,
+        -26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        88,
+        26
+      ],
+      "to": [
+        1,
+        88,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        92,
+        42
+      ],
+      "to": [
+        5,
+        92,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        90,
+        -25
+      ],
+      "to": [
+        -11,
+        95,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        90,
+        24
+      ],
+      "to": [
+        -11,
+        95,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        9,
+        90,
+        24
+      ],
+      "to": [
+        9,
+        95,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        91,
+        34
+      ],
+      "to": [
+        -8,
+        91,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        93,
+        34
+      ],
+      "to": [
+        -8,
+        98,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        90,
+        -25
+      ],
+      "to": [
+        9,
+        95,
+        -25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        92,
+        -42
+      ],
+      "to": [
+        4,
+        92,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        91,
+        -40
+      ],
+      "to": [
+        -5,
+        91,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        91,
+        38
+      ],
+      "to": [
+        -5,
+        91,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        91,
+        -40
+      ],
+      "to": [
+        4,
+        91,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        91,
+        36
+      ],
+      "to": [
+        4,
+        91,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        87,
+        -40
+      ],
+      "to": [
+        -5,
+        87,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        87,
+        38
+      ],
+      "to": [
+        -5,
+        87,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        -40
+      ],
+      "to": [
+        -3,
+        98,
+        -39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        -31
+      ],
+      "to": [
+        -3,
+        98,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        29
+      ],
+      "to": [
+        -3,
+        98,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        98,
+        39
+      ],
+      "to": [
+        -3,
+        98,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        98,
+        -40
+      ],
+      "to": [
+        3,
+        98,
+        -39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        98,
+        -30
+      ],
+      "to": [
+        3,
+        98,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        98,
+        29
+      ],
+      "to": [
+        3,
+        98,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        98,
+        39
+      ],
+      "to": [
+        3,
+        98,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -12,
+        92,
+        36
+      ],
+      "to": [
+        -11,
+        92,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        10,
+        92,
+        -39
+      ],
+      "to": [
+        10,
+        92,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        10,
+        92,
+        36
+      ],
+      "to": [
+        10,
+        92,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -12,
+        92,
+        -39
+      ],
+      "to": [
+        -12,
+        92,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        87,
+        -39
+      ],
+      "to": [
+        -7,
+        90,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        89,
+        -51
+      ],
+      "to": [
+        -4,
+        90,
+        -48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        89,
+        48
+      ],
+      "to": [
+        -4,
+        90,
+        51
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        89,
+        -51
+      ],
+      "to": [
+        2,
+        90,
+        -48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        89,
+        48
+      ],
+      "to": [
+        2,
+        90,
+        51
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        87,
+        -39
+      ],
+      "to": [
+        5,
+        88,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        87,
+        36
+      ],
+      "to": [
+        5,
+        88,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        97,
+        -39
+      ],
+      "to": [
+        5,
+        97,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        92,
+        -32
+      ],
+      "to": [
+        9,
+        93,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        92,
+        31
+      ],
+      "to": [
+        9,
+        93,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        97,
+        -39
+      ],
+      "to": [
+        -5,
+        97,
+        -32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        97,
+        32
+      ],
+      "to": [
+        -5,
+        97,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        97,
+        -39
+      ],
+      "to": [
+        3,
+        97,
+        -32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        97,
+        32
+      ],
+      "to": [
+        3,
+        97,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        99,
+        -29
+      ],
+      "to": [
+        -6,
+        100,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        99,
+        28
+      ],
+      "to": [
+        -6,
+        100,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        82,
+        -29
+      ],
+      "to": [
+        5,
+        83,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        99,
+        -29
+      ],
+      "to": [
+        5,
+        100,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        99,
+        28
+      ],
+      "to": [
+        5,
+        100,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        105,
+        29
+      ],
+      "to": [
+        3,
+        105,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        91,
+        -46
+      ],
+      "to": [
+        -8,
+        92,
+        -45
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        91,
+        45
+      ],
+      "to": [
+        -8,
+        92,
+        46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        91,
+        -46
+      ],
+      "to": [
+        7,
+        92,
+        -45
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        91,
+        45
+      ],
+      "to": [
+        7,
+        92,
+        46
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        107,
+        30
+      ],
+      "to": [
+        -4,
+        108,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        90,
+        36
+      ],
+      "to": [
+        -5,
+        91,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        106,
+        37
+      ],
+      "to": [
+        2,
+        107,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        -41
+      ],
+      "to": [
+        -9,
+        98,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        35
+      ],
+      "to": [
+        -9,
+        98,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        40
+      ],
+      "to": [
+        -9,
+        98,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        -41
+      ],
+      "to": [
+        7,
+        98,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        -35
+      ],
+      "to": [
+        7,
+        98,
+        -35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        40
+      ],
+      "to": [
+        7,
+        98,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        97,
+        -37
+      ],
+      "to": [
+        -9,
+        98,
+        -35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        97,
+        -31
+      ],
+      "to": [
+        -9,
+        98,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        97,
+        29
+      ],
+      "to": [
+        -9,
+        98,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        97,
+        36
+      ],
+      "to": [
+        -9,
+        98,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        97,
+        -37
+      ],
+      "to": [
+        7,
+        98,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        97,
+        -31
+      ],
+      "to": [
+        7,
+        98,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        97,
+        29
+      ],
+      "to": [
+        7,
+        98,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        97,
+        35
+      ],
+      "to": [
+        7,
+        98,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        90,
+        -44
+      ],
+      "to": [
+        -8,
+        90,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        93,
+        -44
+      ],
+      "to": [
+        -8,
+        93,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        90,
+        -44
+      ],
+      "to": [
+        7,
+        90,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        93,
+        -44
+      ],
+      "to": [
+        7,
+        93,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        104,
+        -34
+      ],
+      "to": [
+        -4,
+        109,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        104,
+        -30
+      ],
+      "to": [
+        -4,
+        109,
+        -30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        104,
+        -34
+      ],
+      "to": [
+        2,
+        109,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        104,
+        -30
+      ],
+      "to": [
+        2,
+        109,
+        -30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        106,
+        -38
+      ],
+      "to": [
+        -3,
+        106,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        106,
+        37
+      ],
+      "to": [
+        -3,
+        106,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        106,
+        -38
+      ],
+      "to": [
+        3,
+        106,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        106,
+        37
+      ],
+      "to": [
+        3,
+        106,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        107,
+        29
+      ],
+      "to": [
+        2,
+        108,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        96,
+        -42
+      ],
+      "to": [
+        -7,
+        98,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        96,
+        42
+      ],
+      "to": [
+        -7,
+        98,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        96,
+        -42
+      ],
+      "to": [
+        6,
+        98,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        96,
+        42
+      ],
+      "to": [
+        6,
+        98,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        97,
+        -31
+      ],
+      "to": [
+        2,
+        99,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        97,
+        31
+      ],
+      "to": [
+        2,
+        99,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        106,
+        -29
+      ],
+      "to": [
+        -4,
+        108,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        106,
+        29
+      ],
+      "to": [
+        -4,
+        108,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        106,
+        -29
+      ],
+      "to": [
+        3,
+        108,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        90,
+        -25
+      ],
+      "to": [
+        -10,
+        91,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        90,
+        24
+      ],
+      "to": [
+        -10,
+        91,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        93,
+        -25
+      ],
+      "to": [
+        -10,
+        95,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        93,
+        24
+      ],
+      "to": [
+        -10,
+        95,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        93,
+        -22
+      ],
+      "to": [
+        -4,
+        95,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        93,
+        22
+      ],
+      "to": [
+        -4,
+        95,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        93,
+        -22
+      ],
+      "to": [
+        3,
+        95,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        93,
+        22
+      ],
+      "to": [
+        3,
+        95,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        -20
+      ],
+      "to": [
+        -8,
+        92,
+        -20
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        20
+      ],
+      "to": [
+        -8,
+        92,
+        20
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        91,
+        -20
+      ],
+      "to": [
+        8,
+        92,
+        -20
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        91,
+        20
+      ],
+      "to": [
+        8,
+        92,
+        20
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        86,
+        -37
+      ],
+      "to": [
+        -3,
+        90,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        86,
+        -33
+      ],
+      "to": [
+        -3,
+        90,
+        -33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        86,
+        33
+      ],
+      "to": [
+        -3,
+        90,
+        33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        86,
+        37
+      ],
+      "to": [
+        -3,
+        90,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        86,
+        -37
+      ],
+      "to": [
+        1,
+        90,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        86,
+        -33
+      ],
+      "to": [
+        1,
+        90,
+        -33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        86,
+        33
+      ],
+      "to": [
+        1,
+        90,
+        33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        86,
+        37
+      ],
+      "to": [
+        1,
+        90,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        92,
+        -32
+      ],
+      "to": [
+        -10,
+        92,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        92,
+        31
+      ],
+      "to": [
+        -10,
+        92,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        90,
+        -39
+      ],
+      "to": [
+        -10,
+        90,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        90,
+        -39
+      ],
+      "to": [
+        8,
+        90,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        90,
+        36
+      ],
+      "to": [
+        8,
+        90,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        96,
+        -41
+      ],
+      "to": [
+        -4,
+        96,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        96,
+        40
+      ],
+      "to": [
+        -4,
+        96,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        96,
+        -41
+      ],
+      "to": [
+        3,
+        96,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        96,
+        40
+      ],
+      "to": [
+        3,
+        96,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        99,
+        -41
+      ],
+      "to": [
+        -7,
+        99,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        99,
+        40
+      ],
+      "to": [
+        -7,
+        99,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        99,
+        -41
+      ],
+      "to": [
+        6,
+        99,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        99,
+        40
+      ],
+      "to": [
+        6,
+        99,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        103,
+        -38
+      ],
+      "to": [
+        -6,
+        103,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        103,
+        37
+      ],
+      "to": [
+        -6,
+        103,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        103,
+        -38
+      ],
+      "to": [
+        5,
+        103,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        103,
+        37
+      ],
+      "to": [
+        5,
+        103,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        108,
+        29
+      ],
+      "to": [
+        -5,
+        108,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        108,
+        34
+      ],
+      "to": [
+        -5,
+        108,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        108,
+        29
+      ],
+      "to": [
+        3,
+        108,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        108,
+        34
+      ],
+      "to": [
+        2,
+        108,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        91,
+        -50
+      ],
+      "to": [
+        -9,
+        92,
+        -49
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        91,
+        49
+      ],
+      "to": [
+        -9,
+        92,
+        50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        92,
+        -50
+      ],
+      "to": [
+        -8,
+        92,
+        -49
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        92,
+        35
+      ],
+      "to": [
+        -8,
+        92,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        92,
+        49
+      ],
+      "to": [
+        -8,
+        92,
+        50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        92,
+        -50
+      ],
+      "to": [
+        7,
+        92,
+        -49
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        92,
+        49
+      ],
+      "to": [
+        7,
+        92,
+        50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        88,
+        -43
+      ],
+      "to": [
+        -2,
+        88,
+        -43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        88,
+        43
+      ],
+      "to": [
+        -2,
+        88,
+        43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        0,
+        88,
+        -43
+      ],
+      "to": [
+        3,
+        88,
+        -43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        0,
+        88,
+        43
+      ],
+      "to": [
+        3,
+        88,
+        43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        89,
+        -41
+      ],
+      "to": [
+        -8,
+        90,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        89,
+        40
+      ],
+      "to": [
+        -8,
+        90,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        100,
+        -41
+      ],
+      "to": [
+        -8,
+        100,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        100,
+        40
+      ],
+      "to": [
+        -8,
+        100,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        89,
+        -41
+      ],
+      "to": [
+        6,
+        90,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        89,
+        40
+      ],
+      "to": [
+        6,
+        90,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        100,
+        -41
+      ],
+      "to": [
+        6,
+        100,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        100,
+        40
+      ],
+      "to": [
+        6,
+        100,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        84,
+        -28
+      ],
+      "to": [
+        -5,
+        87,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        84,
+        -27
+      ],
+      "to": [
+        -6,
+        87,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        84,
+        27
+      ],
+      "to": [
+        -6,
+        87,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        89,
+        -27
+      ],
+      "to": [
+        -6,
+        89,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        89,
+        27
+      ],
+      "to": [
+        -6,
+        89,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        91,
+        -27
+      ],
+      "to": [
+        -6,
+        91,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        91,
+        27
+      ],
+      "to": [
+        -6,
+        91,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        97,
+        -27
+      ],
+      "to": [
+        -6,
+        98,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        97,
+        27
+      ],
+      "to": [
+        -6,
+        98,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        84,
+        27
+      ],
+      "to": [
+        5,
+        87,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        89,
+        -27
+      ],
+      "to": [
+        5,
+        89,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        89,
+        27
+      ],
+      "to": [
+        5,
+        89,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        91,
+        -27
+      ],
+      "to": [
+        5,
+        91,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        91,
+        27
+      ],
+      "to": [
+        5,
+        91,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        97,
+        -27
+      ],
+      "to": [
+        5,
+        98,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        97,
+        27
+      ],
+      "to": [
+        5,
+        98,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        87,
+        -27
+      ],
+      "to": [
+        5,
+        87,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        -45
+      ],
+      "to": [
+        -4,
+        90,
+        -44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        -21
+      ],
+      "to": [
+        -4,
+        90,
+        -21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        21
+      ],
+      "to": [
+        -4,
+        90,
+        21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        44
+      ],
+      "to": [
+        -4,
+        90,
+        45
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        89,
+        -45
+      ],
+      "to": [
+        3,
+        90,
+        -45
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        89,
+        -21
+      ],
+      "to": [
+        3,
+        90,
+        -21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        89,
+        21
+      ],
+      "to": [
+        3,
+        90,
+        21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        89,
+        45
+      ],
+      "to": [
+        3,
+        90,
+        45
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        108,
+        35
+      ],
+      "to": [
+        -2,
+        108,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        108,
+        35
+      ],
+      "to": [
+        3,
+        108,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        100,
+        -40
+      ],
+      "to": [
+        -1,
+        100,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        100,
+        38
+      ],
+      "to": [
+        -1,
+        100,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        99,
+        -34
+      ],
+      "to": [
+        -6,
+        99,
+        -32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        99,
+        32
+      ],
+      "to": [
+        -6,
+        99,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        99,
+        -34
+      ],
+      "to": [
+        4,
+        99,
+        -32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        99,
+        32
+      ],
+      "to": [
+        4,
+        99,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        97,
+        -22
+      ],
+      "to": [
+        -6,
+        97,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        97,
+        22
+      ],
+      "to": [
+        -6,
+        97,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        97,
+        -22
+      ],
+      "to": [
+        6,
+        97,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        97,
+        22
+      ],
+      "to": [
+        6,
+        97,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        105,
+        35
+      ],
+      "to": [
+        3,
+        106,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        91,
+        -50
+      ],
+      "to": [
+        7,
+        91,
+        -49
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        91,
+        49
+      ],
+      "to": [
+        7,
+        91,
+        50
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        96,
+        -23
+      ],
+      "to": [
+        -10,
+        96,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        96,
+        23
+      ],
+      "to": [
+        -10,
+        96,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        96,
+        -23
+      ],
+      "to": [
+        -4,
+        96,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        96,
+        23
+      ],
+      "to": [
+        -4,
+        96,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        96,
+        -23
+      ],
+      "to": [
+        2,
+        96,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        96,
+        23
+      ],
+      "to": [
+        2,
+        96,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        96,
+        -23
+      ],
+      "to": [
+        8,
+        96,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        96,
+        23
+      ],
+      "to": [
+        8,
+        96,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        92,
+        -23
+      ],
+      "to": [
+        -11,
+        92,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        92,
+        -21
+      ],
+      "to": [
+        -11,
+        92,
+        -21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        92,
+        21
+      ],
+      "to": [
+        -11,
+        92,
+        21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        92,
+        23
+      ],
+      "to": [
+        -11,
+        92,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        9,
+        92,
+        -24
+      ],
+      "to": [
+        9,
+        92,
+        -23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        9,
+        92,
+        -21
+      ],
+      "to": [
+        9,
+        92,
+        -21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        9,
+        92,
+        21
+      ],
+      "to": [
+        9,
+        92,
+        21
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        9,
+        92,
+        23
+      ],
+      "to": [
+        9,
+        92,
+        23
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        87,
+        -28
+      ],
+      "to": [
+        6,
+        87,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        85,
+        -37
+      ],
+      "to": [
+        -4,
+        86,
+        -33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        85,
+        33
+      ],
+      "to": [
+        -4,
+        86,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        85,
+        -37
+      ],
+      "to": [
+        2,
+        86,
+        -33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        85,
+        33
+      ],
+      "to": [
+        2,
+        86,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        87,
+        28
+      ],
+      "to": [
+        3,
+        87,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        89,
+        36
+      ],
+      "to": [
+        -8,
+        89,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        90,
+        -35
+      ],
+      "to": [
+        5,
+        90,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        89,
+        28
+      ],
+      "to": [
+        6,
+        89,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        91,
+        -35
+      ],
+      "to": [
+        5,
+        92,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        86,
+        -37
+      ],
+      "to": [
+        -5,
+        86,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        86,
+        31
+      ],
+      "to": [
+        -5,
+        86,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        86,
+        -37
+      ],
+      "to": [
+        3,
+        86,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        86,
+        31
+      ],
+      "to": [
+        3,
+        86,
+        37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        87,
+        38
+      ],
+      "to": [
+        -7,
+        89,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        87,
+        -40
+      ],
+      "to": [
+        4,
+        87,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        87,
+        38
+      ],
+      "to": [
+        4,
+        87,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        84,
+        -29
+      ],
+      "to": [
+        -5,
+        86,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        84,
+        28
+      ],
+      "to": [
+        -5,
+        86,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        84,
+        -29
+      ],
+      "to": [
+        3,
+        86,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        84,
+        28
+      ],
+      "to": [
+        3,
+        86,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        84,
+        -29
+      ],
+      "to": [
+        6,
+        86,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        -28
+      ],
+      "to": [
+        -5,
+        91,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        27
+      ],
+      "to": [
+        -5,
+        91,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        -28
+      ],
+      "to": [
+        3,
+        91,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        27
+      ],
+      "to": [
+        3,
+        91,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        91,
+        -44
+      ],
+      "to": [
+        -4,
+        91,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        91,
+        42
+      ],
+      "to": [
+        -4,
+        91,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        91,
+        -44
+      ],
+      "to": [
+        3,
+        91,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        91,
+        42
+      ],
+      "to": [
+        3,
+        91,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        90,
+        25
+      ],
+      "to": [
+        8,
+        95,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        90,
+        -24
+      ],
+      "to": [
+        9,
+        91,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        93,
+        -24
+      ],
+      "to": [
+        9,
+        95,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        90,
+        33
+      ],
+      "to": [
+        -4,
+        90,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        97,
+        -30
+      ],
+      "to": [
+        1,
+        97,
+        -30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        97,
+        30
+      ],
+      "to": [
+        1,
+        97,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -11,
+        91,
+        36
+      ],
+      "to": [
+        -11,
+        91,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        98,
+        -39
+      ],
+      "to": [
+        -6,
+        98,
+        -36
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        87,
+        -32
+      ],
+      "to": [
+        6,
+        88,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        87,
+        31
+      ],
+      "to": [
+        6,
+        88,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        90,
+        -32
+      ],
+      "to": [
+        6,
+        90,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        90,
+        31
+      ],
+      "to": [
+        6,
+        90,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        97,
+        36
+      ],
+      "to": [
+        -7,
+        97,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        -49
+      ],
+      "to": [
+        -5,
+        90,
+        -48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        48
+      ],
+      "to": [
+        -5,
+        90,
+        49
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        -49
+      ],
+      "to": [
+        3,
+        90,
+        -48
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        48
+      ],
+      "to": [
+        3,
+        90,
+        49
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        89,
+        -35
+      ],
+      "to": [
+        -8,
+        89,
+        -33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        89,
+        -30
+      ],
+      "to": [
+        -8,
+        89,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        89,
+        28
+      ],
+      "to": [
+        -8,
+        89,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        89,
+        33
+      ],
+      "to": [
+        -8,
+        89,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        96,
+        -29
+      ],
+      "to": [
+        0,
+        96,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        96,
+        29
+      ],
+      "to": [
+        0,
+        96,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        90,
+        24
+      ],
+      "to": [
+        8,
+        91,
+        24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        93,
+        24
+      ],
+      "to": [
+        8,
+        95,
+        24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        99,
+        -31
+      ],
+      "to": [
+        -3,
+        99,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        99,
+        31
+      ],
+      "to": [
+        -3,
+        99,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        105,
+        34
+      ],
+      "to": [
+        2,
+        107,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        107,
+        32
+      ],
+      "to": [
+        -5,
+        107,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        108,
+        32
+      ],
+      "to": [
+        -4,
+        108,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        98,
+        -34
+      ],
+      "to": [
+        6,
+        98,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        -32
+      ],
+      "to": [
+        -10,
+        91,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -10,
+        91,
+        31
+      ],
+      "to": [
+        -10,
+        91,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        -32
+      ],
+      "to": [
+        8,
+        91,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        8,
+        91,
+        31
+      ],
+      "to": [
+        8,
+        91,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        -35
+      ],
+      "to": [
+        -9,
+        96,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        -28
+      ],
+      "to": [
+        -9,
+        96,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        28
+      ],
+      "to": [
+        -9,
+        96,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -9,
+        96,
+        34
+      ],
+      "to": [
+        -9,
+        96,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        -34
+      ],
+      "to": [
+        7,
+        96,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        -28
+      ],
+      "to": [
+        7,
+        96,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        28
+      ],
+      "to": [
+        7,
+        96,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        7,
+        96,
+        34
+      ],
+      "to": [
+        7,
+        96,
+        35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        91,
+        -43
+      ],
+      "to": [
+        -1,
+        91,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        91,
+        -40
+      ],
+      "to": [
+        -1,
+        91,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        91,
+        40
+      ],
+      "to": [
+        -1,
+        91,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -1,
+        91,
+        42
+      ],
+      "to": [
+        -1,
+        91,
+        43
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        91,
+        -40
+      ],
+      "to": [
+        -7,
+        91,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        91,
+        40
+      ],
+      "to": [
+        -7,
+        91,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        91,
+        -40
+      ],
+      "to": [
+        -3,
+        91,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        91,
+        40
+      ],
+      "to": [
+        -3,
+        91,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        91,
+        -40
+      ],
+      "to": [
+        1,
+        91,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        91,
+        40
+      ],
+      "to": [
+        1,
+        91,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        91,
+        -40
+      ],
+      "to": [
+        6,
+        91,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        91,
+        40
+      ],
+      "to": [
+        6,
+        91,
+        40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        92,
+        -26
+      ],
+      "to": [
+        -4,
+        92,
+        -26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        92,
+        -26
+      ],
+      "to": [
+        3,
+        92,
+        -26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        92,
+        26
+      ],
+      "to": [
+        3,
+        92,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        92,
+        26
+      ],
+      "to": [
+        -4,
+        92,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        95,
+        -41
+      ],
+      "to": [
+        -5,
+        95,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        95,
+        40
+      ],
+      "to": [
+        -5,
+        95,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        95,
+        -41
+      ],
+      "to": [
+        3,
+        95,
+        -40
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        95,
+        40
+      ],
+      "to": [
+        3,
+        95,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        96,
+        -27
+      ],
+      "to": [
+        -7,
+        96,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        96,
+        27
+      ],
+      "to": [
+        -7,
+        96,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        96,
+        -27
+      ],
+      "to": [
+        6,
+        96,
+        -27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        96,
+        27
+      ],
+      "to": [
+        6,
+        96,
+        27
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        104,
+        -38
+      ],
+      "to": [
+        -7,
+        104,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        104,
+        37
+      ],
+      "to": [
+        -7,
+        104,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        104,
+        -38
+      ],
+      "to": [
+        5,
+        104,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        104,
+        37
+      ],
+      "to": [
+        5,
+        104,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        105,
+        30
+      ],
+      "to": [
+        -4,
+        106,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        105,
+        34
+      ],
+      "to": [
+        -4,
+        106,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        105,
+        30
+      ],
+      "to": [
+        2,
+        106,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        108,
+        -38
+      ],
+      "to": [
+        -3,
+        108,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        108,
+        37
+      ],
+      "to": [
+        -3,
+        108,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        108,
+        -38
+      ],
+      "to": [
+        1,
+        108,
+        -37
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        108,
+        37
+      ],
+      "to": [
+        1,
+        108,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        97,
+        -31
+      ],
+      "to": [
+        -3,
+        97,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        97,
+        -24
+      ],
+      "to": [
+        -7,
+        97,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -8,
+        97,
+        24
+      ],
+      "to": [
+        -7,
+        97,
+        24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        97,
+        -24
+      ],
+      "to": [
+        6,
+        97,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        97,
+        24
+      ],
+      "to": [
+        6,
+        97,
+        24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        91,
+        26
+      ],
+      "to": [
+        -5,
+        92,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        98,
+        34
+      ],
+      "to": [
+        -6,
+        98,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        98,
+        39
+      ],
+      "to": [
+        -6,
+        98,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        89,
+        -42
+      ],
+      "to": [
+        -7,
+        89,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        89,
+        42
+      ],
+      "to": [
+        -7,
+        89,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        89,
+        -42
+      ],
+      "to": [
+        5,
+        89,
+        -42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        89,
+        42
+      ],
+      "to": [
+        5,
+        89,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        91,
+        42
+      ],
+      "to": [
+        -7,
+        91,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        91,
+        42
+      ],
+      "to": [
+        5,
+        91,
+        42
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        96,
+        -22
+      ],
+      "to": [
+        -6,
+        96,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        96,
+        22
+      ],
+      "to": [
+        -6,
+        96,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        96,
+        -22
+      ],
+      "to": [
+        4,
+        96,
+        -22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        96,
+        22
+      ],
+      "to": [
+        4,
+        96,
+        22
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        86,
+        -32
+      ],
+      "to": [
+        -6,
+        86,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        86,
+        31
+      ],
+      "to": [
+        -6,
+        86,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        86,
+        -32
+      ],
+      "to": [
+        5,
+        86,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        86,
+        31
+      ],
+      "to": [
+        5,
+        86,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        98,
+        36
+      ],
+      "to": [
+        4,
+        98,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        -26
+      ],
+      "to": [
+        -5,
+        89,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        89,
+        24
+      ],
+      "to": [
+        -5,
+        89,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        91,
+        -26
+      ],
+      "to": [
+        -5,
+        91,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        91,
+        24
+      ],
+      "to": [
+        -5,
+        91,
+        25
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        -26
+      ],
+      "to": [
+        3,
+        89,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        89,
+        24
+      ],
+      "to": [
+        3,
+        89,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        91,
+        -26
+      ],
+      "to": [
+        3,
+        91,
+        -24
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        91,
+        24
+      ],
+      "to": [
+        3,
+        91,
+        26
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        88,
+        -28
+      ],
+      "to": [
+        4,
+        90,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        87,
+        -30
+      ],
+      "to": [
+        -7,
+        87,
+        -30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        87,
+        30
+      ],
+      "to": [
+        -7,
+        87,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        89,
+        -30
+      ],
+      "to": [
+        -7,
+        90,
+        -30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        89,
+        30
+      ],
+      "to": [
+        -7,
+        90,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        87,
+        -30
+      ],
+      "to": [
+        5,
+        87,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        87,
+        30
+      ],
+      "to": [
+        5,
+        87,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        89,
+        30
+      ],
+      "to": [
+        5,
+        90,
+        30
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        88,
+        -44
+      ],
+      "to": [
+        -4,
+        88,
+        -44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -5,
+        88,
+        44
+      ],
+      "to": [
+        -4,
+        88,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        88,
+        -44
+      ],
+      "to": [
+        3,
+        88,
+        -44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        88,
+        44
+      ],
+      "to": [
+        3,
+        88,
+        44
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        85,
+        -39
+      ],
+      "to": [
+        -4,
+        85,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        85,
+        38
+      ],
+      "to": [
+        -4,
+        85,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        85,
+        -39
+      ],
+      "to": [
+        2,
+        85,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        85,
+        38
+      ],
+      "to": [
+        2,
+        85,
+        39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        97,
+        -32
+      ],
+      "to": [
+        -4,
+        97,
+        -32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        97,
+        31
+      ],
+      "to": [
+        -4,
+        97,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        97,
+        -32
+      ],
+      "to": [
+        2,
+        97,
+        -32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        97,
+        32
+      ],
+      "to": [
+        2,
+        97,
+        32
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        81,
+        -29
+      ],
+      "to": [
+        5,
+        81,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        5,
+        88,
+        -29
+      ],
+      "to": [
+        5,
+        88,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        91,
+        -35
+      ],
+      "to": [
+        6,
+        91,
+        -34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -7,
+        90,
+        33
+      ],
+      "to": [
+        -6,
+        90,
+        33
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        98,
+        -39
+      ],
+      "to": [
+        5,
+        98,
+        -39
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        98,
+        -31
+      ],
+      "to": [
+        3,
+        99,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        3,
+        98,
+        31
+      ],
+      "to": [
+        3,
+        99,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        106,
+        29
+      ],
+      "to": [
+        3,
+        106,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        86,
+        -29
+      ],
+      "to": [
+        -6,
+        86,
+        -29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        86,
+        29
+      ],
+      "to": [
+        -6,
+        86,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        86,
+        29
+      ],
+      "to": [
+        4,
+        86,
+        29
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        87,
+        -41
+      ],
+      "to": [
+        -6,
+        87,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -6,
+        87,
+        41
+      ],
+      "to": [
+        -6,
+        87,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        87,
+        -41
+      ],
+      "to": [
+        4,
+        87,
+        -41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        4,
+        87,
+        41
+      ],
+      "to": [
+        4,
+        87,
+        41
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        88,
+        -28
+      ],
+      "to": [
+        -4,
+        88,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -4,
+        88,
+        28
+      ],
+      "to": [
+        -4,
+        88,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        88,
+        -28
+      ],
+      "to": [
+        2,
+        88,
+        -28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        2,
+        88,
+        28
+      ],
+      "to": [
+        2,
+        88,
+        28
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        100,
+        -31
+      ],
+      "to": [
+        -3,
+        100,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        100,
+        31
+      ],
+      "to": [
+        -3,
+        100,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        100,
+        -31
+      ],
+      "to": [
+        1,
+        100,
+        -31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        100,
+        31
+      ],
+      "to": [
+        1,
+        100,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -3,
+        97,
+        31
+      ],
+      "to": [
+        -3,
+        97,
+        31
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        100,
+        -38
+      ],
+      "to": [
+        -2,
+        100,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        -2,
+        100,
+        38
+      ],
+      "to": [
+        -2,
+        100,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        0,
+        100,
+        -38
+      ],
+      "to": [
+        0,
+        100,
+        -38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        0,
+        100,
+        38
+      ],
+      "to": [
+        0,
+        100,
+        38
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        92,
+        -35
+      ],
+      "to": [
+        6,
+        92,
+        -35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        98,
+        -35
+      ],
+      "to": [
+        6,
+        98,
+        -35
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        1,
+        107,
+        34
+      ],
+      "to": [
+        1,
+        107,
+        34
+      ],
+      "block": "minecraft:stone"
+    },
+    {
+      "from": [
+        6,
+        87,
+        -29
+      ],
+      "to": [
+        6,
+        87,
+        -29
+      ],
+      "block": "minecraft:stone"
+    }
+  ],
+  "bridge_layout": {
+    "spawns": [
+      {
+        "position": [
+          -0.5,
+          101,
+          -31.5
+        ],
+        "yaw": 0
+      },
+      {
+        "position": [
+          -0.5,
+          101,
+          32.5
+        ],
+        "yaw": 180
+      }
+    ],
+    "goals": [
+      {
+        "min": [
+          -3,
+          88,
+          -36
+        ],
+        "max": [
+          2,
+          89,
+          -33
+        ]
+      },
+      {
+        "min": [
+          -3,
+          88,
+          34
+        ],
+        "max": [
+          2,
+          89,
+          37
+        ]
+      }
+    ],
+    "void_y": 80,
+    "building": {
+      "zones": [
+        {
+          "min": [
+            -9,
+            85,
+            -19
+          ],
+          "max": [
+            9,
+            110,
+            20
+          ]
+        }
+      ]
+    }
+  }
+}

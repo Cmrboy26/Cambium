@@ -45,16 +45,18 @@ Paths are relative to the environment. Weights default to 1 and must be finite
 and nonnegative, with a positive finite total. Each world independently draws an
 arena when its stage starts and retains it across episode resets. Weights describe
 expected world proportions, not exact quotas or proportions of completed episodes.
-Weighted arenas currently work for host-staged duels only; Bridge and CUDA-resident
-collection still require one arena.
+Weighted arenas work for host-staged duels and Bridge. CUDA-resident Bridge also
+supports weighted arenas; CUDA-resident duels still require one arena.
 
 An arena may provide `bridge_layout` defaults: `spawns` (two player objects with
 `position`, `yaw` and/or `pitch`), `goals`, `void_y`, `building.zones`, and
 `terrain_generation.bridge`. The environment still owns kits, match and reward
 rules, interaction ranges and generation patterns. Environment Bridge fields and
 player settings override these defaults; omit coordinate overrides to use the map's
-coordinates. The merged configuration is validated against the arena. Multiple
-Bridge arenas are not supported yet.
+coordinates. Each arena's merged configuration is validated against its own
+scene, sampled equipment and fixed-lane opponents. Single-arena resolved plans
+retain the original scenario-level `bridge` field; weighted Bridge plans also
+carry each arena's resolved configuration in that arena's `bridge` field.
 
 Concrete arenas allow dimensions 1..128, at most 262144 cells and 256 ordered
 fills. The compiler, native scene loader and live/replay adapter independently
@@ -68,16 +70,19 @@ accounting, limitations and live-world requirements.
 The experimental [static Bridge environment](../simulator/setups/environments/bridge/static-lane.json)
 adds a `bridge` configuration to environment version 2. Its resolved scenario
 keeps Bridge rules outside the native concrete scene. Host-staged research
-supports one arena per stage, fixed or sampled spawns and loadouts, scalar observations and
+supports weighted arenas per stage, fixed or sampled spawns and loadouts, scalar observations and
 an optional local voxel/match-state model, stationary or fixed-lane scripted
 opponents and self-play, with explicit score/win/loss task rewards. Fixed-scenario
 evaluation and website replay are supported. Stages and evaluations may use
 different fixed arenas and Bridge rules. Generic combat/shaping weights in
 `task.rewards` may be replaced using `task_override.rewards` in stages and
-evaluations; `won_duel` and `win_speed` are not Bridge rewards. Host-staged
+evaluations; `won_duel` is not a Bridge reward. Host-staged
 Bridge supports spawn and equipment sampling; CUDA-resident Bridge requires fixed
 spawns and equipment and a supported structured observation descriptor.
-`task_override.max_ticks`, Fabric replay and live serving are not supported. See the
+Resident weighted batches preserve logical world order for observations, actions,
+evaluation tickets and checkpoint reset counters. Replays record the selected
+arena and its resolved Bridge configuration. `task_override.max_ticks`, Fabric
+replay and live serving are not supported. See the
 [Bridge training reference](../simulator/training/AGENTS.md#experimental-bridge-batches).
 
 In the [example environment](../simulator/setups/environments/example/sword-duel.json),

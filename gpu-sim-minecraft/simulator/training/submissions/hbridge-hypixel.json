@@ -1,0 +1,13 @@
+{
+  "format": "minecraft_sim_submission_options",
+  "legacy_hidden_dim": 128,
+  "model": {
+    "format": "minecraft_sim_model",
+    "model_version": 1,
+    "name": "bridge_voxel",
+    "options": {},
+    "version": 1
+  },
+  "trainer": null,
+  "version": 1
+}

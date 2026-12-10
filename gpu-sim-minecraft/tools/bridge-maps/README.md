@@ -37,6 +37,28 @@ python tools/bridge-maps/smoke_compiler.py tools/bridge-maps/out/bridge-twilight
 `--arena-name` overrides the default `bridge-<slug>`. `--source-path`
 overrides the sidecar source path.
 
+`--exclude-block-in-box ID MIN_X MIN_Y MIN_Z MAX_X MAX_Y MAX_Z` excludes a
+legacy block ID from an inclusive box in source-map coordinates. Repeat it
+for multiple materials or boxes. The sidecar retains the original blocks and
+records the exclusions.
+
+For Aquatica, the supplied cage coordinates can be applied before
+rotation using the following exclusions. IDs 95 and 166 remove the cage glass
+and barriers while preserving the surrounding base. End portals are excluded
+by default so Bridge scoring regions can occupy their space.
+
+```sh
+python tools/bridge-maps/mca2arena.py Aquatica --region tools/bridge-maps/cache/Aquatica/region \
+  --out tools/bridge-maps/out/aquatica-cageless \
+  --exclude-block-in-box 95 26 100 -4 32 105 4 \
+  --exclude-block-in-box 166 26 100 -4 32 105 4 \
+  --exclude-block-in-box 95 -32 100 -4 -26 105 4 \
+  --exclude-block-in-box 166 -32 100 -4 -26 105 4
+```
+
+The converter output is unrotated and has no Bridge layout. The curriculum's
+Aquatica arena additionally rotates the geometry and supplies spawns and goals.
+
 Dependencies: `pip install numpy nbtlib`.
 
 ## Output
@@ -52,9 +74,9 @@ Dependencies: `pip install numpy nbtlib`.
   reconstructs the solid mask exactly and the tool aborts if reconstruction
   differs or the fill count exceeds the cap.
 - Per-axis arena size must be 1..128 and the cell count at most 262,144.
-- Geometry is stone/air only. Two non-solid blocks are excluded from the
-  stone mask but still recorded in the sidecar: tallgrass (31) and carpet
-  (171). Slabs, stairs, panes, fences and gates are approximated as full
+- Geometry is stone/air only. Non-solid tallgrass (31), end portals (119) and
+  carpet (171) are excluded from the stone mask but still recorded in the
+  sidecar. Slabs, stairs, panes, fences and gates are approximated as full
   cubes and flagged `approx: "full_cube"`.
 - Block names come from a best-effort `(id, meta)` table; unfamiliar pairs are
   emitted as `block <id>:<meta>` and reported as a warning. The raw values are

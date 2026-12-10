@@ -27,7 +27,7 @@ from simulator.training.legacy import SCHEMA as LEGACY_SCHEMA, SCHEMA_V2 as LEGA
 from simulator.training.plans import EpisodeSampler, advance_rule, plan_hash, reached, resolve_plan
 from simulator.training.policies import fixed_indices, policy_actions, resident_policy_actions
 from simulator.training.research import (BehaviorEvaluation, EpisodeMetrics, OpponentPool,
-                                         ResidentBehaviorEvaluation, ResidentBridgeEvaluation, ResidentCollector, ResidentOpponentPool, SampledWorlds, bridge_observation_inputs,
+                                         ResidentBehaviorEvaluation, ResidentBridgeEvaluation, ResidentCollector, ResidentGroupedBatches, ResidentOpponentPool, SampledWorlds, bridge_observation_inputs,
                                          _evaluate_bridge_resident, _evaluate_duel_resident, _resident_bridge_evaluation_loop, _resident_duel_evaluation_loop, collect, evaluate, export_replay,
                                          requires_new_worlds, research_metadata, resident_evaluation_unsupported, resident_unsupported)
 from simulator.training.serve import Policy
@@ -281,6 +281,68 @@ class BridgeResearchChecks(unittest.TestCase):
             held = mixed_row["evaluations"]["held"]
             self.assertEqual(held["backend"], "cuda-resident")
             self.assertEqual({entry["id"] for entry in held["opponents"]}, set(mixed["opponents"]))
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_weighted_resident_bridge_training_resume_and_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arena = json.loads((TEST_SETUPS / "arena.json").read_text())
+            goals = [{"min": [-6, 1, -1], "max": [-5, 3, 1]},
+                     {"min": [5, 1, -1], "max": [6, 3, 1]}]
+            arena["bridge_layout"] = {"goals": goals, "void_y": 0}
+            other = deepcopy(arena)
+            other["name"] = "other"
+            other["bridge_layout"]["goals"][0]["min"][0] += 0.25
+            for name, value in (("first.json", arena), ("other.json", other)):
+                (root / name).write_text(json.dumps(value))
+            environment = json.loads((TEST_SETUPS / "environment.json").read_text())
+            environment.pop("arena")
+            environment.pop("spawns")
+            environment.pop("equipment")
+            environment["arenas"] = [{"path": "first.json", "weight": 1}, {"path": "other.json", "weight": 1}]
+            environment["task"] = {"max_ticks": 3, "rewards": {}}
+            environment["bridge"] = {"mode": {"name": "bridge", "version": 1},
+                "match": {"goals_to_win": 2, "max_ticks": 3, "cage_ticks": 0,
+                          "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+            environment_path = root / "environment.json"
+            environment_path.write_text(json.dumps(environment))
+            plan = {"format": "minecraft_sim_training_plan", "version": 2, "name": "weighted", "seed": 42,
+                "policy": str(TEST_SETUPS / "policy.json"), "environment": str(environment_path),
+                "bridge_observation": bridge_observation_descriptor(3),
+                "learner": {"hidden_dim": 8, "epochs": 1, "minibatch_size": 4},
+                "opponents": {"target": {"type": "scripted", "controller": "stationary_target"}},
+                "mixtures": {"target": [{"id": "target", "weight": 1}]},
+                "stages": [{"name": "bridge", "opponents": "target", "advance": {"updates": 3},
+                            "evaluations": {"held": {"every_updates": 1, "episodes": 7, "worlds": 4, "seed": 9}}}]}
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps(plan))
+            output = root / "run"
+            common = ["--device", "cuda", "--rollout-backend", "cuda-resident", "--threads", "1",
+                      "--library", os.environ["MCSIM_TEST_CUDA_LIBRARY"], "--updates", "1",
+                      "--replay-every-updates", "1"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--plan", str(plan_path), "--output", str(output), "--envs", "8",
+                                       "--rollout-steps", "4", *common]), 0)
+                first = torch.load(output / "latest.pt", weights_only=True)
+                self.assertEqual(main(["--resume", str(output / "latest.pt"), *common]), 0)
+            final = torch.load(output / "latest.pt", weights_only=True)
+            assignments = final["research"]["sampler"]["arenas"]
+            self.assertEqual(set(assignments), {0, 1})
+            self.assertEqual(assignments[0], 1)
+            self.assertEqual(assignments, first["research"]["sampler"]["arenas"])
+            self.assertTrue(torch.all(final["research"]["resident_episodes"] > first["research"]["resident_episodes"]))
+            rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+            self.assertTrue(all(row["evaluations"]["held"]["backend"] == "cuda-resident" for row in rows))
+            self.assertTrue(all(row["evaluations"]["held"]["episodes"] == 7 for row in rows))
+            replays = sorted((output / "replays").glob("*.jsonl"))
+            self.assertEqual(len(replays), 2)
+            for replay in replays:
+                header = json.loads(replay.read_text().splitlines()[0])
+                self.assertEqual(header["training"]["opponent"]["arena_index"], assignments[0])
+                self.assertEqual(header["bridge"], final["research"]["plan"]["stages"][0]["scenario"]
+                                 ["arenas"][assignments[0]]["bridge"])
 
     def test_reward_only_stage_transition_and_resume(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1200,6 +1262,104 @@ register_model("external_bridge_test", 1, factory)
         self.addCleanup(worlds.close)
         worlds.configure(self.stage)
         return worlds
+
+    def test_weighted_bridge_worlds_use_arena_rules_and_logical_reset_counters(self):
+        first = self.scenario["arenas"][0]
+        first["bridge"] = deepcopy(self.scenario["bridge"])
+        second = deepcopy(first)
+        second["bridge"]["match"]["max_ticks"] = 1
+        self.scenario["arenas"].append(second)
+        worlds = self.worlds(count=8)
+        self.assertEqual(len(worlds.groups), 2)
+        actions = np.zeros((8, 2, 1), dtype=np.int64)
+        _, _, terminated, _ = worlds.step(actions)
+        np.testing.assert_array_equal(terminated, np.asarray(worlds.sampler.arenas) == 1)
+        before = worlds.bridge_reset_episodes()
+        worlds.reset(terminated)
+        after = worlds.bridge_reset_episodes()
+        self.assertEqual([after[index] - before[index] for index in range(8)], terminated.astype(int).tolist())
+        for ids, environment in worlds.groups:
+            self.assertEqual(environment.bridge, self.scenario["arenas"][worlds.sampler.arenas[int(ids[0])]]["bridge"])
+
+    def test_weighted_bridge_reward_semantics_include_unassigned_arenas(self):
+        from simulator.training.research import bridge_scenario_reward_semantics
+
+        first = self.scenario["arenas"][0]
+        first["environment"]["reward_weights"] = {}
+        first["bridge"] = deepcopy(self.scenario["bridge"])
+        second = deepcopy(first)
+        second["weight"] = 0
+        second["bridge"]["task_rewards"]["draw"] = 1
+        self.scenario["arenas"].append(second)
+        self.assertEqual(bridge_scenario_reward_semantics(self.scenario), "bridge_draw_win_speed_v1")
+
+    def test_weighted_bridge_sampled_players_use_their_assigned_arena(self):
+        first = self.scenario["arenas"][0]
+        first["bridge"] = deepcopy(self.scenario["bridge"])
+        second = deepcopy(first)
+        second["bridge"]["match"]["cage_ticks"] = 2
+        self.scenario["arenas"].append(second)
+        self.scenario["spawns"] = {"sample": "episode", "yaw": {"uniform": [-180, 180]}}
+        worlds = self.worlds(count=8)
+        self.assertEqual(set(worlds.sampler.arenas), {0, 1})
+        worlds.reset(np.ones(8, dtype=bool))
+        for world in range(8):
+            scene = worlds.episode_scenario(world)
+            self.assertEqual(scene["experimental_bridge"],
+                             self.scenario["arenas"][worlds.sampler.arenas[world]]["bridge"])
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CPU_LIBRARY")
+                         and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA, MCSIM_TEST_CPU_LIBRARY and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_weighted_resident_bridge_parity_reset_and_evaluation(self):
+        first = self.scenario["arenas"][0]
+        first["bridge"] = deepcopy(self.scenario["bridge"])
+        second = deepcopy(first)
+        second["bridge"]["match"]["max_ticks"] = 1
+        self.scenario["arenas"].append(second)
+        descriptor = bridge_observation_descriptor(3)
+        cpu = self.worlds(count=8, max_ticks=2)
+        cuda = SampledWorlds(self.scenario, self.contract, 8, "cuda", os.environ["MCSIM_TEST_CUDA_LIBRARY"], 2, 42)
+        self.addCleanup(cuda.close)
+        self.assertEqual(cpu.sampler.arenas, cuda.sampler.arenas)
+        self.assertEqual(len(cuda.groups), 2)
+        resident = ResidentGroupedBatches(cuda, descriptor, False, False)
+        observations = resident.observe_cuda_async()
+        actions = np.zeros((8, 2, 1), dtype=np.int32)
+        actions[::2, 0, 0] = 1
+        for _ in range(4):
+            expected_inputs = cpu.bridge_observations(cpu.observe(), descriptor)
+            for name in expected_inputs:
+                np.testing.assert_allclose(observations[name].cpu().numpy(), expected_inputs[name], atol=1e-5)
+            resident.actions.copy_(torch.as_tensor(actions, device="cuda"))
+            expected, rewards, terminated, truncated = cpu.step(actions)
+            final, outputs = resident.step_cuda_resident_async()
+            final_copy = {name: value.clone() for name, value in final.items()}
+            expected_final = cpu.bridge_observations(expected, descriptor)
+            for name in expected_final:
+                np.testing.assert_allclose(final_copy[name].cpu().numpy(), expected_final[name], atol=1e-5)
+            np.testing.assert_allclose(outputs["rewards"].cpu().numpy(), rewards, atol=1e-5)
+            np.testing.assert_array_equal(outputs["terminated"].cpu().numpy(), terminated)
+            np.testing.assert_array_equal(outputs["truncated"].cpu().numpy(), truncated)
+            done = terminated | truncated
+            resident.buffers["reset_mask"].copy_(torch.as_tensor(done, device="cuda"))
+            observations = resident.reset_cuda_resident_async()
+            cpu.reset(done)
+            for name in expected_final:
+                np.testing.assert_allclose(final_copy[name].cpu().numpy(), expected_final[name], atol=1e-5)
+            self.assertEqual(resident.cuda_reset_episodes().tolist(), cpu.bridge_reset_episodes())
+        saved = resident.cuda_reset_episodes()
+        resident.set_cuda_reset_episodes(saved)
+        self.assertTrue(torch.equal(resident.cuda_reset_episodes(), saved))
+
+        plan, suite, cpu_options = self.evaluation_inputs(episodes=11, worlds=8, max_ticks=2)
+        plan["bridge_observation"] = descriptor
+        suite["controls"] = {"fixed": {"movement": "neutral"}}
+        model = BridgeActorCritic(1, descriptor, 8, {"movement": 3})
+        cuda_options = SimpleNamespace(device="cuda", library=os.environ["MCSIM_TEST_CUDA_LIBRARY"], max_ticks=2)
+        expected = evaluate(model, plan, suite, cpu_options, torch.device("cpu"), {})
+        actual = _evaluate_bridge_resident(model.cuda(), plan, suite, cuda_options, None)
+        self.assertEqual(actual, expected)
 
     def pool(self, count):
         pool = OpponentPool(self.definitions, self.contract, count, "cpu", 42)
@@ -2457,6 +2617,13 @@ class ResidentOpponentChecks(unittest.TestCase):
                         {"position": [0, 1, -2], "yaw": 0, "loadout": {"selected": 0}},
                         {"position": [0, 1, 2], "yaw": 180, "loadout": {"selected": 0}}]}}]}
         _validate_bridge_opponents(contract, scenario, {"builder": definition})
+        later = deepcopy(scenario["arenas"][0])
+        later["bridge"] = deepcopy(scenario["bridge"])
+        later["environment"]["players"][0]["yaw"] = 90
+        scenario["arenas"].append(later)
+        with self.assertRaisesRegex(ValueError, "north/south spawns"):
+            _validate_bridge_opponents(contract, scenario, {"builder": definition})
+        scenario["arenas"].pop()
         scenario["bridge"]["kits"][1]["slots"][3] = "empty"
         with self.assertRaisesRegex(ValueError, "blocks in both"):
             _validate_bridge_opponents(contract, scenario, {"builder": definition})
@@ -2500,7 +2667,7 @@ class ResidentOpponentChecks(unittest.TestCase):
         self.assertIn("capabilities", resident_evaluation_unsupported(plan, suite, "cuda", {}))
         changed = deepcopy(suite)
         changed["scenario"]["arenas"].append({})
-        self.assertIn("multiple arenas", resident_evaluation_unsupported(plan, changed, "cuda", capabilities))
+        self.assertIsNone(resident_evaluation_unsupported(plan, changed, "cuda", capabilities))
         changed = deepcopy(suite)
         changed["opponents"] = [{"id": "walker", "weight": 1}]
         self.assertIn("walker", resident_evaluation_unsupported(plan, changed, "cuda", capabilities))

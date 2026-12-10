@@ -1624,6 +1624,61 @@ class CUDAResidentChecks(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
                          "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
+    def test_grouped_bridge_step_reset_on_nondefault_stream_has_no_host_transfers(self):
+        from copy import deepcopy
+        from simulator.training.contract import validate_contract
+        from simulator.training.research import ResidentGroupedBatches, SampledWorlds
+
+        scene = json.loads((ROOT / "simulator/tests/reset_environment.json").read_text())
+        bridge = {"mode": {"name": "bridge", "version": 1},
+                  "goals": [{"min": [0, 1, 2.4], "max": [1, 3, 2.9]},
+                            {"min": [0, 1, -1.1], "max": [1, 3, -0.8]}],
+                  "void_y": -2, "match": {"goals_to_win": 2, "max_ticks": 100, "cage_ticks": 0,
+                                           "persist_blocks_on_goal": True, "arrow_refill_ticks": 0},
+                  "task_rewards": {"score": 2, "win": 5, "loss": -3}}
+        contract = validate_contract({"format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3",
+                "ticks_per_action": 1, "observations": [{"feature": "relative.z"}],
+                "actions": [{"name": "movement", "values": ["neutral", "forward"]}]})
+        first = {"environment": scene, "weight": 1, "bridge": bridge}
+        second = deepcopy(first)
+        second["bridge"]["match"]["max_ticks"] = 1
+        scenario = {"arenas": [first, second], "bridge": bridge}
+        worlds = SampledWorlds(scenario, contract, 8, "cuda", os.environ["MCSIM_TEST_CUDA_LIBRARY"], 2, 42)
+        try:
+            self.assertEqual(len(worlds.groups), 2)
+            resident = ResidentGroupedBatches(worlds, bridge_observation_descriptor(3), False, False)
+            resident.observe_cuda_async()
+            resident.actions.zero_()
+            resident.buffers["reset_mask"].fill_(1)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                resident.step_cuda_resident_async()
+                resident.reset_cuda_resident_async()
+                stream.synchronize()
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                        torch.profiler.ProfilerActivity.CUDA]) as profiler:
+                    with torch.profiler.record_function("grouped_bridge_step_reset"):
+                        final, outputs = resident.step_cuda_resident_async()
+                        resident.reset_cuda_resident_async()
+                resident.wait_cuda_actions()
+            names = []
+            for event in profiler.events():
+                parent = event.cpu_parent
+                while parent is not None:
+                    if parent.name == "grouped_bridge_step_reset":
+                        names.append(event.name)
+                        break
+                    parent = parent.cpu_parent
+            self.assertGreaterEqual(names.count("cudaLaunchKernel"), 8)
+            self.assertFalse(any(name.startswith(("cudaDeviceSynchronize", "cudaStreamSynchronize",
+                                                  "cudaEventSynchronize", "cudaMemcpy")) for name in names), names)
+            self.assertTrue(torch.isfinite(final["scalar"]).all())
+        finally:
+            worlds.close()
+
+    @unittest.skipUnless(torch.cuda.is_available() and os.environ.get("MCSIM_TEST_CUDA_LIBRARY"),
+                         "CUDA and MCSIM_TEST_CUDA_LIBRARY are required")
     def test_resident_collector_matches_host_across_timeout_and_rollouts(self):
         from copy import deepcopy
         from backend.fast_rl_model import ActorCritic
