@@ -437,13 +437,26 @@ class ExperimentChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.resolve()
 
-    def test_weighted_bridge_arenas_remain_unsupported(self):
+    def test_weighted_bridge_arenas_resolve_and_validate_each_layout(self):
         self.bridge_setup()
+        self.arena["bridge_layout"] = {"goals": self.environment["bridge"].pop("goals"), "void_y": 0}
+        other = deepcopy(self.arena)
+        other["name"] = "other-arena"
+        other["bridge_layout"]["goals"][0]["min"][0] += 0.25
+        (self.arena_path.parent / "other.json").write_text(json.dumps(other), encoding="utf-8")
         self.environment.pop("arena")
         self.environment["arenas"] = [{"path": "../arenas/flat.json"},
-                                      {"path": "../arenas/flat.json"}]
+                                      {"path": "../arenas/other.json"}]
         self.write()
-        with self.assertRaisesRegex(ValueError, "Bridge requires one fixed arena"):
+        resolved = self.resolve()
+        arenas = resolved["scenario"]["arenas"]
+        self.assertNotEqual(arenas[0]["bridge"]["goals"], arenas[1]["bridge"]["goals"])
+        self.assertEqual(resolve_plan(resolved), resolved)
+        other["bridge_layout"]["goals"][0]["min"][0] = -100
+        self.environment["arenas"][1]["weight"] = 0
+        self.write()
+        (self.arena_path.parent / "other.json").write_text(json.dumps(other), encoding="utf-8")
+        with self.assertRaises(ValueError):
             self.resolve()
 
     def test_bridge_sampling_preparation_is_world_isolated_and_checkpointed(self):
@@ -544,6 +557,16 @@ class ExperimentChecks(unittest.TestCase):
             for player in sampler.players(world):
                 self.assertIn(player["loadout"]["weapons"][0], ("minecraft:iron_sword", "minecraft:diamond_sword"))
                 self.assertEqual(player["loadout"]["weapons"][1], "minecraft:bow")
+        weighted = deepcopy(scenario)
+        weighted["arenas"][0]["bridge"] = deepcopy(weighted["bridge"])
+        second = deepcopy(weighted["arenas"][0])
+        for index in range(2):
+            second["bridge"]["kits"][index]["slots"][:2] = ["bow", "sword"]
+            second["environment"]["players"][index]["loadout"]["weapons"][:2] = [
+                "minecraft:bow", "minecraft:iron_sword"]
+        weighted["arenas"].append(second)
+        with self.assertRaisesRegex(ValueError, "kit slot disagrees"):
+            BridgeEpisodeSampler(weighted, 1, 123)
         invalid = deepcopy(scenario)
         invalid["equipment"]["loadout"]["weapons"][0]["choices"].append({"value": "minecraft:iron_axe"})
         with self.assertRaisesRegex(ValueError, "kit slot disagrees"):
@@ -580,6 +603,15 @@ class ExperimentChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sampled spawn positions or yaw"):
             _validate_bridge_opponents(policy, scenario, {
                 "lane": {"type": "scripted", "controller": "bridge_fixed_lane"}})
+
+    def test_bridge_opponents_validate_every_arena(self):
+        self.bridge_setup()
+        resolved = self.resolve()
+        scenario = deepcopy(resolved["scenario"])
+        scenario["arenas"].append(deepcopy(scenario["arenas"][0]))
+        scenario["arenas"][1]["environment"]["players"][0]["loadout"]["selected"] = 1
+        with self.assertRaisesRegex(ValueError, "initial weapon slot 0"):
+            _validate_bridge_opponents(resolved["policy"], scenario, resolved["opponents"])
 
     def test_bridge_spawn_aabb_must_be_inside_all_bounds(self):
         from simulator.training.bridge import validate_bridge

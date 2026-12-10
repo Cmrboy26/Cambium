@@ -304,6 +304,12 @@ def _resolved_scenario(value):
 
 
 def _validate_bridge_opponents(policy, scenario, opponents):
+    for arena in scenario["arenas"]:
+        arena_scenario = {**scenario, "arenas": [arena], "bridge": arena.get("bridge", scenario["bridge"])}
+        _validate_bridge_arena_opponents(policy, arena_scenario, opponents)
+
+
+def _validate_bridge_arena_opponents(policy, scenario, opponents):
     if policy["ticks_per_action"] != 1:
         raise ValueError("Bridge research requires ticks_per_action 1")
     kits = scenario["bridge"].get("kits", [])
@@ -367,7 +373,7 @@ def _resolved_condition(value, policy, opponents):
     if not isinstance(scenario.get("arenas"), list):
         raise ValueError("Resolved scenario needs concrete arenas")
     for arena in scenario["arenas"]:
-        fields(arena, ("environment", "weight"), "resolved arena")
+        fields(arena, ("environment", "weight", "bridge"), "resolved arena")
         arena["environment"] = _concrete(arena.get("environment"))
     result["scenario"] = _resolved_scenario(scenario)
     _opponent_mix(result.get("opponents"), opponents)
@@ -548,12 +554,17 @@ class _Authoring:
                                 for spawn, player in zip(spawns, overrides)],
                 }
                 concrete.update(max_ticks=task["max_ticks"], reward_weights=task["rewards"])
-                scenario["arenas"].append({"environment": _concrete(concrete), "weight": entry.get("weight", 1)})
+                resolved_arena = {"environment": _concrete(concrete), "weight": entry.get("weight", 1)}
+                if "bridge" in raw:
+                    resolved_arena["bridge"] = _patch(
+                        {key: value for key, value in layout.items() if key != "spawns"}, raw["bridge"])
+                scenario["arenas"].append(resolved_arena)
             for component in ("spawns", "equipment", "bridge"):
                 if component in raw:
-                    scenario[component] = (_patch({key: value for key, value in layout.items() if key != "spawns"},
-                                                  raw[component])
+                    scenario[component] = (deepcopy(scenario["arenas"][0]["bridge"])
                                            if component == "bridge" else deepcopy(raw[component]))
+            if len(scenario["arenas"]) == 1:
+                scenario["arenas"][0].pop("bridge", None)
             self.environments[path] = {
                 "scenario": _resolved_scenario(scenario), "environment_name": raw["name"], "arena_names": arena_names,
             }

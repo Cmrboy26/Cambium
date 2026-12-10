@@ -27,7 +27,7 @@ resident path also supports structured Bridge as described below. Normal duel ba
 
 Authored Bridge environments place this configuration in their `bridge` field;
 the resolved scenario retains it separately from the native scene. The supported
-research subset has one arena per stage, fixed Bridge kits and fixed or sampled
+research subset supports weighted arenas per stage, fixed Bridge kits and fixed or sampled
 spawns/loadouts, with existing scalar policy features or the opt-in local voxel model.
 Generic combat and shaping reward
 weights are supported; `won_duel` is rejected.
@@ -67,7 +67,9 @@ boundary; evaluation uses its own batch. Replay
 export runs a separate sampled match; it is not a recording of an in-progress
 training world. Bridge `task_override.max_ticks` remains unsupported.
 Fabric has experimental absolute Bridge replay; input replay and live
-Bridge matches remain unsupported. Bridge checkpoints preserve reset counters
+Bridge matches remain unsupported. Weighted resident Bridge groups worlds by arena
+and gathers/scatters tensors in logical world order on the GPU. Replay provenance
+identifies the selected arena. Bridge checkpoints preserve reset counters
 and resume with fresh episodes; checkpoints missing those counters cannot be resumed.
 Structured opponent sampling retains independent checkpointed per-actor RNG streams,
 but its batched categorical sampler produces different action sequences from the
@@ -335,11 +337,12 @@ reset-counter-overflow errors via
 checks, and close may synchronize. Graph capture is not supported.
 
 Use `--rollout-backend cuda-resident` with `--device cuda` for the opt-in PPO
-path. It requires one arena per stage and fixed or world-sampled spawns/loadouts.
+path. Duels require one arena per stage and fixed or world-sampled spawns/loadouts;
+Bridge supports weighted arenas with fixed spawns and loadouts.
 Duel and portable structured Bridge stages support `stationary_target`,
 current-policy `self_play`, compatible checkpoint opponents and frozen self-play.
-Bridge stages also support `bridge_fixed_lane`. Other opponents, multi-arena stages, and per-episode spawn/equipment
-sampling remain on the host path. `--rollout-backend auto` selects the resident
+Bridge stages also support `bridge_fixed_lane`. Other opponents, weighted duel stages,
+and per-episode spawn/equipment sampling remain on the host path. `--rollout-backend auto` selects the resident
 path only when supported and otherwise logs and records its fallback reason;
 `host` is the default. Eligibility is checked before activation, not as a
 mid-rollout recovery mechanism. Rollouts retain final observations for timeout
@@ -909,8 +912,8 @@ When the effective rollout backend is `cuda-resident`, each suite is checked
 independently for resident evaluation. Supported Bridge suites use a portable version-3 or version-4 descriptor and the resident Bridge opponents; supported duel suites use
 stationary, current-policy, compatible checkpoint or frozen self-play opponents
 and require `cuda_resident_behavior_version: 1`.
-Both require one arena and no per-episode spawn/equipment sampling; Bridge also
-requires fixed spawns and equipment. Unsupported suites use host evaluation and
+Duel suites require one arena and no per-episode spawn/equipment sampling;
+Bridge suites support weighted arenas with fixed spawns and equipment. Unsupported suites use host evaluation and
 record `resident_fallback_reason`; each result records its effective `backend`.
 Resident evaluation keeps episode bookkeeping on the GPU and checks completion
 and native status every 32 ticks. It retains exact episode counts, Bridge seat

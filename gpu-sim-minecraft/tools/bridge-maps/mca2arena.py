@@ -91,7 +91,7 @@ NAMES = {
 }
 
 # Non-solid in vanilla -> excluded from stone geometry (still listed in sidecar).
-NON_SOLID = {31, 171}  # tallgrass, carpet
+NON_SOLID = {31, 119, 171}  # tallgrass, end portal, carpet
 # Not full cubes in vanilla -> approximated as full cubes, flagged in sidecar.
 PARTIAL = {44, 126, 136, 160, 164, 185, 190}
 
@@ -205,6 +205,12 @@ def slug(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
+def excluded_by_box(block_id, position, exclusions):
+    return any(block_id == entry[0] and all(lower <= value <= upper
+               for lower, value, upper in zip(entry[1:4], position, entry[4:7]))
+               for entry in exclusions)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("map_name", help="Human-readable map name (e.g. Twilight)")
@@ -216,7 +222,13 @@ def main(argv=None):
                         help="Arena name (default: bridge-<slug of map name>)")
     parser.add_argument("--source-path", default=None,
                         help="Source path recorded in the sidecar (default: <map>/region/)")
+    parser.add_argument("--exclude-block-in-box", nargs=7, type=int, action="append", default=[],
+                        metavar=("ID", "MIN_X", "MIN_Y", "MIN_Z", "MAX_X", "MAX_Y", "MAX_Z"),
+                        help="Exclude a block ID inside an inclusive source-coordinate box; repeat as needed")
     args = parser.parse_args(argv)
+    for entry in args.exclude_block_in_box:
+        if not 0 <= entry[0] <= 4095 or any(lower > upper for lower, upper in zip(entry[1:4], entry[4:7])):
+            parser.error("block exclusion needs an ID in 0..4095 and ordered box bounds")
 
     region = args.region.resolve()
     if not region.is_dir():
@@ -250,9 +262,15 @@ def main(argv=None):
 
     solid = np.zeros(size, dtype=bool)
     excluded = Counter()
+    excluded_boxes = Counter()
+    excluded_pairs = Counter()
     for (x, y, z), (bid, meta) in cells.items():
         if bid in NON_SOLID:
             excluded[bid] += 1
+            continue
+        if excluded_by_box(bid, (x, y, z), args.exclude_block_in_box):
+            excluded_boxes[bid] += 1
+            excluded_pairs[(bid, meta)] += 1
             continue
         solid[x - minx, y - miny, z - minz] = True
     print(f"geometry cells={int(solid.sum())}  excluded non-solid={dict(excluded)}")
@@ -287,7 +305,9 @@ def main(argv=None):
     for (bid, meta), count in sorted(pair_counts.items()):
         name = NAMES.get((bid, meta), f"block {bid}:{meta}")
         entry = {"id": bid, "meta": meta, "count": count, "name": name}
-        entry["geometry"] = bid not in NON_SOLID
+        entry["geometry"] = bid not in NON_SOLID and count > excluded_pairs[(bid, meta)]
+        if excluded_pairs[(bid, meta)]:
+            entry["excluded_by_box"] = excluded_pairs[(bid, meta)]
         if entry["geometry"] and bid in PARTIAL:
             entry["approx"] = "full_cube"
         palette.append(entry)
@@ -296,7 +316,10 @@ def main(argv=None):
     for (x, y, z), (bid, meta) in sorted(cells.items()):
         entry = {"x": x, "y": y, "z": z, "id": bid, "meta": meta,
                  "name": NAMES.get((bid, meta), f"block {bid}:{meta}")}
-        entry["geometry"] = bid not in NON_SOLID
+        entry["geometry"] = bid not in NON_SOLID and not excluded_by_box(
+            bid, (x, y, z), args.exclude_block_in_box)
+        if bid not in NON_SOLID and not entry["geometry"]:
+            entry["excluded_by_box"] = True
         if entry["geometry"] and bid in PARTIAL:
             entry["approx"] = "full_cube"
         blocks_out.append(entry)
@@ -315,13 +338,13 @@ def main(argv=None):
         "notes": [
             "Raw (id, meta) values are preserved exactly per block; names are best-effort",
             "resolutions from the observed Bridge block table.",
-            "Non-solid blocks (tallgrass id 31, carpet id 171) are excluded from stone",
+            "Non-solid blocks (tallgrass id 31, end portal id 119, carpet id 171) are excluded from stone",
             "geometry but still listed here. Slabs/stairs/panes/fences are approximated",
             "as full cubes (approx=full_cube).",
         ],
         "stats": {
             "non_air_blocks": len(cells),
-            "geometry_blocks": len(cells) - sum(excluded.values()),
+            "geometry_blocks": len(cells) - sum(excluded.values()) - sum(excluded_boxes.values()),
             "excluded_non_solid": {str(k): v for k, v in sorted(excluded.items())},
             "distinct_id_meta_pairs": len(pair_counts),
             "arena_fills": len(boxes),
@@ -330,6 +353,10 @@ def main(argv=None):
         "palette": palette,
         "blocks": blocks_out,
     }
+    if args.exclude_block_in_box:
+        sidecar["notes"].append("Configured block IDs inside source-coordinate boxes were excluded from geometry.")
+        sidecar["stats"]["excluded_by_box"] = {str(key): value for key, value in sorted(excluded_boxes.items())}
+        sidecar["stats"]["geometry_exclusion_boxes"] = args.exclude_block_in_box
     sidecar_path = out / f"{arena_name}-blockids.json"
     sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
     print(f"wrote {arena_path}")

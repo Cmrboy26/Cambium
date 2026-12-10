@@ -219,11 +219,12 @@ def _scenario(value, *, prepare_bridge_sampling=False):
         scenario["arenas"] = [{"base": scenario.pop("base"), "weight": 1}]
     weights(scenario["arenas"])
     if "bridge" in scenario:
-        if (len(scenario["arenas"]) != 1
-                or (not prepare_bridge_sampling and ("spawns" in scenario or "equipment" in scenario))):
-            raise ValueError("Bridge requires one fixed arena without spawn or equipment sampling")
+        if not prepare_bridge_sampling and ("spawns" in scenario or "equipment" in scenario):
+            raise ValueError("Bridge requires fixed arenas without spawn or equipment sampling")
     for arena in scenario["arenas"]:
-        fields(arena, ("base", "environment", "weight"), "arena")
+        fields(arena, ("base", "environment", "weight", "bridge"), "arena")
+        if "bridge" in arena and "bridge" not in scenario:
+            raise ValueError("Arena Bridge configuration requires a Bridge scenario")
         if ("base" in arena) == ("environment" in arena):
             raise ValueError("Arena needs one environment or base path")
         if "base" in arena:
@@ -232,7 +233,8 @@ def _scenario(value, *, prepare_bridge_sampling=False):
             arena["environment"] = json.loads(path.read_text(encoding="utf-8"))
         arena["environment"] = resolve_scenario(arena["environment"])
     if "bridge" in scenario:
-        validate_bridge(scenario["bridge"], scenario["arenas"][0]["environment"])
+        for arena in scenario["arenas"]:
+            validate_bridge(arena.get("bridge", scenario["bridge"]), arena["environment"])
     for component in ("spawns", "equipment"):
         if scenario.get(component, False) is None:
             scenario.pop(component)
@@ -478,6 +480,8 @@ class BridgeEpisodeSampler(EpisodeSampler):
         if "bridge" not in prepared:
             raise ValueError("Bridge sampling preparation requires a Bridge scenario")
         base = {key: value for key, value in prepared.items() if key != "bridge"}
+        base["arenas"] = [{key: value for key, value in arena.items() if key != "bridge"}
+                  for arena in prepared["arenas"]]
         super().__init__(base, count, seed)
         self.scenario = prepared
         streams = np.random.SeedSequence(seed).spawn(2)
@@ -520,21 +524,27 @@ class BridgeEpisodeSampler(EpisodeSampler):
             for key in path[:-1]:
                 target = target[key]
             target[path[-1]] = candidates[0]
-        base = self.scenario["arenas"][0]["environment"]
-        for player_index in range(2):
-            for path, candidates in paths:
-                for candidate in candidates:
-                    scene = deepcopy(base)
-                    override = deepcopy(initial)
-                    target = override
-                    for key in path[:-1]:
-                        target = target[key]
-                    target[path[-1]] = candidate
-                    loadout = scene["players"][player_index]["loadout"]
-                    loadout.update({name: value for name, value in override.items() if name != "armor"})
-                    loadout["armor"].update(override.get("armor", {}))
-                    scene["players"] = resolve_players(scene["players"])
-                    validate_bridge(self.scenario["bridge"], scene)
+        for arena in self.scenario["arenas"]:
+            for player_index in range(2):
+                for path, candidates in paths:
+                    for candidate in candidates:
+                        scene = deepcopy(arena["environment"])
+                        override = deepcopy(initial)
+                        target = override
+                        for key in path[:-1]:
+                            target = target[key]
+                        target[path[-1]] = candidate
+                        loadout = scene["players"][player_index]["loadout"]
+                        loadout.update({name: value for name, value in override.items() if name != "armor"})
+                        loadout["armor"].update(override.get("armor", {}))
+                        scene["players"] = resolve_players(scene["players"])
+                        validate_bridge(arena.get("bridge", self.scenario["bridge"]), scene)
+
+    def _bridge_for_base(self, base):
+        for arena in self.scenario["arenas"]:
+            if arena["environment"] is base:
+                return arena.get("bridge", self.scenario["bridge"])
+        raise ValueError("Bridge sampler received an unknown arena")
 
     def _valid_sample_positions(self, positions, minimum, players, base):
         if not super()._valid_sample_positions(positions, minimum, players, base):
@@ -545,7 +555,7 @@ class BridgeEpisodeSampler(EpisodeSampler):
             x, y, z = position
             player["on_ground"] = not self._valid_position([x, y - 1e-5, z], base)
         try:
-            validate_bridge(self.scenario["bridge"], scene)
+            validate_bridge(self._bridge_for_base(base), scene)
         except ValueError:
             return False
         return True
@@ -554,7 +564,7 @@ class BridgeEpisodeSampler(EpisodeSampler):
         return self._valid_sample_positions(positions, minimum, players, base)
 
     def _validate_sample_players(self, players, base):
-        validate_bridge(self.scenario["bridge"], {**base, "players": players})
+        validate_bridge(self._bridge_for_base(base), {**base, "players": players})
         return players
 
     def state_dict(self):

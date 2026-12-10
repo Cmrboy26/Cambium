@@ -50,6 +50,14 @@ def bridge_reward_semantics(configuration, weights=None):
             else BRIDGE_REWARD_SEMANTICS)
 
 
+def bridge_scenario_reward_semantics(scenario):
+    versions = (BRIDGE_REWARD_SEMANTICS, BRIDGE_OBJECTIVE_REWARD_SEMANTICS,
+                BRIDGE_SHARED_REWARD_SEMANTICS, BRIDGE_OUTCOME_REWARD_SEMANTICS)
+    return max((bridge_reward_semantics(arena.get("bridge", scenario["bridge"]),
+                                        arena["environment"]["reward_weights"])
+                for arena in scenario["arenas"]), key=versions.index)
+
+
 def bridge_observation_inputs(environment, scalar, descriptor=None, states=None):
     """Sample versioned Bridge inputs from the current host state."""
     if environment.bridge is None:
@@ -96,7 +104,7 @@ def _validate_structured_bridge_consumer(model, plan, scenario):
     _validate_structured_bridge_model(model, policy)
     if validate_bridge_observation_descriptor(plan.get("bridge_observation")) != model.descriptor:
         raise ValueError("Structured Bridge plan and model descriptors differ")
-    if (scenario.get("bridge") is None or len(scenario.get("arenas", [])) != 1
+    if (scenario.get("bridge") is None or not scenario.get("arenas")
             or policy["ticks_per_action"] != 1):
         raise ValueError("Structured Bridge requires a compatible fixed Bridge model and stage")
     _structured_opponents(plan["opponents"])
@@ -120,12 +128,13 @@ def deployment_summary(plan, stage, stage_index):
             "controllers": "shared_learner", "sampling": "fixed_checkpoint_episode"}
 
 
-def research_metadata(environment, hidden_dim, learner):
+def research_metadata(environment, hidden_dim, learner, scenario=None):
     result = metadata(environment, hidden_dim, learner)
     if environment.bridge is not None:
         if not any(environment.weights.values()):
             result.pop("reward_weights", None)
-        result["reward_semantics"] = bridge_reward_semantics(environment.bridge, environment.weights)
+        result["reward_semantics"] = (bridge_scenario_reward_semantics(scenario) if scenario is not None
+                          else bridge_reward_semantics(environment.bridge, environment.weights))
     return result
 
 
@@ -155,7 +164,7 @@ def resident_unsupported(plan, device):
             descriptor = plan.get("bridge_observation")
             if descriptor is None or validate_bridge_observation_descriptor(descriptor)["version"] not in (3, 4, 5):
                 return f"Stage {stage['name']!r} requires a portable Bridge observation descriptor"
-        if len(scenario["arenas"]) != 1:
+        if not bridge and len(scenario["arenas"]) != 1:
             return f"Stage {stage['name']!r} has multiple arenas"
         for component in ("spawns", "equipment"):
             if scenario.get(component, {}).get("sample") == "episode":
@@ -295,6 +304,8 @@ class SampledWorlds:
         self.bridge_scenario = deepcopy(scenario) if bridge is not None else None
         self.sampled_bridge = bridge is not None and any(scenario.get(name) for name in ("spawns", "equipment"))
         sampler_scenario = {name: value for name, value in scenario.items() if name != "bridge"}
+        sampler_scenario["arenas"] = [{key: value for key, value in arena.items() if key != "bridge"}
+                          for arena in scenario["arenas"]]
         self.sampler = (BridgeEpisodeSampler(scenario, count, seed) if self.sampled_bridge
                         else EpisodeSampler(sampler_scenario, count, seed))
         if state is not None:
@@ -310,7 +321,8 @@ class SampledWorlds:
                 path = directory / f"arena-{arena_id}.json"
                 path.write_text(json.dumps(definition, allow_nan=False), encoding="utf-8")
                 environment = self.resources.enter_context(Environment(len(ids), device, path, library,
-                    max_ticks, (seed + arena_id) % 2**63, contract=contract, bridge=bridge))
+                    max_ticks, (seed + arena_id) % 2**63, contract=contract,
+                    bridge=scenario["arenas"][arena_id].get("bridge", bridge)))
                 if bridge is None or self.sampled_bridge:
                     environment.reset_players([initial[int(world)] for world in ids], np.ones(len(ids), dtype=bool))
                 self.groups.append((ids, environment))
@@ -920,31 +932,103 @@ def resident_requirements_unsupported(requirements, worlds, observation_spec):
     return None
 
 
+class ResidentGroupedBatches:
+    def __init__(self, worlds, bridge_descriptor, behavior_events, bridge_events):
+        self.count = worlds.count
+        self.groups = []
+        for ids, environment in worlds.groups:
+            environment.register_cuda_observations()
+            actions = environment.register_cuda_actions()
+            buffers = environment.register_cuda_resident(
+                bridge_descriptor, behavior_events=behavior_events, bridge_events=bridge_events)
+            indices = torch.as_tensor(ids, dtype=torch.long, device=actions.device)
+            self.groups.append((ids, indices, environment, actions, buffers))
+        first_actions, first_buffers = self.groups[0][3:]
+        self.actions = first_actions.new_empty((self.count, *first_actions.shape[1:]))
+        self.buffers = {name: value.new_empty((self.count, *value.shape[1:]))
+                        for name, value in first_buffers.items()}
+        scalar = self.groups[0][2]._cuda_observations
+        self.scalar = scalar.new_empty((self.count, *scalar.shape[1:]))
+        self.observations = ({"scalar": self.scalar, "match": self.buffers["bridge_match"],
+                              "voxels": self.buffers["bridge_voxels"]}
+                             if bridge_descriptor is not None else self.scalar)
+
+    def _gather_observations(self, indices, observations):
+        if isinstance(observations, dict):
+            self.scalar.index_copy_(0, indices, observations["scalar"])
+            self.buffers["bridge_match"].index_copy_(0, indices, observations["match"])
+            self.buffers["bridge_voxels"].index_copy_(0, indices, observations["voxels"])
+        else:
+            self.scalar.index_copy_(0, indices, observations)
+
+    def observe_cuda_async(self):
+        for _, indices, environment, _, _ in self.groups:
+            self._gather_observations(indices, environment.observe_cuda_async())
+        return self.observations
+
+    def step_cuda_resident_async(self):
+        for _, indices, environment, actions, buffers in self.groups:
+            torch.index_select(self.actions, 0, indices, out=actions)
+            observations, _ = environment.step_cuda_resident_async()
+            self._gather_observations(indices, observations)
+            for name, value in buffers.items():
+                if name not in ("reset_mask", "bridge_match", "bridge_voxels"):
+                    self.buffers[name].index_copy_(0, indices, value)
+        return self.observations, self.buffers
+
+    def reset_cuda_resident_async(self):
+        for _, indices, environment, _, buffers in self.groups:
+            torch.index_select(self.buffers["reset_mask"], 0, indices, out=buffers["reset_mask"])
+            self._gather_observations(indices, environment.reset_cuda_resident_async())
+        return self.observations
+
+    def wait_cuda_actions(self):
+        for _, _, environment, _, _ in self.groups:
+            environment.wait_cuda_actions()
+
+    def cuda_reset_episodes(self):
+        result = torch.empty(self.count, dtype=torch.int64)
+        for ids, _, environment, _, _ in self.groups:
+            result[torch.as_tensor(ids, dtype=torch.long)] = environment.cuda_reset_episodes()
+        return result
+
+    def set_cuda_reset_episodes(self, episodes):
+        if not isinstance(episodes, torch.Tensor) or episodes.dtype != torch.int64 or episodes.shape != (self.count,):
+            raise ValueError("CUDA reset episodes must be an int64 tensor with one entry per world")
+        episodes = episodes.cpu()
+        for ids, _, environment, _, _ in self.groups:
+            environment.set_cuda_reset_episodes(episodes[torch.as_tensor(ids, dtype=torch.long)])
+
+
 class ResidentCollector:
     def __init__(self, worlds, pool, seed, bridge_descriptor=None, behavior_events=False, bridge_events=False):
-        if worlds.device != "cuda" or len(worlds.groups) != 1 or len(worlds.sampler.scenario["arenas"]) != 1:
-            raise ValueError("Resident rollout requires one CUDA arena batch")
+        if worlds.device != "cuda" or (worlds.bridge_scenario is None and len(worlds.groups) != 1):
+            raise ValueError("Resident rollout requires CUDA arena batches")
         if worlds.sampled_bridge:
             raise ValueError("Resident Bridge requires fixed spawns and equipment")
         for component in ("spawns", "equipment"):
             if worlds.sampler.scenario.get(component, {}).get("sample") == "episode":
                 raise ValueError(f"Resident rollout does not support per-episode {component} sampling")
-        ids, environment = worlds.groups[0]
-        if not np.array_equal(ids, np.arange(worlds.count)):
-            raise ValueError("Resident rollout requires a contiguous world batch")
         self.worlds = worlds
-        self.environment = environment
         self.pool = ResidentOpponentPool(pool, "cuda", seed)
         self.device = self.pool.device
         self.returns = torch.zeros(worlds.count, dtype=torch.float64, device=self.device)
         self.lengths = torch.zeros(worlds.count, dtype=torch.int64, device=self.device)
-        environment.register_cuda_observations()
-        self.actions = environment.register_cuda_actions()
-        self.buffers = (environment.register_cuda_resident(bridge_descriptor, bridge_events=bridge_events)
-            if bridge_descriptor is not None and bridge_events
-            else environment.register_cuda_resident(bridge_descriptor) if bridge_descriptor is not None
-            else environment.register_cuda_resident(behavior_events=True) if behavior_events
-            else environment.register_cuda_resident())
+        if len(worlds.groups) == 1:
+            ids, environment = worlds.groups[0]
+            if not np.array_equal(ids, np.arange(worlds.count)):
+                raise ValueError("Resident rollout requires a contiguous world batch")
+            environment.register_cuda_observations()
+            self.actions = environment.register_cuda_actions()
+            self.buffers = (environment.register_cuda_resident(bridge_descriptor, bridge_events=bridge_events)
+                if bridge_descriptor is not None and bridge_events
+                else environment.register_cuda_resident(bridge_descriptor) if bridge_descriptor is not None
+                else environment.register_cuda_resident(behavior_events=True) if behavior_events
+                else environment.register_cuda_resident())
+        else:
+            environment = ResidentGroupedBatches(worlds, bridge_descriptor, behavior_events, bridge_events)
+            self.actions, self.buffers = environment.actions, environment.buffers
+        self.environment = environment
         self.observations = environment.observe_cuda_async()
         self.pool.reset(torch.ones(worlds.count, dtype=torch.bool, device=self.device))
         self.episode_start = torch.ones(worlds.count, dtype=torch.bool, device=self.device)
@@ -1206,7 +1290,7 @@ def collect(model, worlds, pool, observations, steps, device, fixed, profile=Fal
         raise ValueError("Structured Bridge collection opt-in must be boolean")
     if structured_bridge:
         if (bridge_model_descriptor(model) is None or worlds.bridge_scenario is None
-                or len(worlds.bridge_scenario["arenas"]) != 1 or worlds.contract["ticks_per_action"] != 1):
+                or not worlds.bridge_scenario["arenas"] or worlds.contract["ticks_per_action"] != 1):
             raise ValueError("Structured Bridge collection requires a compatible fixed Bridge model and stage")
         _validate_structured_bridge_model(model, worlds.contract)
         if any(type(controller) not in (StationaryTargetController, BridgeFixedLaneController,
@@ -1608,8 +1692,8 @@ def _evaluate_bridge(model, plan, suite, options, device, opponent_pool):
     structured = bridge_model_descriptor(model) is not None
     if structured:
         _validate_structured_bridge_consumer(model, plan, scenario)
-    if len(scenario.get("arenas", [])) != 1 or plan["policy"].get("ticks_per_action") != 1:
-        raise ValueError("Bridge evaluation requires one arena and ticks_per_action 1")
+    if not scenario.get("arenas") or plan["policy"].get("ticks_per_action") != 1:
+        raise ValueError("Bridge evaluation requires arenas and ticks_per_action 1")
     _validate_bridge_opponents(plan["policy"], scenario, plan["opponents"])
     count = min(suite.get("worlds", 16), suite["episodes"])
     fixed = fixed_indices(plan["policy"], suite["controls"])
@@ -1941,7 +2025,13 @@ def export_replay(model, plan, stage, options, scenario, provenance, device, rou
 def _export_replay(model, plan, stage, options, scenario, provenance, device, rounds, update, directory,
                    opponent_pool=None, replay_agent=None, trainer=None, replay_memo=None,
                    replay_rng=None, replay_seed=None):
-    bridge = stage["scenario"].get("bridge")
+    stage_scenario = stage["scenario"]
+    bridge = stage_scenario.get("bridge")
+    arena_id = provenance.get("arena_index")
+    if arena_id is not None:
+        if type(arena_id) is not int or not 0 <= arena_id < len(stage_scenario["arenas"]):
+            raise ValueError("Replay provenance has an invalid arena index")
+        bridge = stage_scenario["arenas"][arena_id].get("bridge", bridge)
     structured = bridge_model_descriptor(model) is not None
     if structured:
         _validate_structured_bridge_consumer(model, plan, stage["scenario"])
@@ -2323,8 +2413,7 @@ def run(options, checkpoint=None):
             expected_format = "minecraft_sim_agent_training" if plugin and not migrate_legacy else "minecraft_sim_ppo"
             if (checkpoint.get("format") != expected_format or checkpoint.get("version") != 1
                     or checkpoint["metadata"].get("reward_semantics") != (
-                        bridge_reward_semantics(worlds.bridge_scenario["bridge"],
-                                                worlds.bridge_scenario["arenas"][0]["environment"]["reward_weights"])
+                        bridge_scenario_reward_semantics(worlds.bridge_scenario)
                         if worlds.bridge_scenario is not None else REWARD_SEMANTICS)
                     or checkpoint["metadata"]["hidden_dim"] != options.hidden_dim
                     or saved.get("rollout_steps") != options.rollout_steps
@@ -2413,7 +2502,7 @@ def run(options, checkpoint=None):
             config["rollout_fallback_reason"] = reason
         config["dashboard_replay_requests"] = True
         config["dashboard_analytics_requests"] = not plugin
-        run_metadata = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"])
+        run_metadata = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"], worlds.bridge_scenario)
         run_metadata["model"] = deepcopy(architecture)
         run_metadata["model_parameters"] = sum(parameter.numel() for parameter in model.parameters())
         if trainer_identity is not None:
@@ -2432,7 +2521,7 @@ def run(options, checkpoint=None):
 
         def save_snapshot(rule, snapshot_update, stage_updates):
             scenario = worlds.episode_scenario(0)
-            manifest = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"])
+            manifest = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"], worlds.bridge_scenario)
             if "model" in plan:
                 manifest["model"] = deepcopy(architecture)
             if descriptor is not None:
@@ -2606,8 +2695,11 @@ def run(options, checkpoint=None):
                         try:
                             kwargs = ({"agent": api_agent, "trainer": trainer,
                                        "replay_seed": seed % 2**64} if plugin else {})
+                            provenance = pool.provenance(0)
+                            if worlds.bridge_scenario is not None and len(stage["scenario"]["arenas"]) > 1:
+                                provenance["arena_index"] = worlds.sampler.arenas[0]
                             replay_path = export_replay(model, plan, stage, options, scenario,
-                                pool.provenance(0), device, replay_round, update,
+                                provenance, device, replay_round, update,
                                 options.replay_dir or output / "replays", opponent_pool=pool, **kwargs)
                         except Exception as error:
                             if replay_request is None or replay_round != request_round:
@@ -2696,7 +2788,7 @@ def run(options, checkpoint=None):
                     print(f"Dashboard analytics request could not be completed: {error}")
             if update % options.save_every == 0 or update == base_update + options.updates or completed:
                 scenario = worlds.episode_scenario(0)
-                manifest = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"])
+                manifest = research_metadata(worlds.groups[0][1], options.hidden_dim, plan["learner"], worlds.bridge_scenario)
                 if "model" in plan:
                     manifest["model"] = deepcopy(architecture)
                 if descriptor is not None:
