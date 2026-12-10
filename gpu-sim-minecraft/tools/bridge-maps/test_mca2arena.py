@@ -11,6 +11,7 @@ import numpy
 
 with patch.dict(sys.modules, {"nbtlib": types.ModuleType("nbtlib")}):
     import mca2arena
+    import hypixel_arenas
 
 
 class GeometryExclusionTests(unittest.TestCase):
@@ -58,6 +59,46 @@ class GeometryExclusionTests(unittest.TestCase):
         self.assertTrue(mca2arena.excluded_by_box(95, (2, 105, 4), boxes))
         self.assertFalse(mca2arena.excluded_by_box(95, (3, 105, 4), boxes))
         self.assertFalse(mca2arena.excluded_by_box(166, (0, 102, 0), boxes))
+
+
+class HypixelArenaTests(unittest.TestCase):
+    def test_cage_exclusion_removes_all_materials_only_inside_both_boxes(self):
+        cells = {(-32, 100, -4): (1, 0), (32, 105, 4): (95, 0),
+                 (-33, 100, 0): (1, 0), (29, 99, 0): (1, 0)}
+        self.assertEqual(hypixel_arenas.without_cages(cells, (29, 102)),
+                         {(-33, 100, 0): (1, 0), (29, 99, 0): (1, 0)})
+
+    def test_spawn_search_accepts_a_lower_supported_platform(self):
+        self.assertEqual(hypixel_arenas.choose_spawn({(29, 96, 0)}, 29, 98), (29, 97, 0))
+
+    def test_overlapping_fills_reconstruct_the_same_mask(self):
+        mask = numpy.zeros((3, 1, 3), dtype=bool)
+        mask[1, 0, :] = True
+        mask[:, 0, 1] = True
+        partition = [(1, 0, 0, 1, 0, 2), (0, 0, 1, 0, 0, 1), (2, 0, 1, 2, 0, 1)]
+        with patch.object(hypixel_arenas, "MAX_FILLS", 2), patch.object(hypixel_arenas, "pack", return_value=partition):
+            boxes = hypixel_arenas.compact_boxes(mask)
+        self.assertEqual(len(boxes), 2)
+        numpy.testing.assert_array_equal(mca2arena.boxes_to_mask(boxes, mask.shape), mask)
+
+    def test_authored_cage_volumes_are_empty(self):
+        root = Path(__file__).resolve().parents[2] / "simulator/setups/arenas/colten"
+        for name, (center, height) in hypixel_arenas.CAGES.items():
+            path = root / f"hbridge-hypixel-{mca2arena.slug(name)}.json"
+            arena = json.loads(path.read_text(encoding="utf-8"))
+            for side in (-1, 1):
+                lower = [-5, height - 2, side * center - 3]
+                upper = [3, height + 3, side * center + 3]
+                volume = numpy.zeros((9, 6, 7), dtype=bool)
+                for fill in arena["blocks"]:
+                    start = [max(lower[axis], fill["from"][axis]) for axis in range(3)]
+                    end = [min(upper[axis], fill["to"][axis]) for axis in range(3)]
+                    if all(start[axis] <= end[axis] for axis in range(3)):
+                        volume[start[0] - lower[0]:end[0] - lower[0] + 1,
+                               start[1] - lower[1]:end[1] - lower[1] + 1,
+                               start[2] - lower[2]:end[2] - lower[2] + 1] = fill["block"] != "minecraft:air"
+                with self.subTest(map=name, side=side):
+                    self.assertFalse(volume.any())
 
 
 if __name__ == "__main__":

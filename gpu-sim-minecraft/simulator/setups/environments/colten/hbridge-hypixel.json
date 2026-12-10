@@ -5,9 +5,21 @@
   "name": "hbridge-hypixel",
   "arenas": [
     {"path": "../../arenas/colten/hbridge-hypixel-aquatica.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-atlantis.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-boo.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-chronon.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-condo.json", "weight": 1},
     {"path": "../../arenas/colten/hbridge-hypixel-fortress.json", "weight": 1},
     {"path": "../../arenas/colten/hbridge-hypixel-galaxy.json", "weight": 1},
-    {"path": "../../arenas/colten/hbridge-hypixel-twilight.json", "weight": 1}
+    {"path": "../../arenas/colten/hbridge-hypixel-hyperfrost.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-licorice.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-lighthouse.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-mistercheesy.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-stumped.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-treehouse.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-tundra.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-twilight.json", "weight": 1},
+    {"path": "../../arenas/colten/hbridge-hypixel-urban.json", "weight": 1}
   ],
   "players": {
     "shared": {"loadout": {"weapons": ["minecraft:diamond_sword", "minecraft:bow", "minecraft:air", "minecraft:air", "minecraft:air"],
@@ -16,7 +28,7 @@
   "task": {"max_ticks": 4000, "rewards": {"win_speed": 0.1, "episode_timeout": -0.1}},
   "bridge": {
     "mode": {"name": "bridge", "version": 1},
-    "match": {"goals_to_win": 5, "max_ticks": 3600, "cage_ticks": 40,
+    "match": {"goals_to_win": 5, "max_ticks": 3600, "cage_ticks": 0,
               "persist_blocks_on_goal": true, "arrow_refill_ticks": 80},
     "task_rewards": {"score": 1, "opponent_score": -1, "win": 5, "loss": -5, "draw": -8, "toward": 3, "away": 0},
     "kits": [

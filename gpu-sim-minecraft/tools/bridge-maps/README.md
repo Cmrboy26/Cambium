@@ -13,6 +13,7 @@ zip whose root contains `region/` (overworld, where the bridge lives),
 | File | Purpose |
 | --- | --- |
 | `mca2arena.py` | CLI: decode a map's `region/` chunks, build the solid mask, pack it, write arena + sidecar. |
+| `hypixel_arenas.py` | Generate rotated, cage-free Hypixel arenas and approximate Bridge layouts from cached maps. |
 | `packer.py` | Pure multi-orientation greedy box packer (all three slice orientations, largest-first, merge to fixed point). |
 | `validate_arena.py` | Standalone mirror of the repo compiler's authored-arena checks (format, bounds, fill cap, rules, capabilities). |
 | `smoke_compiler.py` | Runs the real `compiler._Authoring.arena` checks with the torch-dependent siblings stubbed. |
@@ -58,6 +59,16 @@ python tools/bridge-maps/mca2arena.py Aquatica --region tools/bridge-maps/cache/
 
 The converter output is unrotated and has no Bridge layout. The curriculum's
 Aquatica arena additionally rotates the geometry and supplies spawns and goals.
+To generate a rotated arena with its approximate layout in a new directory:
+
+```powershell
+python tools/bridge-maps/hypixel_arenas.py Boo --out tools/bridge-maps/out/hypixel
+```
+
+This generator removes all blocks inside estimated cage volumes and refuses to
+overwrite existing files. Flora has no portal markers, so it produces geometry
+without a Bridge layout. See the [curriculum notes](../../simulator/setups/curricula/colten/hbridge-hypixel.md)
+for spawn, goal and route limitations.
 
 Dependencies: `pip install numpy nbtlib`.
 

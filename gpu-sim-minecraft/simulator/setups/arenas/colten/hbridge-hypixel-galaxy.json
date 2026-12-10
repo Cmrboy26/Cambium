@@ -8317,6 +8317,12 @@
         -29
       ],
       "block": "minecraft:stone"
+    },
+    {
+      "from": [-5, 104, -35], "to": [3, 109, -29], "block": "minecraft:air"
+    },
+    {
+      "from": [-5, 104, 29], "to": [3, 109, 35], "block": "minecraft:air"
     }
   ],
   "bridge_layout": {

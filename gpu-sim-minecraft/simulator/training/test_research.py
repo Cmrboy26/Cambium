@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import sys
 import tempfile
@@ -340,9 +341,11 @@ class BridgeResearchChecks(unittest.TestCase):
             self.assertEqual(len(replays), 2)
             for replay in replays:
                 header = json.loads(replay.read_text().splitlines()[0])
-                self.assertEqual(header["training"]["opponent"]["arena_index"], assignments[0])
+                training = header["training"]
+                selected = random.Random(f"42:0:{training['policy_update']}:{training['completed_rounds']}:replay-world").randrange(8)
+                self.assertEqual(training["opponent"]["arena_index"], assignments[selected])
                 self.assertEqual(header["bridge"], final["research"]["plan"]["stages"][0]["scenario"]
-                                 ["arenas"][assignments[0]]["bridge"])
+                                 ["arenas"][assignments[selected]]["bridge"])
 
     def test_reward_only_stage_transition_and_resume(self):
         with tempfile.TemporaryDirectory() as directory:
