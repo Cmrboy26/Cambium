@@ -2597,17 +2597,18 @@ def run(options, checkpoint=None):
                 if replay_rounds:
                     replay_start = time.perf_counter()
                     for replay_round in replay_rounds:
-                        scenario = worlds.episode_scenario(0)
                         replay_seed = (update if replay_every_updates or not options.replay_every
                                        else replay_round // options.replay_every)
                         seed = plan["seed"] + replay_seed
+                        world = random.Random(f"{plan['seed']}:{stage_index}:{update}:{replay_round}:replay-world").randrange(worlds.count)
+                        scenario = worlds.episode_scenario(world)
                         if not plugin:
                             torch.manual_seed(seed)
                         try:
                             kwargs = ({"agent": api_agent, "trainer": trainer,
                                        "replay_seed": seed % 2**64} if plugin else {})
                             replay_path = export_replay(model, plan, stage, options, scenario,
-                                pool.provenance(0), device, replay_round, update,
+                                pool.provenance(world), device, replay_round, update,
                                 options.replay_dir or output / "replays", opponent_pool=pool, **kwargs)
                         except Exception as error:
                             if replay_request is None or replay_round != request_round:

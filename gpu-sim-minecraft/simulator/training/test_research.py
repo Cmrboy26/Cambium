@@ -4308,6 +4308,38 @@ class ResearchChecks(unittest.TestCase):
         self.assertEqual(result["win_rate"], 0)
         self.assertTrue(np.isfinite(result["reward_mean"]))
 
+    def test_replays_select_worlds_and_matching_opponents(self):
+        raw = short_plan()
+        raw["stages"][0]["advance"] = {"updates": 8}
+        self.path.write_text(json.dumps(raw))
+        output = self.directory / "random-replay-worlds"
+        selected = []
+        scenario_worlds = []
+        opponent_worlds = []
+        scenario_for = SampledWorlds.episode_scenario
+        provenance_for = OpponentPool.provenance
+
+        def capture_scenario(worlds, world):
+            scenario_worlds.append(world)
+            return scenario_for(worlds, world)
+
+        def capture_provenance(pool, world):
+            opponent_worlds.append(world)
+            return provenance_for(pool, world)
+
+        def capture_replay(*args, **kwargs):
+            selected.append((scenario_worlds[-1], opponent_worlds[-1]))
+            return output / "replay.jsonl"
+
+        with patch.object(SampledWorlds, "episode_scenario", capture_scenario), \
+                patch.object(OpponentPool, "provenance", capture_provenance), \
+                patch("simulator.training.research.export_replay", side_effect=capture_replay), \
+                contextlib.redirect_stdout(io.StringIO()):
+            main([*self.flags, "--updates", "8", "--output", str(output), "--replay-every-updates", "1"])
+        self.assertEqual(len(selected), 8)
+        self.assertTrue(all(world == opponent for world, opponent in selected))
+        self.assertGreater(len({world for world, _ in selected}), 1)
+
     def test_heldout_styles_never_train_and_preserve_roaming_rng(self):
         raw = short_plan()
         raw["opponents"]["walker"] = {"type": "scripted", "controller": "random_walk",
