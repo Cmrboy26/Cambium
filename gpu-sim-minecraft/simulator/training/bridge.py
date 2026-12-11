@@ -42,6 +42,49 @@ def _solid(scene, cell):
     return False
 
 
+def _validate_parkour_terrain(generation, scene, zones, goals, origin, size):
+    _object(generation, ("parkour",), "parkour terrain generation")
+    required = ("min", "max", "start_y", "end_y", "min_gap", "max_gap",
+                "min_len", "max_len", "max_dy", "max_dx")
+    pk = generation["parkour"]
+    if (not isinstance(pk, dict) or not set(required) <= pk.keys()
+            or not pk.keys() <= (set(required) | {"neo_percent", "wide_neo_percent"})):
+        raise ValueError("Invalid parkour terrain fields")
+    for key in ("min", "max"):
+        coordinates = pk[key]
+        if (not isinstance(coordinates, list) or len(coordinates) != 3
+                or any(type(value) is not int or abs(value) > 1000000000 for value in coordinates)):
+            raise ValueError("Parkour bounds require three bounded integer coordinates")
+    lower, upper = pk["min"], pk["max"]
+    for key in ("start_y", "end_y", "min_gap", "max_gap", "min_len", "max_len", "max_dy", "max_dx"):
+        if type(pk[key]) is not int or abs(pk[key]) > 1000000000:
+            raise ValueError(f"Parkour {key} must be a bounded integer")
+    for key in ("neo_percent", "wide_neo_percent"):
+        if key in pk and (type(pk[key]) is not int or not 0 <= pk[key] <= 100):
+            raise ValueError(f"Parkour {key} must be an integer in [0, 100]")
+    if not (1 <= upper[0] - lower[0] <= 33 and lower[0] <= 0 < upper[0]
+            and 1 <= upper[1] - lower[1] <= 17 and 4 <= upper[2] - lower[2] <= 10000):
+        raise ValueError("Invalid Parkour terrain bounds")
+    if not (lower[1] <= pk["start_y"] < upper[1] and lower[1] <= pk["end_y"] < upper[1]):
+        raise ValueError("Parkour start_y and end_y must lie inside vertical bounds")
+    if not (1 <= pk["min_gap"] <= pk["max_gap"] <= 4
+            and 1 <= pk["min_len"] <= pk["max_len"] <= 4
+            and 0 <= pk["max_dy"] <= 1 and 0 <= pk["max_dx"] <= 2):
+        raise ValueError("Invalid Parkour gap, length, or offset limits")
+    if any(lo < base or hi > base + extent for lo, hi, base, extent in zip(lower, upper, origin, size)):
+        raise ValueError("Parkour terrain must be inside arena bounds")
+    if (any(_intersects(lower, upper, goal["min"], goal["max"]) for goal in goals)
+            or any(_intersects(lower, upper, *_player_bounds(player["position"])) for player in scene["players"])):
+        raise ValueError("Parkour terrain must be clear of spawns and goals")
+    for x_coord in range(lower[0], upper[0]):
+        for y_coord in range(lower[1], upper[1]):
+            for z_coord in range(lower[2], upper[2]):
+                cell = (x_coord, y_coord, z_coord)
+                if (_solid(scene, cell) or not any(all(lo <= value and value + 1 <= hi
+                        for lo, value, hi in zip(zone["min"], cell, zone["max"])) for zone in zones)):
+                    raise ValueError("Parkour terrain requires clear cells inside build zones")
+
+
 def _validate_bridge_patterns(generation, scene, zones, goals, origin, size):
     _object(generation, ("bridge", "patterns"), "pattern terrain generation")
     bounds = _object(generation["bridge"], ("min", "max"), "bridge bounds")
@@ -247,6 +290,9 @@ def validate_bridge(configuration, scene):
     if "terrain_generation" in bridge:
         if "building" not in bridge:
             raise ValueError("Bridge terrain generation requires building rules")
+        if isinstance(bridge["terrain_generation"], dict) and "parkour" in bridge["terrain_generation"]:
+            _validate_parkour_terrain(bridge["terrain_generation"], scene, zones, goals, origin, size)
+            return
         if isinstance(bridge["terrain_generation"], dict) and "bridge" in bridge["terrain_generation"]:
             _validate_bridge_patterns(bridge["terrain_generation"], scene, zones, goals, origin, size)
             return

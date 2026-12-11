@@ -235,6 +235,17 @@ void checkBridgeMatchFeaturesV3() {
     features[0] = 123;
     require(!bridgeMatchFeaturesV3(actor, rules, state, 0, features), "reject invalid respawn age");
     near(features[0], 123, 0, "invalid age leaves output untouched");
+
+    // Verify v4 sub-block edge offset & continuous yaw-in-quarter alignment.
+    PlayerState edge_actor;
+    edge_actor.position = {0.25, 1.75, 0.9};
+    edge_actor.yaw = 198.0F;  // quarter 2 (-Z forward, -X right), +18 deg in quarter -> +0.4
+    float v4_features[bridge_match_feature_count_v4]{};
+    require(bridgeMatchFeaturesV4(edge_actor, rules, state, 0, v4_features), "encode v4 sub-block features");
+    near(v4_features[17], 0.25, 1e-6, "v4 subblock_right");
+    near(v4_features[18], -0.4, 1e-6, "v4 subblock_forward");
+    near(v4_features[19], 0.75, 1e-6, "v4 subblock_y");
+    near(v4_features[20], 0.4, 1e-6, "v4 grid_yaw_offset");
 }
 
 void checkBridgeTerrainGeneration() {
@@ -319,6 +330,96 @@ void checkBridgeTerrainGeneration() {
     TerrainOverlays empty(view, 1);
     require(generateBridgeTerrain(empty.view(0), patterns, 42), "zero probability pattern is valid");
     require(!empty.view(0).solid(0, 1, 0), "zero probability leaves the lane clear");
+
+    // Verify Stage 4 parkour 4-block gaps, neo pillars, seed variance, and parameter bounds.
+    std::array<Block, 11 * 7 * 36> parkour_base{};
+    BlockWorldView parkour_view{parkour_base.data(), 11, 7, 36, -5, -1, -18};
+    BridgeTerrainGeneration parkour{};
+    parkour.parkour = true;
+    parkour.center_x = 0;
+    parkour.floor_y = 1;
+    parkour.end_y = 0;
+    parkour.start_z = -15;
+    parkour.end_z = 16;
+    parkour.min_x = -3;
+    parkour.max_x = 3;
+    parkour.min_y = 0;
+    parkour.max_y = 4;
+    parkour.min_gap = 4;
+    parkour.max_gap = 4;
+    parkour.min_len = 2;
+    parkour.max_len = 2;
+    parkour.max_dy = 0;
+    parkour.max_dx = 0;
+    parkour.neo_percent = 0;
+    TerrainOverlays four_block_runs(parkour_view, 1);
+    require(generateBridgeTerrain(four_block_runs.view(0), parkour, 7), "generate 4-block parkour gaps");
+    for (int z = -15; z < -11; ++z) {
+        require(!four_block_runs.view(0).solid(0, 0, z), "first 4-block jump leaves four air gap cells");
+    }
+    require(four_block_runs.view(0).solid(0, 0, -11) && four_block_runs.view(0).solid(0, 0, -10),
+            "4-block jump lands cleanly on two-block platform");
+
+    parkour.min_gap = 3;
+    parkour.max_gap = 4;
+    parkour.max_dy = 1;
+    parkour.max_dx = 1;
+    parkour.neo_percent = 100;
+    TerrainOverlays neo_runs(parkour_view, 2);
+    require(generateBridgeTerrain(neo_runs.view(0), parkour, 42)
+            && generateBridgeTerrain(neo_runs.view(1), parkour, 99), "generate neo parkour terrain");
+    bool found_neo = false;
+    bool neo_differs = false;
+    for (int z = parkour.start_z; z < parkour.end_z; ++z) {
+        for (int x = parkour.min_x; x <= parkour.max_x; ++x) {
+            neo_differs |= neo_runs.view(0).overlay[parkour_view.cellIndex(x, 0, z)]
+                != neo_runs.view(1).overlay[parkour_view.cellIndex(x, 0, z)];
+            for (int y = parkour.min_y; y <= parkour.max_y - 2; ++y) {
+                if (neo_runs.view(0).solid(x, y, z) && neo_runs.view(0).solid(x, y + 1, z)
+                    && neo_runs.view(0).solid(x, y + 2, z)) {
+                    found_neo = true;
+                    require(!neo_runs.view(0).solid(x - 1, y + 1, z)
+                            && !neo_runs.view(0).solid(x + 1, y + 1, z),
+                            "neo pillar keeps both wrap lanes clear");
+                }
+            }
+        }
+    }
+    require(found_neo && neo_differs, "neo pillar generated and seeded per episode");
+
+    auto invalid_gap = parkour;
+    invalid_gap.max_gap = 5;
+    require(!generateBridgeTerrain(neo_runs.view(0), invalid_gap, 42), "reject max_gap > 4");
+    auto invalid_neo = parkour;
+    invalid_neo.neo_percent = 101;
+    require(!generateBridgeTerrain(neo_runs.view(0), invalid_neo, 42), "reject neo_percent > 100");
+    auto invalid_wide = parkour;
+    invalid_wide.wide_neo_percent = 101;
+    require(!generateBridgeTerrain(neo_runs.view(0), invalid_wide, 42), "reject wide_neo_percent > 100");
+
+    auto wide_cfg = parkour;
+    wide_cfg.neo_percent = 0;
+    wide_cfg.wide_neo_percent = 100;
+    TerrainOverlays wide_runs(parkour_view, 1);
+    require(generateBridgeTerrain(wide_runs.view(0), wide_cfg, 42), "generate wide bypass neo terrain");
+    bool found_wide = false;
+    for (int z = wide_cfg.start_z + 1; z < wide_cfg.end_z - 1; ++z) {
+        for (int x = wide_cfg.min_x + 1; x <= wide_cfg.max_x - 1; ++x) {
+            for (int y = wide_cfg.min_y; y <= wide_cfg.max_y - 2; ++y) {
+                if (wide_runs.view(0).solid(x, y, z) && wide_runs.view(0).solid(x, y + 1, z)
+                    && wide_runs.view(0).solid(x, y + 2, z)) {
+                    found_wide = true;
+                    require(wide_runs.view(0).solid(x - 1, y, z - 1) && wide_runs.view(0).solid(x, y, z - 1)
+                            && wide_runs.view(0).solid(x + 1, y, z - 1),
+                            "wide bypass neo builds 3-wide landing on goal side");
+                    require(!wide_runs.view(0).solid(x - 1, y, z + 1) && wide_runs.view(0).solid(x, y, z + 1)
+                            && !wide_runs.view(0).solid(x + 1, y, z + 1),
+                            "wide bypass neo keeps single-block takeoff on approach side");
+                }
+            }
+        }
+    }
+    require(found_wide, "wide bypass neo generated cleanly");
 }
 
 void checkBridgeLocalVoxels() {
@@ -427,6 +528,19 @@ void checkBridgeLocalVoxels() {
     base[38] = static_cast<Block>(2);
     require(!bridgeLocalVoxels(world, {0.0, 0.0, 0.0}, 0.0F, 0, output.data()),
         "voxel unknown base state rejected");
+    base[38] = Block::air;
+
+    // Verify forward-extended [6, 9, 13] voxels reach 1 block deeper down (-3) and +8 forward.
+    std::array<Block, 5 * 7 * 15> fwd_base{};
+    BlockWorldView fwd_world{fwd_base.data(), 5, 7, 15, -2, -4, -3};
+    fwd_base[fwd_world.cellIndex(0, -3, 8)] = Block::solid;  // y = -3, z = +8 relative to (0, 0, 0)
+    fwd_base[fwd_world.cellIndex(0, 2, 0)] = Block::solid;   // y = +2, z = 0
+    std::array<std::uint8_t, bridge_forward_voxel_count> fwd_output{};
+    require(bridgeForwardVoxels(fwd_world, {0.5, 0.5, 0.5}, 0.0F, 0, fwd_output.data()),
+        "forward voxels succeed");
+    const auto fwd_idx = [](int up, int right, int forward) { return (up * 9 + right) * 13 + forward; };
+    require(fwd_output[fwd_idx(0, 4, 12)] == 1 && fwd_output[fwd_idx(5, 4, 4)] == 1,
+        "forward voxels capture down-3 and forward+8");
 }
 
 void checkGoldenAppleBoundary() {

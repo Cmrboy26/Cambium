@@ -636,7 +636,81 @@ struct TrainingBatch {
         if (generate_terrain) {
             if (!rules.building.enabled) throw std::invalid_argument("Bridge terrain generation requires building rules");
             const auto& source = config.at("terrain_generation");
-            if (source.is_object() && source.contains("bridge")) {
+            if (source.is_object() && source.contains("parkour")) {
+                if (source.size() != 1 || !source["parkour"].is_object()) {
+                    throw std::invalid_argument("Invalid Parkour terrain generation");
+                }
+                const auto& pk = source["parkour"];
+                const char* pk_keys[]{"min", "max", "start_y", "end_y", "min_gap", "max_gap",
+                                      "min_len", "max_len", "max_dy", "max_dx"};
+                const bool has_neo = pk.contains("neo_percent");
+                const bool has_wide_neo = pk.contains("wide_neo_percent");
+                const std::size_t expected_size = 10U + (has_neo ? 1U : 0U) + (has_wide_neo ? 1U : 0U);
+                if (pk.size() != expected_size) {
+                    throw std::invalid_argument("Invalid Parkour terrain generation fields");
+                }
+                for (const auto* key : pk_keys) {
+                    if (!pk.contains(key)) throw std::invalid_argument("Missing Parkour terrain field");
+                }
+                int lower[3]{}, upper[3]{};
+                for (int axis = 0; axis < 3; ++axis) {
+                    for (const char* name : {"min", "max"}) {
+                        const auto& values = pk[name];
+                        if (!values.is_array() || values.size() != 3 || !values[axis].is_number_integer()
+                            || values[axis] < -1000000000 || values[axis] > 1000000000) {
+                            throw std::invalid_argument("Parkour bounds require bounded integer coordinates");
+                        }
+                    }
+                    lower[axis] = pk["min"][axis].get<int>();
+                    upper[axis] = pk["max"][axis].get<int>();
+                }
+                for (const char* key : {"start_y", "end_y", "min_gap", "max_gap",
+                                        "min_len", "max_len", "max_dy", "max_dx"}) {
+                    if (!pk[key].is_number_integer() || pk[key] < -1000000000 || pk[key] > 1000000000) {
+                        throw std::invalid_argument("Parkour parameters must be bounded integers");
+                    }
+                }
+                for (const char* opt : {"neo_percent", "wide_neo_percent"}) {
+                    if (pk.contains(opt) && (!pk[opt].is_number_integer()
+                                             || pk[opt] < 0 || pk[opt] > 100)) {
+                        throw std::invalid_argument("Parkour neo percentage must be an integer in [0, 100]");
+                    }
+                }
+                generation.parkour = true;
+                generation.min_x = lower[0];
+                generation.max_x = upper[0] - 1;
+                generation.min_y = lower[1];
+                generation.max_y = upper[1] - 1;
+                generation.start_z = lower[2];
+                generation.end_z = upper[2];
+                generation.center_x = 0;
+                generation.floor_y = pk["start_y"].get<int>();
+                generation.end_y = pk["end_y"].get<int>();
+                generation.min_gap = pk["min_gap"].get<int>();
+                generation.max_gap = pk["max_gap"].get<int>();
+                generation.min_len = pk["min_len"].get<int>();
+                generation.max_len = pk["max_len"].get<int>();
+                generation.max_dy = pk["max_dy"].get<int>();
+                generation.max_dx = pk["max_dx"].get<int>();
+                generation.neo_percent = has_neo ? pk["neo_percent"].get<int>() : 0;
+                generation.wide_neo_percent = has_wide_neo ? pk["wide_neo_percent"].get<int>() : 0;
+                TerrainOverlays validation(terrain.blocks, 1);
+                if (!generateBridgeTerrain(validation.view(0), generation, 0)) {
+                    throw std::invalid_argument("Invalid Parkour terrain bounds or parameters");
+                }
+                for (int z = generation.start_z; z < generation.end_z; ++z) {
+                    for (int y = generation.min_y; y <= generation.max_y; ++y) {
+                        for (int x = generation.min_x; x <= generation.max_x; ++x) {
+                            const Aabb cell{{double(x), double(y), double(z)},
+                                            {double(x + 1), double(y + 1), double(z + 1)}};
+                            if (!bridgeBuildZoneContains(rules.building, x, y, z)
+                                || cell.intersects(rules.goals[0]) || cell.intersects(rules.goals[1])) {
+                                throw std::invalid_argument("Parkour terrain must be in build zones and outside goals");
+                            }
+                        }
+                    }
+                }
+            } else if (source.is_object() && source.contains("bridge")) {
                 if (source.size() != 2 || !source.contains("patterns") || !source["bridge"].is_object()
                     || source["bridge"].size() != 2 || !source["bridge"].contains("min")
                     || !source["bridge"].contains("max") || !source["patterns"].is_array()
@@ -1278,6 +1352,8 @@ MCSIM_EXPORT const char* mcsim_build_info() {
         {"bridge_shared_reward_version", 1},
         {"bridge_outcome_reward_version", 1},
         {"bridge_local_voxels_version", 1},
+        {"bridge_forward_voxels_version", 1},
+        {"bridge_subblock_features_version", 1},
         {"bridge_placement_voxels_version", 1},
         {"bridge_host_match_features_version", 1},
         {"bridge_respawn_age_version", 1},
@@ -1618,6 +1694,28 @@ MCSIM_EXPORT int mcsim_bridge_placement_voxels(void* handle, std::uint8_t* outpu
                                            batch.bridge_states[world], player,
                                            voxels.data() + index * bridge_local_voxel_count)) {
                     throw std::runtime_error("Invalid Bridge placement voxel snapshot");
+                }
+            }
+        }
+        std::copy(voxels.begin(), voxels.end(), output);
+    });
+}
+MCSIM_EXPORT int mcsim_bridge_forward_voxels(void* handle, std::uint8_t* output, std::size_t count) {
+    return protect([&] {
+        if (!handle || !output) throw std::invalid_argument("Null Bridge forward voxel argument");
+        const auto& batch = *static_cast<TrainingBatch*>(handle);
+        batch.requireHostState();
+        if (!batch.bridge_enabled) throw std::invalid_argument("Bridge is not configured");
+        const auto expected = batch.players.size() * std::size_t(bridge_forward_voxel_count);
+        if (count != expected) throw std::invalid_argument("Invalid Bridge forward voxel buffer size");
+        std::vector<std::uint8_t> voxels(expected);
+        for (std::size_t world = 0; world < batch.worlds.size(); ++world) {
+            for (int player = 0; player < 2; ++player) {
+                const auto index = world * 2 + player;
+                const auto& actor = batch.players[index];
+                if (!bridgeForwardVoxels(batch.blocks[world], actor.position, actor.yaw, player,
+                                         voxels.data() + index * bridge_forward_voxel_count)) {
+                    throw std::runtime_error("Invalid Bridge forward voxel snapshot");
                 }
             }
         }
@@ -2050,8 +2148,13 @@ MCSIM_EXPORT const char* mcsim_replay_frame(void* handle, int environment) {
                 const auto blocks = batch.blocks[environment];
                 const auto& generation = batch.bridge_terrain_generation;
                 int start_x = generation.center_x - 2, end_x = generation.center_x + 3;
-                int end_y = generation.floor_y + 2;
-                if (generation.pattern_count) {
+                int start_y = generation.floor_y, end_y = generation.floor_y + 2;
+                if (generation.parkour) {
+                    start_x = generation.min_x;
+                    end_x = generation.max_x + 1;
+                    start_y = generation.min_y;
+                    end_y = generation.max_y + 1;
+                } else if (generation.pattern_count) {
                     int top = 0, side = 0;
                     for (int index = 0; index < generation.pattern_count; ++index) {
                         const auto& pattern = generation.patterns[index];
@@ -2064,7 +2167,7 @@ MCSIM_EXPORT const char* mcsim_replay_frame(void* handle, int environment) {
                 }
                 for (int z = generation.start_z; z < generation.end_z; ++z) {
                     for (int x = start_x; x < end_x; ++x) {
-                        for (int y = generation.floor_y; y < end_y; ++y) {
+                        for (int y = start_y; y < end_y; ++y) {
                             const auto index = blocks.cellIndex(x, y, z);
                             if (index < 0 || blocks.overlay[index] == PlacedBlock::empty) continue;
                             initial_terrain.push_back({{"player", blocks.overlay[index] == PlacedBlock::team0 ? 0 : 1},

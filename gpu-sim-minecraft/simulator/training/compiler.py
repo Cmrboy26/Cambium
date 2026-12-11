@@ -62,6 +62,12 @@ def _seed(value, label):
     return value
 
 
+def _learner_seat(value):
+    if type(value) is not int or value not in (0, 1):
+        raise ValueError("Learner seat must be 0 or 1")
+    return value
+
+
 def _version(value, format_name, version, label):
     if value.get("format") != format_name or type(value.get("version")) is not int or value["version"] != version:
         raise ValueError(f"Unsupported {label} format/version")
@@ -418,13 +424,15 @@ def _resolved_evaluations(value, policy, opponents):
 
 
 def _resolved(value, base_dir):
-    fields(value, ("format", "version", "name", "seed", "policy", "learner", "opponents",
+    fields(value, ("format", "version", "name", "seed", "policy", "learner", "learner_seat", "opponents",
                    "stages", "evaluations", "scenario", "snapshots", "bridge_observation", "model",
                    "algorithm"), "resolved experiment")
     _version(value, "minecraft_sim_experiment", 1, "resolved experiment")
     result = deepcopy(value)
     result["name"] = _name(result.get("name"), "Experiment name")
     result["seed"] = _seed(result.get("seed"), "Experiment seed")
+    if "learner_seat" in result:
+        result["learner_seat"] = _learner_seat(result["learner_seat"])
     result["policy"] = _policy(result.get("policy"))
     result["learner"] = _learner(result.get("learner", {}))
     if "model" in result:
@@ -656,7 +664,7 @@ def resolve_experiment(value, base_dir):
     base_dir = Path(base_dir).resolve()
     if value.get("format") == "minecraft_sim_experiment":
         return _resolved(value, base_dir)
-    fields(value, ("format", "version", "name", "seed", "policy", "environment", "learner",
+    fields(value, ("format", "version", "name", "seed", "policy", "environment", "learner", "learner_seat",
                    "opponents", "mixtures", "stages", "evaluations", "snapshots", "bridge_observation", "model",
                    "algorithm"), "training plan")
     _version(value, "minecraft_sim_training_plan", 2, "training plan")
@@ -691,6 +699,8 @@ def resolve_experiment(value, base_dir):
         result["model"] = validate_model_descriptor(value["model"])
     if "algorithm" in value:
         result["algorithm"] = validate_algorithm_descriptor(value["algorithm"])
+    if "learner_seat" in value:
+        result["learner_seat"] = _learner_seat(value["learner_seat"])
     named_stages = {}
     for stage in stages:
         fields(stage, (*CONDITION_FIELDS, "name", "advance", "evaluations", "snapshots"), "stage")

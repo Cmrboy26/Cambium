@@ -3238,6 +3238,43 @@ class EpisodeMetricChecks(unittest.TestCase):
         evaluation.step(first, evaluation.learner_slots())
         self.assertEqual(evaluation.result(17), result)
 
+    def test_resident_bridge_evaluation_pins_learner_seat(self):
+        evaluation = ResidentBridgeEvaluation(3, 4, torch.device("cpu"), learner_seat=1)
+        self.assertEqual(evaluation.learner_slots().tolist(), [1, 1, 1])
+        first = {"rewards": torch.tensor([[0., 2.], [0., 3.], [0., 1.]]),
+                 "terminated": torch.tensor([1, 1, 0], dtype=torch.uint8),
+                 "truncated": torch.zeros(3, dtype=torch.uint8),
+                 "losses": torch.tensor([[1, 0], [0, 1], [0, 0]], dtype=torch.uint8),
+                 "bridge_scored": torch.tensor([[0, 1], [1, 0], [0, 0]], dtype=torch.uint8)}
+        evaluation.step(first, evaluation.learner_slots())
+        self.assertEqual(evaluation.learner_slots().tolist(), [1, 1, 1])
+        second = {"rewards": torch.tensor([[0., 4.], [0., 5.], [0., 6.]]),
+                  "terminated": torch.tensor([1, 1, 0], dtype=torch.uint8),
+                  "truncated": torch.tensor([0, 0, 1], dtype=torch.uint8),
+                  "losses": torch.tensor([[1, 0], [0, 1], [0, 0]], dtype=torch.uint8),
+                  "bridge_scored": torch.tensor([[0, 1], [0, 0], [0, 0]], dtype=torch.uint8)}
+        evaluation.step(second, evaluation.learner_slots())
+        result = evaluation.result(17)
+        self.assertEqual((result["episodes"], result["wins"], result["losses"], result["truncations"]), (4, 2, 1, 1))
+        self.assertEqual([seat["episodes"] for seat in result["seats"]], [0, 4])
+        self.assertEqual(result["win_rate"], 0.5)
+
+    def test_resident_opponent_pool_pins_learner_seat(self):
+        contract = validate_contract({
+            "format": "minecraft_sim_policy", "version": 1, "minecraft": "26.3", "ticks_per_action": 1,
+            "requires": ["movement"],
+            "observations": [{"feature": "self.health_fraction", "scale": 1.0}],
+            "actions": [{"name": "movement", "values": ["neutral", "forward"]},
+                        {"name": "jump", "values": [False, True]}]})
+        host = OpponentPool({"target": {"type": "scripted", "controller": "stationary_target"}},
+                            contract, 4, "cpu", 17, learner_seat=1)
+        host.configure([{"id": "target", "weight": 1}], {"fixed": {}})
+        resident = ResidentOpponentPool(host, "cpu", 17)
+        resident.reset(torch.ones(4, dtype=torch.bool))
+        self.assertEqual(resident.learner_slots.tolist(), [1, 1, 1, 1])
+        resident.reset(torch.tensor([True, False, True, False]))
+        self.assertEqual(resident.learner_slots.tolist(), [1, 1, 1, 1])
+
     def test_launch_smash_requires_same_player_and_uninterrupted_flight(self):
         behavior = BehaviorEvaluation(4)
         slots = np.array([0, 1, 0, 0])

@@ -70,8 +70,10 @@ def bridge_observation_inputs(environment, scalar, descriptor=None, states=None)
     kits = [environment.bridge_kits(player) for player in (0, 1)]
     version = 1 if descriptor is None else validate_bridge_observation_descriptor(descriptor)["version"]
     voxels = (environment.bridge_local_voxels(placement=True) if version == 5
+              else environment.bridge_local_voxels(forward=True) if version in (6, 7)
               else environment.bridge_local_voxels())
-    features = np.empty((environment.count, 2, 10 if version == 1 else 18 if version == 4 else 17), dtype=np.float32)
+    feature_count = 10 if descriptor is None else len(descriptor["match_features"])
+    features = np.empty((environment.count, 2, feature_count), dtype=np.float32)
     for world, state in enumerate(states):
         for player in (0, 1):
             kit = kits[player][world]
@@ -89,9 +91,31 @@ def bridge_observation_inputs(environment, scalar, descriptor=None, states=None)
         targets = np.asarray([(np.asarray(goals[1 - player]["min"]) + goals[1 - player]["max"]) / 2
                               for player in (0, 1)], dtype=np.float64)
         targets = np.broadcast_to(targets, (environment.count, 2, 3))
-        features[..., 10:17] = actor_task_observations(environment.actor_task_state(), targets)
+        actor_state = environment.actor_task_state()
+        features[..., 10:17] = actor_task_observations(actor_state, targets)
     if version == 4:
         features[..., 17] = environment.bridge_match_features_v3()[..., 17]
+    if version == 7:
+        yaw = actor_state[..., 3]
+        reduced = np.fmod(yaw, 360.0)
+        quarter = np.where(
+            reduced >= 0.0,
+            np.where(reduced < 45.0, 0, np.where(reduced < 135.0, 1, np.where(reduced < 225.0, 2, np.where(reduced < 315.0, 3, 0)))),
+            np.where(reduced >= -45.0, 0, np.where(reduced >= -135.0, 3, np.where(reduced >= -225.0, 2, np.where(reduced >= -315.0, 1, 0)))),
+        )
+        fx = actor_state[..., 0] - (np.floor(actor_state[..., 0]) + 0.5)
+        fy = actor_state[..., 1] - np.floor(actor_state[..., 1])
+        fz = actor_state[..., 2] - (np.floor(actor_state[..., 2]) + 0.5)
+        forward_x = np.asarray([0, -1, 0, 1])[quarter]
+        forward_z = np.asarray([1, 0, -1, 0])[quarter]
+        right_x = np.asarray([1, 0, -1, 0])[quarter]
+        right_z = np.asarray([0, 1, 0, -1])[quarter]
+        raw_delta = yaw - quarter * 90.0
+        yaw_offset = raw_delta - 360.0 * np.floor((raw_delta + 180.0) / 360.0)
+        features[..., 17] = (fx * right_x + fz * right_z).astype(np.float32)
+        features[..., 18] = (fx * forward_x + fz * forward_z).astype(np.float32)
+        features[..., 19] = fy.astype(np.float32)
+        features[..., 20] = (yaw_offset / 45.0).astype(np.float32)
     return {"scalar": scalar.copy(), "match": features, "voxels": voxels}
 
 
@@ -162,7 +186,7 @@ def resident_unsupported(plan, device):
             if reason:
                 return f"Stage {stage['name']!r}: {reason}"
             descriptor = plan.get("bridge_observation")
-            if descriptor is None or validate_bridge_observation_descriptor(descriptor)["version"] not in (3, 4, 5):
+            if descriptor is None or validate_bridge_observation_descriptor(descriptor)["version"] not in (3, 4, 5, 6, 7):
                 return f"Stage {stage['name']!r} requires a portable Bridge observation descriptor"
         if not bridge and len(scenario["arenas"]) != 1:
             return f"Stage {stage['name']!r} has multiple arenas"
@@ -375,10 +399,11 @@ class SampledWorlds:
         if (not isinstance(scalar, np.ndarray) or scalar.dtype != np.float32
                 or scalar.shape != (self.count, 2, self.observation_dim)):
             raise ValueError("Bridge scalar observations have an invalid shape or dtype")
-        version = 1 if descriptor is None else validate_bridge_observation_descriptor(descriptor)["version"]
+        feature_count = 10 if descriptor is None else len(descriptor["match_features"])
+        voxel_shape = (5, 9, 9) if descriptor is None else tuple(descriptor["voxel_shape"])
         result = {"scalar": np.empty((self.count, 2, self.observation_dim), dtype=np.float32),
-                  "match": np.empty((self.count, 2, 10 if version == 1 else 18 if version == 4 else 17), dtype=np.float32),
-                  "voxels": np.empty((self.count, 2, 5, 9, 9), dtype=np.uint8)}
+                  "match": np.empty((self.count, 2, feature_count), dtype=np.float32),
+                  "voxels": np.empty((self.count, 2, *voxel_shape), dtype=np.uint8)}
         for ids, environment in self.groups:
             group_states = None if states is None else [states[int(world)] for world in ids]
             inputs = bridge_observation_inputs(environment, scalar[ids], descriptor, group_states)
@@ -537,7 +562,10 @@ class SampledWorlds:
 
 
 class OpponentPool:
-    def __init__(self, definitions, contract, count, device, seed, learner=None):
+    def __init__(self, definitions, contract, count, device, seed, learner=None, learner_seat=None):
+        if learner_seat not in (None, 0, 1):
+            raise ValueError("Learner seat must be None, 0, or 1")
+        self.learner_seat = learner_seat
         self.count = count
         self.names = list(definitions)
         streams = np.random.SeedSequence(seed).spawn(2)
@@ -564,7 +592,8 @@ class OpponentPool:
         ids = np.flatnonzero(mask)
         selected = self.rng.choice(len(self.mixture), len(ids), p=weights(self.mixture))
         self.assignments[ids] = [self.names.index(self.mixture[int(index)]["id"]) for index in selected]
-        self.learner_slots[ids] = self.side_rng.integers(0, 2, len(ids))
+        self.learner_slots[ids] = (self.learner_seat if self.learner_seat is not None
+                                   else self.side_rng.integers(0, 2, len(ids)))
 
     def capture(self, learner, update, controls, force=False):
         for controller in self.controllers.values():
@@ -716,8 +745,9 @@ class ResidentFixedLane:
 def _resident_bridge_observations(model, observations, count, device):
     if set(observations) != {"scalar", "match", "voxels"}:
         raise ValueError("Resident Bridge observations require scalar, match and voxels")
+    voxel_shape = tuple(model.descriptor["voxel_shape"]) if getattr(model, "descriptor", None) else (5, 9, 9)
     shapes = {"scalar": (count, 2, model.observation_dim),
-              "match": (count, 2, model.match_dim), "voxels": (count, 2, 5, 9, 9)}
+              "match": (count, 2, model.match_dim), "voxels": (count, 2, *voxel_shape)}
     dtypes = {"scalar": torch.float32, "match": torch.float32, "voxels": torch.uint8}
     for name, value in observations.items():
         if (not isinstance(value, torch.Tensor) or value.shape != shapes[name]
@@ -745,6 +775,7 @@ class ResidentOpponentPool:
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
         self.count = pool.count
+        self.learner_seat = pool.learner_seat
         self.names = pool.names
         self.controllers = []
         self.lanes = {}
@@ -797,7 +828,8 @@ class ResidentOpponentPool:
         if mask.shape != (self.count,) or mask.dtype != torch.bool or mask.device != self.device:
             raise ValueError("Resident opponent reset mask must be a device boolean vector")
         selected = self.choices[torch.searchsorted(self.cumulative, self._uniform(0))]
-        sides = (self._uniform(1) >= 0.5).to(torch.long)
+        sides = (torch.full_like(selected, self.learner_seat) if self.learner_seat is not None
+                 else (self._uniform(1) >= 0.5).to(torch.long))
         self.assignments = torch.where(mask, selected, self.assignments)
         self.learner_slots = torch.where(mask, sides, self.learner_slots)
         self.episodes += mask.to(torch.long)
@@ -1332,10 +1364,11 @@ def _collect(model, worlds, pool, observations, steps, device, fixed, timer, lea
                                     else torch.float32, device=device)
                    for name in ("log_probs", "values", "next_values", "rewards", "terminated", "truncated")}
         if structured_bridge:
+            voxel_shape = tuple(model.descriptor["voxel_shape"])
             rollout["observations"] = {
                 "scalar": torch.empty((*shape, worlds.observation_dim), device=device),
                 "match": torch.empty((*shape, model.match_dim), device=device),
-                "voxels": torch.empty((*shape, 5, 9, 9), dtype=torch.uint8, device=device)}
+                "voxels": torch.empty((*shape, *voxel_shape), dtype=torch.uint8, device=device)}
             bridge_inputs = worlds.bridge_observations(observations, model.descriptor)
         else:
             rollout["observations"] = torch.empty((*shape, worlds.observation_dim), device=device)
@@ -1456,7 +1489,10 @@ def _collect(model, worlds, pool, observations, steps, device, fixed, timer, lea
 
 
 class ResidentBridgeEvaluation:
-    def __init__(self, count, episodes, device):
+    def __init__(self, count, episodes, device, learner_seat=None):
+        if learner_seat not in (None, 0, 1):
+            raise ValueError("Learner seat must be None, 0, or 1")
+        self.learner_seat = learner_seat
         self.episodes = episodes
         self.indices = torch.arange(count, device=device)
         self.tickets = self.indices.clone()
@@ -1468,6 +1504,8 @@ class ResidentBridgeEvaluation:
         self.totals = torch.zeros((2, 7), dtype=torch.long, device=device)
 
     def learner_slots(self):
+        if self.learner_seat is not None:
+            return torch.full_like(self.tickets, self.learner_seat)
         return self.tickets.clamp_min(0) % 2
 
     def step(self, outputs, slots):
@@ -1630,9 +1668,9 @@ def _bridge_evaluation_opponents(pool, suite):
     return result
 
 
-def _resident_bridge_evaluation_loop(model, collector, episodes, fixed, seed, poll_steps=32):
+def _resident_bridge_evaluation_loop(model, collector, episodes, fixed, seed, poll_steps=32, learner_seat=None):
     worlds, pool, environment = collector.worlds, collector.pool, collector.environment
-    evaluation = ResidentBridgeEvaluation(worlds.count, episodes, collector.device)
+    evaluation = ResidentBridgeEvaluation(worlds.count, episodes, collector.device, learner_seat=learner_seat)
     pool.learner_slots.copy_(evaluation.learner_slots())
     valid = torch.ones((), dtype=torch.bool, device=collector.device)
     while True:
@@ -1673,13 +1711,16 @@ def _evaluate_bridge_resident(model, plan, suite, options, opponent_pool):
     was_training = model.training
     model.eval()
     try:
-        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"], learner=model)
+        learner_seat = plan.get("learner_seat")
+        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"],
+                            learner=model, learner_seat=learner_seat)
         pool.configure(suite["opponents"], suite["controls"])
         for entry in suite["opponents"]:
             if isinstance(pool.controllers[entry["id"]], FrozenSelfPlayController):
                 _copy_bridge_snapshot(pool, opponent_pool, entry["id"])
         collector = ResidentCollector(worlds, pool, suite["seed"], bridge_descriptor=model.descriptor)
-        result = _resident_bridge_evaluation_loop(model, collector, suite["episodes"], fixed, suite["seed"])
+        result = _resident_bridge_evaluation_loop(model, collector, suite["episodes"], fixed, suite["seed"],
+                                                  learner_seat=learner_seat)
         result["opponents"] = _bridge_evaluation_opponents(pool, suite)
         return result
     finally:
@@ -1702,14 +1743,16 @@ def _evaluate_bridge(model, plan, suite, options, device, opponent_pool):
     was_training = model.training
     model.eval()
     try:
-        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"], learner=model)
+        learner_seat = plan.get("learner_seat")
+        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"],
+                            learner=model, learner_seat=learner_seat)
         pool.configure(suite["opponents"], suite["controls"])
         for entry in suite["opponents"]:
             if isinstance(pool.controllers[entry["id"]], FrozenSelfPlayController):
                 _copy_bridge_snapshot(pool, opponent_pool, entry["id"])
         pool.reset(np.ones(count, dtype=bool))
         tickets = np.arange(count, dtype=np.int64)
-        pool.learner_slots[:] = tickets % 2
+        pool.learner_slots[:] = learner_seat if learner_seat is not None else tickets % 2
         next_ticket = count
         generator = torch.Generator(device=device).manual_seed(suite["seed"])
         if isinstance(model, AgentModelAdapter):
@@ -1781,7 +1824,8 @@ def _evaluate_bridge(model, plan, suite, options, device, opponent_pool):
                     for world in np.flatnonzero(done):
                         tickets[world] = next_ticket if next_ticket < suite["episodes"] else -1
                         if tickets[world] >= 0:
-                            pool.learner_slots[world] = tickets[world] % 2
+                            pool.learner_slots[world] = (learner_seat if learner_seat is not None
+                                                         else tickets[world] % 2)
                             next_ticket += 1
         result = {**totals, "episodes": finished, "worlds": count, "seed": suite["seed"], "seats": seats,
                   "reward_mean": reward_total / finished}
@@ -1858,7 +1902,8 @@ def _evaluate_duel_resident(model, plan, suite, options, opponent_pool=None):
     was_training = model.training
     model.eval()
     try:
-        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"], learner=model)
+        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"],
+                            learner=model, learner_seat=plan.get("learner_seat"))
         pool.configure(suite["opponents"], suite["controls"])
         if opponent_pool is not None:
             pool.copy_snapshots(opponent_pool)
@@ -1877,6 +1922,7 @@ def resident_evaluation_unsupported(plan, suite, device, build_info):
     if bridge and plan["policy"].get("ticks_per_action") != 1:
         return "Resident Bridge evaluation requires ticks_per_action 1"
     evaluation_plan = {"bridge_observation": plan.get("bridge_observation"), "opponents": plan["opponents"],
+                       "learner_seat": plan.get("learner_seat"),
                        "stages": [{"name": "evaluation", "scenario": scenario, "opponents": suite["opponents"]}]}
     reason = resident_unsupported(evaluation_plan, device)
     if reason is not None:
@@ -1902,7 +1948,8 @@ def evaluate(model, plan, suite, options, device, fixed, opponent_pool=None):
     was_training = model.training
     model.eval()
     try:
-        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"], learner=model)
+        pool = OpponentPool(plan["opponents"], plan["policy"], count, options.device, suite["seed"],
+                            learner=model, learner_seat=plan.get("learner_seat"))
         pool.configure(suite["opponents"], suite["controls"])
         if opponent_pool is not None:
             pool.copy_snapshots(opponent_pool)
@@ -1991,7 +2038,7 @@ def export_replay(model, plan, stage, options, scenario, provenance, device, rou
                   opponent_pool=None, agent=None, trainer=None, replay_seed=None):
     if agent is None and trainer is None:
         return _export_replay(model, plan, stage, options, scenario, provenance, device, rounds, update,
-                              directory, opponent_pool)
+                              directory, opponent_pool, replay_seed=replay_seed)
     if agent is None or trainer is None or type(replay_seed) is not int or not 0 <= replay_seed < 2**64:
         raise ValueError("Registered replay requires an agent, trainer and unsigned 64-bit replay seed")
     from simulator.training.agent_api import ActorRng
@@ -2050,8 +2097,9 @@ def _export_replay(model, plan, stage, options, scenario, provenance, device, ro
             path = Path(temporary) / "episode.json"
             scene = {name: value for name, value in scenario.items() if name != "experimental_bridge"}
             path.write_text(json.dumps(scene), encoding="utf-8")
+            environment_seed = plan["seed"] if replay_seed is None else replay_seed
             with Environment(1, options.device, path, options.library, options.max_ticks,
-                             plan["seed"], contract=plan["policy"], bridge=bridge) as environment:
+                             environment_seed, contract=plan["policy"], bridge=bridge) as environment:
                 if bridge is not None and environment.max_ticks > 100000:
                     raise ValueError("Research replay requires max_ticks <= 100000")
                 pool = OpponentPool({provenance["id"]: plan["opponents"][provenance["id"]]},
@@ -2383,7 +2431,8 @@ def run(options, checkpoint=None):
             optimizer = None
         else:
             optimizer = torch.optim.Adam(model.parameters(), lr=options.lr, eps=1e-5)
-        pool = OpponentPool(plan["opponents"], plan["policy"], options.envs, options.device, plan["seed"], learner=model)
+        pool = OpponentPool(plan["opponents"], plan["policy"], options.envs, options.device, plan["seed"],
+                            learner=model, learner_seat=plan.get("learner_seat"))
         pool.configure(stage["opponents"], stage["controls"])
         if rollout_backend == "cuda-resident":
             opponent_reason = resident_opponent_unsupported(pool, plan["stages"])
@@ -2695,7 +2744,8 @@ def run(options, checkpoint=None):
                             torch.manual_seed(seed)
                         try:
                             kwargs = ({"agent": api_agent, "trainer": trainer,
-                                       "replay_seed": seed % 2**64} if plugin else {})
+                                       "replay_seed": seed % 2**64}
+                                      if plugin else {"replay_seed": seed % 2**64})
                             provenance = pool.provenance(world)
                             if worlds.bridge_scenario is not None and len(stage["scenario"]["arenas"]) > 1:
                                 provenance["arena_index"] = worlds.sampler.arenas[world]

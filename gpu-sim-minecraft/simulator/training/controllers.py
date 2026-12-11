@@ -725,7 +725,7 @@ class _PolicyController(_BatchedController):
         if (scalar.dtype != np.float32 or not isinstance(match, np.ndarray)
                 or match.dtype != np.float32 or match.shape != (len(scalar), self.model.match_dim)
                 or not np.isfinite(match).all() or not isinstance(voxels, np.ndarray)
-                or voxels.dtype != np.uint8 or voxels.shape != (len(scalar), 5, 9, 9)
+                or voxels.dtype != np.uint8 or voxels.shape != (len(scalar), *self.model.descriptor["voxel_shape"])
                 or (voxels >= self.model.descriptor["voxel_categories"]).any()):
             raise ValueError("Invalid structured Bridge observations")
         return observations, indices

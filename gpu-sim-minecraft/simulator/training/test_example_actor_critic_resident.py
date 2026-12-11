@@ -16,7 +16,15 @@ from simulator.training.agent_api import (
 )
 from simulator.training.agent_runtime import ActorStreams, act_rows
 from simulator.training.agents.deep_voxel_agent import DeepVoxelAgent, DeepVoxelOptions
+from simulator.training.agents.dual_scale_agent import DualScaleAgent, DualScaleOptions
 from simulator.training.agents.example_actor_critic import ActorCriticOptions, VoxelOptions
+from simulator.training.agents.parkour_cnn_agent import (
+    BlocksOnlyVoxelEncoder,
+    CNN_PRESETS,
+    ParkourCnnAgent,
+    ParkourCnnOptions,
+    VoxelInputEncoder,
+)
 from simulator.training.agents.placement_voxel_agent import PlacementVoxelAgent, PlacementVoxelOptions
 
 
@@ -334,6 +342,299 @@ agent_registration(sys.argv[3], 1)
         finally:
             torch.cuda.set_sync_debug_mode(previous)
         torch.cuda.synchronize(device)
+
+    def test_dual_scale_agent_host_and_resident_ppo(self):
+        from simulator.training.ppo_adapter import PPOOptions, PPOTrainer
+
+        agent = create_agent("dual_scale_3d", 1, observation_spec=OBSERVATIONS, action_spec=ACTIONS,
+                             options=DualScaleOptions(hidden_dim=16), backend="resident")
+        self.assertIsInstance(agent, DualScaleAgent)
+        trainer = PPOTrainer(agent=agent, observation_spec=OBSERVATIONS, action_spec=ACTIONS,
+                             device=torch.device("cpu"), options=PPOOptions(sample_style="resident"))
+        obs = observe(torch.zeros(4), torch.arange(4, dtype=torch.float32), torch.arange(4))
+        rng = ActorRng("cpu", 19)
+        action = trainer.act(obs, fixed={}, rng=rng)
+        self.assertEqual(action.indices.shape, (4, 2))
+        self.assertIn("ppo_log_prob", action.extras)
+
+    @skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_dual_scale_agent_does_not_synchronize(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        agent = create_agent("dual_scale_3d", 1, observation_spec=OBSERVATIONS, action_spec=ACTIONS,
+                             options=DualScaleOptions(hidden_dim=16), backend="resident").to(device)
+        ids = torch.arange(4, device=device)
+        obs = observe(torch.zeros(4, device=device), ids.float(), ids)
+        rng = ActorRng(device, 22)
+        with torch.no_grad():
+            agent.act(obs, deterministic=False, fixed={"jump": 1}, rng=rng)
+        torch.cuda.synchronize(device)
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            with patch.object(torch.Tensor, "item", side_effect=AssertionError("device scalar read")), \
+                 patch.object(torch.Tensor, "cpu", side_effect=AssertionError("device-to-host copy")), \
+                 patch.object(torch.Tensor, "tolist", side_effect=AssertionError("device-to-host conversion")):
+                with torch.no_grad():
+                    agent.act(obs, deterministic=False, fixed={"jump": 1}, rng=rng)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        torch.cuda.synchronize(device)
+
+    def test_parkour_cnn_variants_presets_and_dependency_injection(self):
+        from simulator.training.agents.parkour_cnn_agent import (
+            DiamondBlocksVoxelEncoder,
+            DiamondDualScaleVoxelEncoder,
+        )
+        from simulator.training.model_options import discover_options
+        from simulator.training.ppo_adapter import PPOOptions, PPOTrainer
+
+        schema = discover_options(ParkourCnnOptions)
+        self.assertEqual(schema["fields"]["voxel_mode"]["choices"],
+                         ["blocks_only", "diamond_blocks", "diamond_dual_scale", "all_categories", "dual_scale"])
+        self.assertEqual(schema["fields"]["pool_mode"]["choices"],
+                         ["horizontal_2x2", "padded_2x2", "adaptive_2x3x3", "none"])
+
+        # Blocks-only collapses solid categories 1, 2, 3 identically and ignores air (0) and OOB (4).
+        encoder = BlocksOnlyVoxelEncoder()
+        voxels = torch.tensor([0, 1, 2, 3, 4], dtype=torch.uint8).view(1, 5, 1, 1).expand(1, 5, 9, 9)
+        encoded = encoder(voxels, torch.float32)
+        self.assertEqual(encoded.shape, (1, 1, 5, 9, 9))
+        self.assertEqual(encoded[0, 0, :5, 0, 0].tolist(), [0.0, 1.0, 1.0, 1.0, 0.0])
+
+        # Diamond-blocks on (6, 9, 13) keeps reachable forward/center solid cells and masks corners.
+        diamond_enc = DiamondBlocksVoxelEncoder()
+        fwd_voxels = torch.ones((1, 6, 9, 13), dtype=torch.uint8)
+        diamond = diamond_enc(fwd_voxels, torch.float32)
+        self.assertEqual(diamond.shape, (1, 1, 6, 9, 13))
+        self.assertEqual(float(diamond[0, 0, 0, 4, 12]), 1.0)  # +8 forward center (4-block landing) kept
+        self.assertEqual(float(diamond[0, 0, 0, 0, 12]), 0.0)  # +8 forward, right=-4 unreachable corner masked
+
+        # Diamond dual-scale keeps fine masked (ch0) while keeping unmasked 3x3 pooled coarse context (ch1).
+        dds_enc = DiamondDualScaleVoxelEncoder()
+        dds = dds_enc(fwd_voxels, torch.float32)
+        self.assertEqual(dds.shape, (1, 2, 6, 9, 13))
+        self.assertEqual(float(dds[0, 0, 0, 0, 12]), 0.0)  # fine channel masks unreachable corner
+        self.assertEqual(float(dds[0, 1, 0, 0, 12]), 1.0)  # coarse channel keeps full 3x3-pooled context
+
+        fwd_obs_spec = ObservationSpec((
+            ObservationFieldSpec("scalar", (3,), torch.float32),
+            ObservationFieldSpec("match", (2,), torch.float32),
+            ObservationFieldSpec("voxels", (6, 9, 13), torch.uint8, categories=(0, 1, 2, 3, 4)),
+        ))
+        fwd_agent = ParkourCnnAgent(
+            observation_spec=fwd_obs_spec,
+            action_spec=ACTIONS,
+            options=CNN_PRESETS["parkour_pro"],
+        )
+        self.assertIsNotNone(fwd_agent.value_trunk)
+        self.assertEqual(fwd_agent.voxel_encoder.out_channels, 5)  # 2 diamond_dual_scale + 3 CoordConv
+        fwd_obs = ObservationBatch(
+            fwd_obs_spec,
+            {"scalar": torch.zeros((2, 3)), "match": torch.zeros((2, 2)), "voxels": torch.ones((2, 6, 9, 13), dtype=torch.uint8)},
+        )
+        fwd_agent(fwd_obs).validate(ACTIONS, (2,), torch.device("cpu"))
+
+        obs = observe(torch.zeros(4), torch.arange(4, dtype=torch.float32), torch.arange(4))
+        rng = ActorRng("cpu", 31)
+        for preset_name, preset_options in CNN_PRESETS.items():
+            agent = create_agent("parkour_cnn", 1, observation_spec=OBSERVATIONS, action_spec=ACTIONS,
+                                 options=preset_options, backend="resident")
+            self.assertIsInstance(agent, ParkourCnnAgent, msg=preset_name)
+            trainer = PPOTrainer(agent=agent, observation_spec=OBSERVATIONS, action_spec=ACTIONS,
+                                 device=torch.device("cpu"), options=PPOOptions(sample_style="resident"))
+            action = trainer.act(obs, fixed={}, rng=rng)
+            self.assertEqual(action.indices.shape, (4, 2))
+
+        class CustomVoxelEncoder(VoxelInputEncoder):
+            out_channels = 2
+
+            def forward(self, voxels, dtype):
+                solid = ((voxels >= 1) & (voxels <= 3)).to(dtype=dtype)
+                oob = (voxels == 4).to(dtype=dtype)
+                return torch.stack((solid, oob), dim=1)
+
+        custom_backbone = torch.nn.Sequential(
+            torch.nn.Conv3d(2, 4, kernel_size=3, padding=1),
+            torch.nn.AdaptiveAvgPool3d(1),
+            torch.nn.Flatten(),
+            torch.nn.Linear(4, 64),
+            torch.nn.ReLU(),
+        )
+        injected = ParkourCnnAgent(
+            observation_spec=OBSERVATIONS,
+            action_spec=ACTIONS,
+            options=ParkourCnnOptions(spatial_dim=64, aux_dim=32, hidden_dim=64),
+            voxel_encoder=CustomVoxelEncoder(),
+            spatial_backbone=custom_backbone,
+        )
+        out = injected(obs)
+        out.validate(ACTIONS, (4,), torch.device("cpu"))
+
+
+class ParkourRewardSuiteTests(TestCase):
+    def test_reward_suite_di_swapping_and_plan_injection(self):
+        from simulator.training.parkour_rewards import (
+            REWARD_SUITES,
+            SimulatorRewardComponent,
+            SimulatorRewardSuite,
+            VoidDeathPenalty,
+            WinSpeedReward,
+            get_reward_suite,
+        )
+
+        class CustomProgressComponent(SimulatorRewardComponent):
+            def __init__(self, weight: float = 2.0):
+                super().__init__(name="custom_progress", weight=weight)
+
+            def native_task_rewards(self):
+                return {"win_speed": self.weight}
+
+        suite = get_reward_suite("baseline")
+        self.assertEqual(suite.to_native_task_rewards(), {})
+        suite.add(WinSpeedReward(30.0))
+        self.assertEqual(suite.to_native_task_rewards(), {"win_speed": 30.0})
+        self.assertEqual(REWARD_SUITES["baseline"].to_native_task_rewards(), {})
+        self.assertEqual(get_reward_suite("win_speed").to_native_task_rewards(), {"win_speed": 100.0})
+
+        suite.replace(WinSpeedReward(45.0))
+        self.assertEqual(suite.to_native_task_rewards(), {"win_speed": 45.0})
+        suite.set_weight("win_speed", 25.0)
+        suite.add(VoidDeathPenalty(-2.0))
+        self.assertEqual(suite.to_native_task_rewards(), {"win_speed": 25.0, "death": -2.0})
+        suite.remove("death")
+        self.assertEqual(suite.to_native_task_rewards(), {"win_speed": 25.0})
+
+        swapped = SimulatorRewardSuite([CustomProgressComponent(15.0)], name="custom")
+        self.assertEqual(swapped.to_native_task_rewards(), {"win_speed": 15.0})
+
+        plan = {"stages": [{"name": "stage1"}, {"name": "stage2"}]}
+        patched = suite.apply_to_plan(plan)
+        self.assertNotIn("task_override", plan["stages"][0])
+        self.assertEqual(patched["stages"][0]["task_override"], {"rewards": {"win_speed": 25.0}})
+        self.assertEqual(patched["stages"][1]["task_override"], {"rewards": {"win_speed": 25.0}})
+
+    def test_reward_suite_batch_shaping_and_parkour_ppo_trainer_di(self):
+        from simulator.training.agent_api import (
+            ActionBatch,
+            ActorRng,
+            ObservationBatch,
+            TrajectoryBatch,
+            trainer_registration,
+        )
+        from simulator.training.model_options import discover_options
+        from simulator.training.parkour_rewards import (
+            BatchFallEventPenalty,
+            BatchStepCostReward,
+            BatchWinSpeedReward,
+            ParkourPPOOptions,
+            ParkourPPOTrainer,
+            SimulatorRewardComponent,
+            SimulatorRewardSuite,
+            WinSpeedReward,
+        )
+
+        schema = discover_options(ParkourPPOOptions)
+        self.assertIn("reward_suite", schema["fields"])
+        entry = trainer_registration("parkour_ppo", 1)
+        self.assertTrue(entry.capabilities.host and entry.capabilities.resident)
+
+        class BonusOnGoalComponent(SimulatorRewardComponent):
+            def __init__(self, weight: float = 5.0):
+                super().__init__(name="custom_bonus", weight=weight, required_events=frozenset(("bridge_scored",)))
+
+            def compute_batch(self, batch):
+                return batch.events["bridge_scored"].to(dtype=batch.rewards.dtype, device=batch.rewards.device) * self.weight
+
+        suite = SimulatorRewardSuite(
+            (
+                WinSpeedReward(25.0),
+                BatchWinSpeedReward(weight=20.0, max_steps=10),
+                BatchFallEventPenalty(weight=-3.0),
+                BatchStepCostReward(weight=-0.5),
+                BonusOnGoalComponent(5.0),
+            ),
+            name="custom-injected",
+        )
+        self.assertEqual(suite.required_events(), frozenset(("bridge_scored", "bridge_died")))
+
+        agent = ParkourCnnAgent(
+            observation_spec=OBSERVATIONS,
+            action_spec=ACTIONS,
+            options=ParkourCnnOptions(voxel_mode="blocks_only", spatial_dim=32, aux_dim=16, hidden_dim=32),
+        )
+        trainer = ParkourPPOTrainer(
+            agent=agent,
+            observation_spec=OBSERVATIONS,
+            action_spec=ACTIONS,
+            device=torch.device("cpu"),
+            options=ParkourPPOOptions(epochs=1, minibatch_size=4, sample_style="resident"),
+            reward_suite=suite,
+        )
+        self.assertEqual(trainer.resident_requirements.version, 2)
+        self.assertEqual(trainer.resident_requirements.events, frozenset(("bridge_scored", "bridge_died")))
+
+        rng = ActorRng("cpu", 42)
+        obs_steps = []
+        post_steps = []
+        acts = []
+        for step in range(3):
+            obs = ObservationBatch(
+                OBSERVATIONS,
+                {
+                    "scalar": torch.full((2, 3), float(step)),
+                    "match": torch.zeros((2, 2)),
+                    "voxels": torch.zeros((2, 5, 9, 9), dtype=torch.uint8),
+                },
+            )
+            action = trainer.act(obs, fixed={}, rng=rng)
+            post = trainer.post_step(obs, actions=action, fixed={})
+            obs_steps.append(obs)
+            acts.append(action)
+            post_steps.append(post["ppo_next_value"])
+
+        observations = ObservationBatch(
+            OBSERVATIONS,
+            {k: torch.stack([o[k] for o in obs_steps]) for k in obs_steps[0].fields},
+            batch_ndim=2,
+        )
+        extras = {
+            key: torch.stack([a.extras[key] for a in acts])
+            for key in ("ppo_log_prob", "ppo_value", "ppo_fixed")
+        }
+        extras["ppo_next_value"] = torch.stack(post_steps)
+        batch = TrajectoryBatch(
+            observations=observations,
+            next_observations=None,
+            actions=ActionBatch(ACTIONS, torch.stack([a.indices for a in acts]), batch_ndim=2),
+            rewards=torch.zeros((3, 2), dtype=torch.float32),
+            terminated=torch.tensor([[True, False], [False, False], [False, True]]),
+            truncated=torch.zeros((3, 2), dtype=torch.bool),
+            episode_start=torch.tensor([[True, True], [True, False], [False, False]]),
+            actor_ids=torch.tensor([[0, 1], [0, 1], [0, 1]], dtype=torch.long),
+            seat_ids=torch.tensor([[0, 1], [0, 1], [0, 1]], dtype=torch.long),
+            events={
+                "bridge_scored": torch.tensor([[True, False], [False, False], [False, True]]),
+                "bridge_died": torch.tensor([[False, False], [False, True], [False, False]]),
+            },
+            extras=extras,
+            version=2,
+        )
+
+        shaped, _ = suite.apply_to_batch(batch)
+        # Env 0 scores on tick 1 -> 20 * (1 - 1/10) + 5 - 0.5 = 22.5
+        self.assertAlmostEqual(float(shaped[0, 0]), 22.5, places=4)
+        # Env 1 dies on tick 2 -> -3.0 - 0.5 = -3.5
+        self.assertAlmostEqual(float(shaped[1, 1]), -3.5, places=4)
+        # Env 1 scores on tick 3 -> 20 * (1 - 3/10) + 5 - 0.5 = 18.5
+        self.assertAlmostEqual(float(shaped[2, 1]), 18.5, places=4)
+
+        stats = trainer.update(batch)
+        self.assertEqual(trainer.updates, 1)
+        self.assertIn("reward_suite/batch_win_speed_mean", stats)
+        self.assertIn("reward_suite/custom_bonus_mean", stats)
+        saved = trainer.state_dict()
+        trainer.load_state_dict(saved)
+        self.assertEqual(trainer.updates, 1)
 
 
 if __name__ == "__main__":

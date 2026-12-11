@@ -332,7 +332,7 @@ def create_model(descriptor, observation_dim, bridge_observation, hidden_dim, ac
     sample = torch.zeros(2, observation_dim, dtype=torch.float32)
     inputs = sample if bridge_observation is None else {
         "scalar": sample, "match": torch.zeros(2, model.match_dim, dtype=torch.float32),
-        "voxels": torch.zeros(2, 5, 9, 9, dtype=torch.uint8)}
+        "voxels": torch.zeros(2, *observation["voxel_shape"], dtype=torch.uint8)}
     was_training = model.training
     try:
         model.eval()

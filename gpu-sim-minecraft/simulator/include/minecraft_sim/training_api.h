@@ -42,6 +42,8 @@ int mcsim_bridge_match_features(void* handle, int version, float* output, size_t
    exact number of bytes; output is unchanged on error. Finished worlds retain
    their final snapshot until reset. Caller serializes access to the batch. */
 int mcsim_bridge_local_voxels(void* handle, uint8_t* output, size_t count);
+/* Host-staged forward-extended Bridge terrain [worlds, 2, 6, 9, 13], uint8. */
+int mcsim_bridge_forward_voxels(void* handle, uint8_t* output, size_t count);
 /* Blocking diagnostic: raw 22-feature rows [worlds, 2, 22] in caller-owned
    CUDA device memory on the batch device. The caller must allocate count floats.
    stream is a cudaStream_t, or null for the default stream. This synchronizes

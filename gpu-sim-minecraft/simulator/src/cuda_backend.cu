@@ -252,20 +252,26 @@ __global__ void observeBridgeEnvironments(BatchView batch, const BridgeMatchRule
     const auto world = index / 2;
     const int player = static_cast<int>(index % 2);
     const int features = match_version == 1 ? bridge_match_feature_count_v1
-        : match_version == 3 ? bridge_match_feature_count_v3 : bridge_match_feature_count_v2;
+        : match_version == 3 ? bridge_match_feature_count_v3
+        : match_version == 6 ? bridge_match_feature_count_v4 : bridge_match_feature_count_v2;
+    const int voxel_stride = (match_version == 5 || match_version == 6)
+        ? bridge_forward_voxel_count : bridge_local_voxel_count;
     auto* match = match_output + std::size_t(index) * features;
-    auto* voxels = voxel_output + std::size_t(index) * bridge_local_voxel_count;
+    auto* voxels = voxel_output + std::size_t(index) * voxel_stride;
     const auto& actor = batch.players[index];
     const bool match_valid = match_version == 1
         ? bridgeMatchFeaturesV1(*rules, matches[world], player, match)
         : match_version == 3 ? bridgeMatchFeaturesV3(actor, *rules, matches[world], player, match)
+        : match_version == 6 ? bridgeMatchFeaturesV4(actor, *rules, matches[world], player, match)
         : bridgeMatchFeaturesV2(actor, *rules, matches[world], player, match);
     const bool voxels_valid = match_version == 4
         ? bridgePlacementVoxels(batch.world(static_cast<int>(world)), *rules, matches[world], player, voxels)
+        : (match_version == 5 || match_version == 6)
+        ? bridgeForwardVoxels(batch.block_worlds[world], actor.position, actor.yaw, player, voxels)
         : bridgeLocalVoxels(batch.block_worlds[world], actor.position, actor.yaw, player, voxels);
     if (!match_valid || !voxels_valid) {
         for (int feature = 0; feature < features; ++feature) match[feature] = 0.0F;
-        for (int voxel = 0; voxel < bridge_local_voxel_count; ++voxel) voxels[voxel] = 0;
+        for (int voxel = 0; voxel < voxel_stride; ++voxel) voxels[voxel] = 0;
         atomicOr(status, 8);
     }
 }
@@ -1108,11 +1114,14 @@ void CudaBatch::registerBridgeBuffers(float* match, std::size_t match_count, std
                                       std::size_t voxel_count, std::uint8_t* scored, std::size_t scored_count,
                                       double* task_terms, std::size_t task_count, int match_version) {
     const auto features = match_version == 1 ? bridge_match_feature_count_v1
-        : match_version == 3 ? bridge_match_feature_count_v3 : bridge_match_feature_count_v2;
+        : match_version == 3 ? bridge_match_feature_count_v3
+        : match_version == 6 ? bridge_match_feature_count_v4 : bridge_match_feature_count_v2;
+    const auto expected_voxels = (match_version == 5 || match_version == 6)
+        ? bridge_forward_voxel_count : bridge_local_voxel_count;
     if (!storage_->bridge_objectives.data || !storage_->action_status.data
-        || !match || !voxels || !scored || !task_terms || (match_version < 1 || match_version > 4)
+        || !match || !voxels || !scored || !task_terms || (match_version < 1 || match_version > 6)
         || match_count != checkedProduct(storage_->players.count, std::size_t(features))
-        || voxel_count != checkedProduct(storage_->players.count, std::size_t(bridge_local_voxel_count))
+        || voxel_count != checkedProduct(storage_->players.count, std::size_t(expected_voxels))
         || scored_count != storage_->players.count || task_count != checkedProduct(storage_->players.count, 4)) {
         throw std::invalid_argument("Invalid CUDA resident Bridge buffers");
     }

@@ -381,20 +381,24 @@ class Environment:
         self._check(function(self._handle, 3, result.ctypes.data, result.size))
         return result
 
-    def bridge_local_voxels(self, *, placement=False):
-        """Return host Bridge voxels, optionally with a placement marker, as uint8 [world, player, up, right, forward]."""
+    def bridge_local_voxels(self, *, placement=False, forward=False):
+        """Return host Bridge voxels as uint8 [world, player, up, right, forward]."""
         self._require_open()
         if self._cuda_resident_ready:
             raise RuntimeError("Host state is unavailable after CUDA resident mode activation")
         if self.bridge is None:
             raise RuntimeError("Bridge is not configured")
-        name = "bridge_placement_voxels" if placement else "bridge_local_voxels"
+        if placement and forward:
+            raise ValueError("Cannot request both placement and forward Bridge voxels")
+        name = ("bridge_placement_voxels" if placement
+                else "bridge_forward_voxels" if forward else "bridge_local_voxels")
+        shape = (6, 9, 13) if forward else (5, 9, 9)
         function = getattr(self.native, f"mcsim_{name}", None)
         if function is None or self.build_info.get(f"{name}_version") != 1:
             raise RuntimeError(f"Rebuild minecraft_sim_training for {name}")
         function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
         function.restype = ctypes.c_int
-        voxels = np.empty((self.count, 2, 5, 9, 9), dtype=np.uint8)
+        voxels = np.empty((self.count, 2, *shape), dtype=np.uint8)
         self._check(function(self._handle, voxels.ctypes.data, voxels.size))
         return voxels
 
@@ -676,12 +680,16 @@ class Environment:
                               or getattr(self.native, "mcsim_register_cuda_bridge_events", None) is None):
             raise RuntimeError("Rebuild minecraft_sim_training for CUDA resident Bridge events")
         if self.bridge is not None:
-            if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] not in (3, 4, 5):
+            if bridge_descriptor is None or validate_bridge_observation_descriptor(bridge_descriptor)["version"] not in (3, 4, 5, 6, 7):
                 raise ValueError("CUDA resident Bridge requires a portable observation descriptor")
             if bridge_descriptor["version"] == 4 and self.build_info.get("bridge_respawn_age_version") != 1:
                 raise RuntimeError("Rebuild minecraft_sim_training for Bridge respawn age")
             if bridge_descriptor["version"] == 5 and self.build_info.get("bridge_placement_voxels_version") != 1:
                 raise RuntimeError("Rebuild minecraft_sim_training for Bridge placement voxels")
+            if bridge_descriptor["version"] in (6, 7) and self.build_info.get("bridge_forward_voxels_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge forward voxels")
+            if bridge_descriptor["version"] == 7 and self.build_info.get("bridge_subblock_features_version") != 1:
+                raise RuntimeError("Rebuild minecraft_sim_training for Bridge subblock features")
             if self._cuda_resident_buffers is not None:
                 raise RuntimeError("CUDA resident Bridge buffers already registered; recreate the environment")
             if (self.build_info.get("cuda_resident_bridge_version") != 1
@@ -707,9 +715,10 @@ class Environment:
             "reset_mask": torch.empty((self.count,), dtype=torch.uint8, device=device),
         }
         if bridge_descriptor is not None:
+            voxel_shape = tuple(bridge_descriptor["voxel_shape"])
             buffers.update({
                 "bridge_match": torch.empty((self.count, 2, len(bridge_descriptor["match_features"])), dtype=torch.float32, device=device),
-                "bridge_voxels": torch.empty((self.count, 2, 5, 9, 9), dtype=torch.uint8, device=device),
+                "bridge_voxels": torch.empty((self.count, 2, *voxel_shape), dtype=torch.uint8, device=device),
                 "bridge_scored": torch.empty((self.count, 2), dtype=torch.uint8, device=device),
                 "bridge_reward_terms": torch.empty((self.count, 2, 4), dtype=torch.float64, device=device),
             })
@@ -741,7 +750,7 @@ class Environment:
                     buffers["bridge_voxels"].data_ptr(), buffers["bridge_voxels"].numel(),
                     buffers["bridge_scored"].data_ptr(), buffers["bridge_scored"].numel(),
                     buffers["bridge_reward_terms"].data_ptr(), buffers["bridge_reward_terms"].numel(),
-                    4 if bridge_descriptor["version"] == 5 else 3 if bridge_descriptor["version"] == 4 else 2))
+                    {3: 2, 4: 3, 5: 4, 6: 5, 7: 6}[bridge_descriptor["version"]]))
             if behavior_events:
                 register_behavior = self.native.mcsim_register_cuda_behavior_events
                 register_behavior.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
@@ -759,6 +768,7 @@ class Environment:
         self._cuda_resident_ready = True
         if bridge_descriptor is not None:
             self._cuda_bridge_match_width = len(bridge_descriptor["match_features"])
+            self._cuda_bridge_voxel_shape = tuple(bridge_descriptor["voxel_shape"])
             self._cuda_bridge_observations = {"scalar": self._cuda_observations, "match": buffers["bridge_match"],
                                               "voxels": buffers["bridge_voxels"]}
         return buffers
@@ -779,7 +789,8 @@ class Environment:
             shapes["behavior_events"] = (self.count, 2, 3)
             dtypes["behavior_events"] = torch.float32
         if self._cuda_bridge_observations is not None:
-            shapes.update({"bridge_match": (self.count, 2, self._cuda_bridge_match_width), "bridge_voxels": (self.count, 2, 5, 9, 9),
+            shapes.update({"bridge_match": (self.count, 2, self._cuda_bridge_match_width),
+                           "bridge_voxels": (self.count, 2, *self._cuda_bridge_voxel_shape),
                            "bridge_scored": (self.count, 2), "bridge_reward_terms": (self.count, 2, 4)})
             dtypes.update({"bridge_match": torch.float32, "bridge_voxels": torch.uint8,
                            "bridge_scored": torch.uint8, "bridge_reward_terms": torch.float64})

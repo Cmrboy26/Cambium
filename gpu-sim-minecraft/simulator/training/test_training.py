@@ -85,7 +85,15 @@ class InferenceChecks(unittest.TestCase):
         self.assertEqual(placement["voxel_categories"], 3)
         self.assertEqual(placement["match_features"], bridge_observation_descriptor(3)["match_features"])
         self.assertEqual(validate_bridge_observation_descriptor(placement), placement)
-        for version in (0, 6, True, "3"):
+        forward = bridge_observation_descriptor(6)
+        self.assertEqual(forward["voxel_shape"], [6, 9, 13])
+        self.assertEqual(forward["voxel_perspective"], "actor_feet_yaw_forward_v1")
+        self.assertEqual(validate_bridge_observation_descriptor(forward), forward)
+        subblock = bridge_observation_descriptor(7)
+        self.assertEqual(len(subblock["match_features"]), 21)
+        self.assertEqual(subblock["voxel_shape"], [6, 9, 13])
+        self.assertEqual(validate_bridge_observation_descriptor(subblock), subblock)
+        for version in (0, 8, True, "3"):
             with self.assertRaisesRegex(ValueError, "descriptor"):
                 bridge_observation_descriptor(version)
 

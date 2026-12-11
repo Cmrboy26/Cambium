@@ -10,9 +10,18 @@
 namespace minecraft_sim {
 
 inline constexpr int bridge_local_voxel_count = 5 * 9 * 9;
+inline constexpr int bridge_forward_voxel_count = 6 * 9 * 13;
 inline constexpr int bridge_match_feature_count_v1 = 10;
 inline constexpr int bridge_match_feature_count_v2 = 17;
 inline constexpr int bridge_match_feature_count_v3 = 18;
+inline constexpr int bridge_match_feature_count_v4 = 21;
+
+MCSIM_HD inline int bridgeVoxelQuarter(float yaw) {
+    const double reduced = ::fmod(static_cast<double>(yaw), 360.0);
+    return reduced >= 0.0
+        ? (reduced < 45.0 ? 0 : reduced < 135.0 ? 1 : reduced < 225.0 ? 2 : reduced < 315.0 ? 3 : 0)
+        : (reduced >= -45.0 ? 0 : reduced >= -135.0 ? 3 : reduced >= -225.0 ? 2 : reduced >= -315.0 ? 1 : 0);
+}
 
 MCSIM_HD inline bool bridgeMatchFeaturesV1(const BridgeMatchRules& rules, const BridgeMatchState& state,
                                           int player, float* output) {
@@ -78,8 +87,30 @@ MCSIM_HD inline bool bridgeMatchFeaturesV3(const PlayerState& actor, const Bridg
     return true;
 }
 
-MCSIM_HD inline bool bridgeLocalVoxels(BlockWorldView blocks, Vec3 feet, float yaw,
-                                       int actor_team, std::uint8_t* output) {
+MCSIM_HD inline bool bridgeMatchFeaturesV4(const PlayerState& actor, const BridgeMatchRules& rules,
+                                          const BridgeMatchState& state, int player, float* output) {
+    if (!output || (player != 0 && player != 1)) return false;
+    if (!bridgeMatchFeaturesV2(actor, rules, state, player, output)) return false;
+    const int quarter = bridgeVoxelQuarter(actor.yaw);
+    const int forward_x[4]{0, -1, 0, 1};
+    const int forward_z[4]{1, 0, -1, 0};
+    const int right_x[4]{1, 0, -1, 0};
+    const int right_z[4]{0, 1, 0, -1};
+    const double fx = actor.position.x - (::floor(actor.position.x) + 0.5);
+    const double fy = actor.position.y - ::floor(actor.position.y);
+    const double fz = actor.position.z - (::floor(actor.position.z) + 0.5);
+    const double raw_delta = static_cast<double>(actor.yaw) - static_cast<double>(quarter) * 90.0;
+    const double yaw_offset = raw_delta - 360.0 * ::floor((raw_delta + 180.0) / 360.0);
+    output[17] = static_cast<float>(fx * right_x[quarter] + fz * right_z[quarter]);
+    output[18] = static_cast<float>(fx * forward_x[quarter] + fz * forward_z[quarter]);
+    output[19] = static_cast<float>(fy);
+    output[20] = static_cast<float>(yaw_offset / 45.0);
+    return true;
+}
+
+MCSIM_HD inline bool sampleBridgeVoxels(BlockWorldView blocks, Vec3 feet, float yaw, int actor_team,
+                                           std::uint8_t* output, int up_count, int up_offset,
+                                           int right_radius, int forward_min, int forward_max) {
     constexpr auto int_max = (std::numeric_limits<int>::max)();
     constexpr auto index_max = (std::numeric_limits<std::int64_t>::max)();
     constexpr double double_max = (std::numeric_limits<double>::max)();
@@ -96,10 +127,7 @@ MCSIM_HD inline bool bridgeLocalVoxels(BlockWorldView blocks, Vec3 feet, float y
         || !(feet.z >= -double_max && feet.z <= double_max)
         || !(yaw >= -float_max && yaw <= float_max)) return false;
 
-    const double reduced = ::fmod(static_cast<double>(yaw), 360.0);
-    const int quarter = reduced >= 0.0
-        ? (reduced < 45.0 ? 0 : reduced < 135.0 ? 1 : reduced < 225.0 ? 2 : reduced < 315.0 ? 3 : 0)
-        : (reduced >= -45.0 ? 0 : reduced >= -135.0 ? 3 : reduced >= -225.0 ? 2 : reduced >= -315.0 ? 1 : 0);
+    const int quarter = bridgeVoxelQuarter(yaw);
     const int forward_x[4]{0, -1, 0, 1};
     const int forward_z[4]{1, 0, -1, 0};
     const int right_x[4]{1, 0, -1, 0};
@@ -111,13 +139,17 @@ MCSIM_HD inline bool bridgeLocalVoxels(BlockWorldView blocks, Vec3 feet, float y
             : positions[axis] > 4294967300.0 ? 4294967300LL
             : static_cast<std::int64_t>(::floor(positions[axis]));
     }
-    for (int up = 0; up < 5; ++up) {
-        for (int right = 0; right < 9; ++right) {
-            for (int forward = 0; forward < 9; ++forward) {
-                const auto x = origin[0] + (right - 4) * right_x[quarter] + (forward - 4) * forward_x[quarter];
-                const auto y = origin[1] + up - 2;
-                const auto z = origin[2] + (right - 4) * right_z[quarter] + (forward - 4) * forward_z[quarter];
-                const int output_index = (up * 9 + right) * 9 + forward;
+    const int right_count = right_radius * 2 + 1;
+    const int forward_count = forward_max - forward_min + 1;
+    for (int up = 0; up < up_count; ++up) {
+        for (int right = 0; right < right_count; ++right) {
+            for (int forward = 0; forward < forward_count; ++forward) {
+                const int r_off = right - right_radius;
+                const int f_off = forward + forward_min;
+                const auto x = origin[0] + r_off * right_x[quarter] + f_off * forward_x[quarter];
+                const auto y = origin[1] + up + up_offset;
+                const auto z = origin[2] + r_off * right_z[quarter] + f_off * forward_z[quarter];
+                const int output_index = (up * right_count + right) * forward_count + forward;
                 if (x < blocks.origin_x || x >= std::int64_t(blocks.origin_x) + blocks.size_x
                     || y < blocks.origin_y || y >= std::int64_t(blocks.origin_y) + blocks.size_y
                     || z < blocks.origin_z || z >= std::int64_t(blocks.origin_z) + blocks.size_z) {
@@ -136,6 +168,16 @@ MCSIM_HD inline bool bridgeLocalVoxels(BlockWorldView blocks, Vec3 feet, float y
         }
     }
     return true;
+}
+
+MCSIM_HD inline bool bridgeLocalVoxels(BlockWorldView blocks, Vec3 feet, float yaw,
+                                       int actor_team, std::uint8_t* output) {
+    return sampleBridgeVoxels(blocks, feet, yaw, actor_team, output, 5, -2, 4, -4, 4);
+}
+
+MCSIM_HD inline bool bridgeForwardVoxels(BlockWorldView blocks, Vec3 feet, float yaw,
+                                         int actor_team, std::uint8_t* output) {
+    return sampleBridgeVoxels(blocks, feet, yaw, actor_team, output, 6, -3, 4, -4, 8);
 }
 
 MCSIM_HD inline bool bridgePlacementVoxels(WorldView world, const BridgeMatchRules& rules,
